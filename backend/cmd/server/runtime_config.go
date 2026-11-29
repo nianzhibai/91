@@ -70,6 +70,10 @@ func (a *App) previewEnabled() bool {
 	return a.previewGate.Enabled()
 }
 
+func (a *App) searchMatchDirectory() bool {
+	return a.liveConfigSettings().SearchMatchDirectory
+}
+
 // applyPreviewEnabled runs before Manager publishes the new snapshot, so
 // runners observe the switch first. Disabling the gate stops new teasers from
 // being generated while letting signatures and in-flight jobs finish; enabling

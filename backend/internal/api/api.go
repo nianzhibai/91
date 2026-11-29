@@ -89,6 +89,9 @@ type Server struct {
 	// PreviewEnabled reads the global preview switch. While it is off no
 	// response links a preview and preview files are not served. Nil enables.
 	PreviewEnabled func() bool
+	// SearchMatchDirectory reads the global switch controlling whether keyword
+	// search also matches video directory paths. Nil defaults to false.
+	SearchMatchDirectory func() bool
 
 	subtitleCacheMu  sync.Mutex
 	subtitleCache    map[string]subtitleCacheEntry
@@ -334,6 +337,10 @@ func (s *Server) previewsEnabled() bool {
 	return s.PreviewEnabled == nil || s.PreviewEnabled()
 }
 
+func (s *Server) searchMatchDirectory() bool {
+	return s != nil && s.SearchMatchDirectory != nil && s.SearchMatchDirectory()
+}
+
 func (s *Server) handleGetPreviewSettings(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]bool{"previewEnabled": s.previewsEnabled()})
@@ -417,7 +424,7 @@ func homeRecommendationCount(r *http.Request) (int, error) {
 }
 
 func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
-	params := publicListParams(r)
+	params := s.publicListParams(r)
 	items, total, err := s.Catalog.ListVideos(r.Context(), params)
 	if err != nil {
 		writeErr(w, r, http.StatusInternalServerError, err)
@@ -434,7 +441,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 
 // publicListParams is shared by the paginated compatibility endpoint and the
 // snapshot feed so both expose the same filters and ordering semantics.
-func publicListParams(r *http.Request) catalog.ListParams {
+func (s *Server) publicListParams(r *http.Request) catalog.ListParams {
 	q := r.URL.Query()
 	page, _ := strconv.Atoi(q.Get("page"))
 	size, _ := strconv.Atoi(q.Get("size"))
@@ -449,6 +456,7 @@ func publicListParams(r *http.Request) catalog.ListParams {
 	}
 	return catalog.ListParams{
 		Keyword:               strings.TrimSpace(q.Get("q")),
+		MatchDirectory:        s.searchMatchDirectory(),
 		Tag:                   strings.TrimSpace(q.Get("tag")),
 		Sort:                  sortKey,
 		Page:                  page,

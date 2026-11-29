@@ -29,9 +29,10 @@ var (
 // ID set is identical for every authenticated user. Batch size is deliberately
 // absent because it does not change the logical result set.
 type videoFeedSnapshotKey struct {
-	keyword string
-	tag     string
-	sort    string
+	keyword        string
+	tag            string
+	sort           string
+	matchDirectory bool
 }
 
 type videoFeedSnapshotSeed struct {
@@ -138,7 +139,7 @@ func (s *Server) handleVideoFeed(w http.ResponseWriter, r *http.Request) {
 func (s *Server) newVideoFeedSnapshot(r *http.Request) (videoFeedSnapshotSeed, error) {
 	switch kind := strings.TrimSpace(r.URL.Query().Get("kind")); kind {
 	case "listing", "latest":
-		params := publicListParams(r)
+		params := s.publicListParams(r)
 		if kind == "latest" {
 			params.Keyword = ""
 			params.Tag = ""
@@ -154,9 +155,10 @@ func (s *Server) newVideoFeedSnapshot(r *http.Request) (videoFeedSnapshotSeed, e
 			sortKey = catalog.SortLatest
 		}
 		sharedKey := videoFeedSnapshotKey{
-			keyword: params.Keyword,
-			tag:     params.Tag,
-			sort:    sortKey,
+			keyword:        params.Keyword,
+			tag:            params.Tag,
+			sort:           sortKey,
+			matchDirectory: params.MatchDirectory && params.Keyword != "",
 		}
 		return videoFeedSnapshotSeed{videoIDs: videoIDs, sharedKey: &sharedKey}, nil
 	case "recommend":

@@ -66,7 +66,11 @@ type AdminServer struct {
 	// PreviewEnabled reads the global preview switch, the same runtime source
 	// used by resource generation. Nil enables preview endpoints.
 	PreviewEnabled func() bool
-	GPU            *preview.Hardware
+	// SearchMatchDirectory reads the global switch controlling whether keyword
+	// search also matches video directory paths. Nil falls back to ConfigManager
+	// live settings (default false).
+	SearchMatchDirectory func() bool
+	GPU                  *preview.Hardware
 	// VersionFilePath points to the installer-written .version file.
 	VersionFilePath string
 	// ImageVersion is the Docker image version injected at build/runtime.

@@ -115,10 +115,10 @@ SELECT videos.id, videos.title, COALESCE(videos.author, ''), COALESCE(videos.fil
 		return nil, err
 	}
 
-	return rankSearchCandidates(candidates, query.searchKeyword, query.searchTerms), nil
+	return rankSearchCandidates(candidates, query.searchKeyword, query.searchTerms, query.matchDirectory), nil
 }
 
-func rankSearchCandidates(candidates []searchCandidate, rawKeyword string, terms []string) []string {
+func rankSearchCandidates(candidates []searchCandidate, rawKeyword string, terms []string, matchDirectory bool) []string {
 	lowerTerms := make([]string, len(terms))
 	for i, term := range terms {
 		lowerTerms[i] = strings.ToLower(term)
@@ -127,7 +127,7 @@ func rankSearchCandidates(candidates []searchCandidate, rawKeyword string, terms
 	var exactRows, partialRows, pathRows []searchCandidate
 	for i := range candidates {
 		row := candidates[i]
-		classifySearchCandidate(&row, rawKeyword, lowerTerms)
+		classifySearchCandidate(&row, rawKeyword, lowerTerms, matchDirectory)
 		switch row.rank {
 		case searchRankExactName:
 			exactRows = append(exactRows, row)
@@ -155,23 +155,25 @@ func rankSearchCandidates(candidates []searchCandidate, rawKeyword string, terms
 	return ids
 }
 
-func classifySearchCandidate(row *searchCandidate, rawKeyword string, lowerTerms []string) {
+func classifySearchCandidate(row *searchCandidate, rawKeyword string, lowerTerms []string, matchDirectory bool) {
 	if exactNameMatch(row.title, row.fileName, rawKeyword) {
 		row.rank = searchRankExactName
 		return
 	}
-	// A directory that merely shares a substring with terms the video's own
-	// fields already match is incidental; it does not pull the video out of
-	// the name tier.
-	quality, dist, matched := matchDirectoryPath(row.dirPath, row.fileName, lowerTerms)
-	if matched && (quality == dirMatchExactSegment || !nameFieldsMatchAllTerms(row, lowerTerms)) {
-		row.rank = searchRankPath
-		row.dirSegments = naturalPathSegments(row.dirPath)
-		row.natural = newNaturalVideoKey(row.fileName, row.title, row.id, row.createdAt)
-		row.dirGroupKey = searchDirKey{driveID: row.driveID, parentID: row.parentID, dirPath: row.dirPath}
-		row.dirQuality = quality
-		row.dirMatchDist = dist
-		return
+	if matchDirectory {
+		// A directory that merely shares a substring with terms the video's own
+		// fields already match is incidental; it does not pull the video out of
+		// the name tier.
+		quality, dist, matched := matchDirectoryPath(row.dirPath, row.fileName, lowerTerms)
+		if matched && (quality == dirMatchExactSegment || !nameFieldsMatchAllTerms(row, lowerTerms)) {
+			row.rank = searchRankPath
+			row.dirSegments = naturalPathSegments(row.dirPath)
+			row.natural = newNaturalVideoKey(row.fileName, row.title, row.id, row.createdAt)
+			row.dirGroupKey = searchDirKey{driveID: row.driveID, parentID: row.parentID, dirPath: row.dirPath}
+			row.dirQuality = quality
+			row.dirMatchDist = dist
+			return
+		}
 	}
 	row.rank = searchRankPartialName
 }

@@ -29,6 +29,7 @@ type LiveSettings struct {
 	UseGPU                bool   `json:"useGPU"`
 	TelegramEnabled       bool   `json:"telegramEnabled"`
 	PreviewEnabled        bool   `json:"previewEnabled"`
+	SearchMatchDirectory  bool   `json:"searchMatchDirectory"`
 	GenerationConcurrency int    `json:"generationConcurrency"`
 	NightlyDisabled       bool   `json:"nightlyDisabled"`
 	NightlyStartTime      string `json:"nightlyStartTime"`
@@ -100,6 +101,7 @@ func NewManager(path string) (*Manager, error) {
 func DefaultLiveSettings() LiveSettings {
 	return LiveSettings{
 		PreviewEnabled:        true,
+		SearchMatchDirectory:  false,
 		NightlyDisabled:       DefaultNightlyDisabled,
 		NightlyStartTime:      DefaultNightlyStartTime,
 		NightlyTimezone:       DefaultNightlyTimezone,
@@ -118,6 +120,7 @@ func liveSettingsFromConfig(cfg *Config) LiveSettings {
 		TelegramEnabled:       cfg.Telegram.Enabled,
 		UseGPU:                cfg.Generation.UseGPU,
 		PreviewEnabled:        cfg.Preview.Enabled,
+		SearchMatchDirectory:  cfg.Search.MatchDirectory,
 		NightlyDisabled:       cfg.Nightly.Disabled,
 		NightlyStartTime:      cfg.Nightly.StartTime,
 		NightlyTimezone:       cfg.Nightly.Timezone,
@@ -469,15 +472,15 @@ func hasRestartRequiredChange(before, after []byte) bool {
 	if yaml.Unmarshal(before, &beforeDocument) != nil || yaml.Unmarshal(after, &afterDocument) != nil {
 		return true
 	}
-	removeLiveDocumentValues(beforeDocument)
-	removeLiveDocumentValues(afterDocument)
+	beforeDocument = stripLiveDocumentValues(beforeDocument)
+	afterDocument = stripLiveDocumentValues(afterDocument)
 	return !reflect.DeepEqual(beforeDocument, afterDocument)
 }
 
-func removeLiveDocumentValues(document any) {
+func stripLiveDocumentValues(document any) any {
 	root, ok := document.(map[string]any)
 	if !ok {
-		return
+		return document
 	}
 	delete(root, "telegram")
 	removeNestedValue(root, "nightly", "start_time")
@@ -486,11 +489,16 @@ func removeLiveDocumentValues(document any) {
 	removeNestedValue(root, "nightly", "disabled")
 	delete(root, "tags")
 	removeNestedValue(root, "preview", "enabled")
+	removeNestedValue(root, "search", "match_directory")
 	removeNestedValue(root, "generation", "concurrency")
 	removeNestedValue(root, "generation", "use_gpu")
 	removeNestedValue(root, "logging", "level")
 	removeNestedValue(root, "logging", "max_total_size_mb")
 	removeNestedValue(root, "logging", "retention_days")
+	if len(root) == 0 {
+		return nil
+	}
+	return root
 }
 
 func removeNestedValue(root map[string]any, section, key string) {

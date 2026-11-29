@@ -16,6 +16,19 @@ import (
 	"github.com/nianzhibai/91/backend/internal/catalog"
 )
 
+func (a *AdminServer) searchMatchDirectory() bool {
+	if a == nil {
+		return false
+	}
+	if a.SearchMatchDirectory != nil {
+		return a.SearchMatchDirectory()
+	}
+	if a.ConfigManager != nil {
+		return a.ConfigManager.LiveSettings().SearchMatchDirectory
+	}
+	return false
+}
+
 func (a *AdminServer) handleAdminListVideos(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	sourceKind := strings.TrimSpace(q.Get("sourceKind"))
@@ -50,6 +63,7 @@ func (a *AdminServer) handleAdminListVideos(w http.ResponseWriter, r *http.Reque
 	}
 	items, total, err := a.Catalog.ListVideos(r.Context(), catalog.ListParams{
 		Keyword:            q.Get("keyword"),
+		MatchDirectory:     a.searchMatchDirectory(),
 		DriveID:            q.Get("driveId"),
 		CrawlerID:          strings.TrimSpace(q.Get("crawlerId")),
 		SourceKind:         sourceKind,

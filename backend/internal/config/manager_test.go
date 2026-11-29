@@ -340,3 +340,43 @@ func TestPreviewEnabledDefaultsAndHotReload(t *testing.T) {
 		t.Fatalf("disabled switch was not persisted: %v", err)
 	}
 }
+
+func TestSearchMatchDirectoryDefaultsAndHotReload(t *testing.T) {
+	for _, source := range []string{"", "search: {}", "search: {match_directory: false}"} {
+		cfg, err := Parse([]byte(source))
+		if err != nil || cfg.Search.MatchDirectory {
+			t.Fatalf("source %q: cfg=%+v, err=%v", source, cfg, err)
+		}
+	}
+	manager, path := newManagerForTest(t, "")
+	var applied []bool
+	if err := manager.SetApply(func(settings LiveSettings) error {
+		applied = append(applied, settings.SearchMatchDirectory)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := manager.ReplaceYAML([]byte("search: {match_directory: true}\n"), "")
+	if err != nil || result.RestartRequired || !result.Settings.SearchMatchDirectory {
+		t.Fatalf("enable: %+v, %v", result, err)
+	}
+	if err := os.WriteFile(path, []byte("search: {match_directory: false}\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := manager.Reload(); err != nil || !changed || manager.LiveSettings().SearchMatchDirectory {
+		t.Fatalf("reload: changed=%v, err=%v", changed, err)
+	}
+	if len(applied) != 3 || applied[0] || !applied[1] || applied[2] {
+		t.Fatalf("applied = %v", applied)
+	}
+	if _, err := manager.ReplaceYAML([]byte("search: {match_directory: invalid}\n"), ""); err == nil {
+		t.Fatal("invalid boolean accepted")
+	}
+	if manager.LiveSettings().SearchMatchDirectory {
+		t.Fatal("invalid update changed the live switch")
+	}
+	reloaded, err := NewManager(path)
+	if err != nil || reloaded.LiveSettings().SearchMatchDirectory {
+		t.Fatalf("disabled switch was not persisted: %v", err)
+	}
+}

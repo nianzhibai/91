@@ -2546,6 +2546,7 @@ func (c *Catalog) UpdateVideoFingerprintForSource(ctx context.Context, source *V
 
 type ListParams struct {
 	Keyword               string
+	MatchDirectory        bool
 	DriveID               string
 	CrawlerID             string
 	SourceKind            string // telegram; import provenance independent of current drive
@@ -2569,8 +2570,9 @@ type videoListQuery struct {
 	args     []any
 	// searchKeyword and searchTerms are set when the order is SortRelevance's
 	// keyword ranking, which searchOrderedVideoIDs applies instead of orderBy.
-	searchKeyword string
-	searchTerms   []string
+	searchKeyword  string
+	searchTerms    []string
+	matchDirectory bool
 }
 
 // buildVideoListQuery owns the public-list filtering and ordering contract.
@@ -2582,8 +2584,12 @@ func buildVideoListQuery(p ListParams) videoListQuery {
 	var args []any
 	keyword := strings.TrimSpace(p.Keyword)
 	terms := searchTerms(keyword)
+	pathMatchExpr := "COALESCE(videos.file_name, '')"
+	if p.MatchDirectory {
+		pathMatchExpr = videoPathSQL
+	}
 	for _, term := range terms {
-		where = append(where, `(title LIKE ? ESCAPE '\' OR author LIKE ? ESCAPE '\' OR `+videoPathSQL+` LIKE ? ESCAPE '\')`)
+		where = append(where, `(title LIKE ? ESCAPE '\' OR author LIKE ? ESCAPE '\' OR `+pathMatchExpr+` LIKE ? ESCAPE '\')`)
 		like := keywordLikePattern(term)
 		args = append(args, like, like, like)
 	}
@@ -2660,6 +2666,7 @@ func buildVideoListQuery(p ListParams) videoListQuery {
 	if p.Sort == SortRelevance && len(terms) > 0 {
 		query.searchKeyword = keyword
 		query.searchTerms = terms
+		query.matchDirectory = p.MatchDirectory
 	}
 	return query
 }

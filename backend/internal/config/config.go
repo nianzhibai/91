@@ -34,6 +34,7 @@ type Config struct {
 	Logging      Logging      `yaml:"logging"`
 	Scanner      Scanner      `yaml:"scanner"`
 	Preview      Preview      `yaml:"preview"`
+	Search       Search       `yaml:"search"`
 	Generation   Generation   `yaml:"generation"`
 	Proxy        Proxy        `yaml:"proxy"`
 	Nightly      Nightly      `yaml:"nightly"`
@@ -211,6 +212,14 @@ type Preview struct {
 	DurationSeconds int    `yaml:"duration_seconds"`
 	Width           int    `yaml:"width"`
 	Segments        int    `yaml:"segments"`
+}
+
+type Search struct {
+	// MatchDirectory controls whether keyword search also matches video
+	// directory paths (below the scan root) and groups directory matches in
+	// relevance order. Defaults to false so searches match title, author and
+	// file name only unless opted in.
+	MatchDirectory bool `yaml:"match_directory"`
 }
 
 type Proxy struct {

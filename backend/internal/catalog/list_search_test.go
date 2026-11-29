@@ -165,27 +165,36 @@ func TestListVideosKeywordMatchesDirectoryPath(t *testing.T) {
 	seed("legacy", "clip.mp4", "旧目录", nil)
 	seed("loose", "loose.mp4", "", nil)
 
-	assertKeyword := func(keyword string, want ...string) {
+	assertKeyword := func(keyword string, matchDirectory bool, want ...string) {
 		t.Helper()
-		items, total, err := cat.ListVideos(ctx, ListParams{Keyword: keyword, Page: 1, PageSize: 10})
+		items, total, err := cat.ListVideos(ctx, ListParams{Keyword: keyword, MatchDirectory: matchDirectory, Page: 1, PageSize: 10})
 		if err != nil {
-			t.Fatalf("list %q: %v", keyword, err)
+			t.Fatalf("list %q (matchDirectory=%v): %v", keyword, matchDirectory, err)
 		}
 		var got []string
 		for _, item := range items {
 			got = append(got, item.ID)
 		}
 		if total != len(want) || !sameStrings(got, want) {
-			t.Fatalf("keyword %q matched %v (total %d), want %v", keyword, got, total, want)
+			t.Fatalf("keyword %q (matchDirectory=%v) matched %v (total %d), want %v", keyword, matchDirectory, got, total, want)
 		}
 	}
-	assertKeyword("旅行", "trip")
-	assertKeyword("2025", "trip")
-	assertKeyword("旅行/2025/片段", "trip")
-	assertKeyword("旧目录/clip", "legacy")
-	assertKeyword("loose.mp4", "loose")
+	// Directory matching is disabled by default; only title, author and file name match.
+	assertKeyword("旅行", false)
+	assertKeyword("2025", false)
+	assertKeyword("旅行/2025/片段", false)
+	assertKeyword("旧目录", false)
+	assertKeyword("片段", false, "trip")
+	assertKeyword("loose.mp4", false, "loose")
+
+	// When opted in, directory segments below the scan root participate in matching.
+	assertKeyword("旅行", true, "trip")
+	assertKeyword("2025", true, "trip")
+	assertKeyword("旅行/2025/片段", true, "trip")
+	assertKeyword("旧目录/clip", true, "legacy")
+	assertKeyword("loose.mp4", true, "loose")
 	// The scan root contains the whole drive, so its name matches nothing.
-	assertKeyword("片库")
+	assertKeyword("片库", true)
 
 	// A rescan that moves the file updates the searchable path.
 	if err := cat.UpdateVideoMeta(ctx, "trip", VideoMetaPatch{
@@ -194,8 +203,9 @@ func TestListVideosKeywordMatchesDirectoryPath(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("move video: %v", err)
 	}
-	assertKeyword("旅行")
-	assertKeyword("出差/2026", "trip")
+	assertKeyword("旅行", true)
+	assertKeyword("出差/2026", true, "trip")
+	assertKeyword("出差/2026", false)
 }
 
 func TestOpenBackfillsVideoDirectoryPaths(t *testing.T) {
@@ -301,7 +311,7 @@ func TestRelevanceSearchOrderRanksNamesThenGroupsDirectories(t *testing.T) {
 		"ancestor-only",
 		"partial-dir",
 	}
-	ids, err := cat.ListVideoIDs(ctx, ListParams{Keyword: "大三", Sort: SortRelevance}, 0)
+	ids, err := cat.ListVideoIDs(ctx, ListParams{Keyword: "大三", MatchDirectory: true, Sort: SortRelevance}, 0)
 	if err != nil {
 		t.Fatalf("list ids: %v", err)
 	}
@@ -309,9 +319,23 @@ func TestRelevanceSearchOrderRanksNamesThenGroupsDirectories(t *testing.T) {
 		t.Fatalf("ids = %v, want %v", ids, want)
 	}
 
+	// With directory matching disabled (default), only name matches are returned
+	// and videos inside an exact-match folder stay in the name tier by popularity.
+	wantNameOnly := []string{
+		"exact", "exact-in-dir",
+		"partial-hot", "partial", "name-in-partial-dir", "titled",
+	}
+	nameOnlyIDs, err := cat.ListVideoIDs(ctx, ListParams{Keyword: "大三", Sort: SortRelevance}, 0)
+	if err != nil {
+		t.Fatalf("list name-only ids: %v", err)
+	}
+	if !slices.Equal(nameOnlyIDs, wantNameOnly) {
+		t.Fatalf("name-only ids = %v, want %v", nameOnlyIDs, wantNameOnly)
+	}
+
 	// Searching with the file extension still triggers exact name ranking.
 	seed("ext-partial", "新版大三.mp4", "", 99)
-	extIDs, err := cat.ListVideoIDs(ctx, ListParams{Keyword: "大三.mp4", Sort: SortRelevance}, 0)
+	extIDs, err := cat.ListVideoIDs(ctx, ListParams{Keyword: "大三.mp4", MatchDirectory: true, Sort: SortRelevance}, 0)
 	if err != nil {
 		t.Fatalf("list exact filename: %v", err)
 	}
@@ -319,7 +343,7 @@ func TestRelevanceSearchOrderRanksNamesThenGroupsDirectories(t *testing.T) {
 		t.Fatalf("exact filename ids = %v, want %v", extIDs, wantExt)
 	}
 
-	items, total, err := cat.ListVideos(ctx, ListParams{Keyword: "大三", Sort: SortRelevance, Page: 2, PageSize: 3})
+	items, total, err := cat.ListVideos(ctx, ListParams{Keyword: "大三", MatchDirectory: true, Sort: SortRelevance, Page: 2, PageSize: 3})
 	if err != nil {
 		t.Fatalf("list page: %v", err)
 	}
@@ -383,23 +407,30 @@ func TestListVideosKeywordMultiTermSearch(t *testing.T) {
 	seed("junior-ep10", "第10集", "", "第10集.mp4", "junior", "大三")
 	seed("only-year", "2025总结", "", "summary.mp4", "")
 
-	assertIDs := func(keyword, sort string, want ...string) {
+	assertIDs := func(keyword, sort string, matchDirectory bool, want ...string) {
 		t.Helper()
-		ids, err := cat.ListVideoIDs(ctx, ListParams{Keyword: keyword, Sort: sort}, 0)
+		ids, err := cat.ListVideoIDs(ctx, ListParams{Keyword: keyword, MatchDirectory: matchDirectory, Sort: sort}, 0)
 		if err != nil {
-			t.Fatalf("list %q (%s): %v", keyword, sort, err)
+			t.Fatalf("list %q (%s, matchDirectory=%v): %v", keyword, sort, matchDirectory, err)
 		}
 		if !slices.Equal(ids, want) {
-			t.Fatalf("keyword %q (%s) = %v, want %v", keyword, sort, ids, want)
+			t.Fatalf("keyword %q (%s, matchDirectory=%v) = %v, want %v", keyword, sort, matchDirectory, ids, want)
 		}
 	}
 
-	// Directory + file name / title across terms.
-	assertIDs("旅行 2025", SortRelevance, "trip-other", "trip-clip")
-	assertIDs("大三 第2集", SortRelevance, "junior-ep2")
-	assertIDs("alice 片段", SortRelevance, "trip-clip")
-	assertIDs("   旅行   片段  ", SortRelevance, "trip-clip")
-	assertIDs("旅行 2025", SortHot, "trip-clip", "trip-other")
+	// Directory + file name / title across terms requires MatchDirectory.
+	assertIDs("旅行 2025", SortRelevance, true, "trip-other", "trip-clip")
+	assertIDs("大三 第2集", SortRelevance, true, "junior-ep2")
+	assertIDs("alice 片段", SortRelevance, true, "trip-clip")
+	assertIDs("   旅行   片段  ", SortRelevance, true, "trip-clip")
+	assertIDs("旅行 2025", SortHot, true, "trip-clip", "trip-other")
+
+	// With MatchDirectory disabled, only title/author/file name terms match.
+	assertIDs("旅行 2025", SortRelevance, false, "trip-other")
+	assertIDs("大三 第2集", SortRelevance, false)
+	assertIDs("alice 片段", SortRelevance, false, "trip-clip")
+	assertIDs("   旅行   片段  ", SortRelevance, false)
+	assertIDs("旅行 2025", SortHot, false, "trip-other")
 }
 
 func TestListVideosKeywordMatchesLikeWildcardsLiterally(t *testing.T) {

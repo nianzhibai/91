@@ -351,6 +351,7 @@ export type Schemas = {
     nightlyStartTime: string;
     nightlyTimezone: string;
     previewEnabled: boolean;
+    searchMatchDirectory: boolean;
     telegramEnabled: boolean;
     useGPU: boolean;
   };
