@@ -792,7 +792,7 @@ func (s *Server) handleTags(w http.ResponseWriter, r *http.Request) {
 	if s.tagCache != nil && now.Before(s.tagCacheUntil) {
 		out := append([]TagDTO(nil), s.tagCache...)
 		s.tagCacheMu.Unlock()
-		w.Header().Set("Cache-Control", "private, max-age=15")
+		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, out)
 		return
 	}
@@ -814,7 +814,7 @@ func (s *Server) handleTags(w http.ResponseWriter, r *http.Request) {
 	}
 	s.tagCacheMu.Unlock()
 
-	w.Header().Set("Cache-Control", "private, max-age=15")
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -851,6 +851,7 @@ func (s *Server) handleUpdateVideoTags(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusInternalServerError, err)
 		return
 	}
+	s.InvalidateTagCache()
 	v, err := s.Catalog.GetVideo(r.Context(), id)
 	if err != nil {
 		writeErr(w, r, http.StatusNotFound, err)
@@ -955,6 +956,7 @@ func (s *Server) handleHideVideo(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusInternalServerError, err)
 		return
 	}
+	s.InvalidateTagCache()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1119,6 +1121,7 @@ func (s *Server) handleUploadVideo(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, r, http.StatusInternalServerError, err)
 			return
 		}
+		s.InvalidateTagCache()
 		if saved, err := s.Catalog.GetVideo(r.Context(), video.ID); err == nil {
 			video = saved
 		}

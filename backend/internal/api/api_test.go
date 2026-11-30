@@ -1994,6 +1994,74 @@ func TestInvalidateTagCachePublishesCatalogChangesImmediately(t *testing.T) {
 	}
 }
 
+func TestHandleUpdateVideoTagsInvalidatesTagCacheAndUsesNoStore(t *testing.T) {
+	ctx := context.Background()
+	cat, err := catalog.Open(t.TempDir() + "/catalog.db")
+	if err != nil {
+		t.Fatalf("open catalog: %v", err)
+	}
+	t.Cleanup(func() { _ = cat.Close() })
+
+	if err := cat.UpsertVideo(ctx, &catalog.Video{
+		ID:       "v-tag-cache",
+		DriveID:  "d1",
+		FileID:   "f1",
+		FileName: "clip.mp4",
+		Title:    "clip",
+	}); err != nil {
+		t.Fatalf("upsert video: %v", err)
+	}
+	if _, err := cat.CreateTagAndClassify(ctx, "科幻", "user"); err != nil {
+		t.Fatalf("create tag: %v", err)
+	}
+
+	server := &Server{Catalog: cat}
+	readTags := func() ([]TagDTO, string) {
+		rr := httptest.NewRecorder()
+		server.handleTags(rr, httptest.NewRequest(http.MethodGet, "/api/tags", nil))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET /api/tags status = %d, body = %s", rr.Code, rr.Body.String())
+		}
+		var out []TagDTO
+		if err := json.NewDecoder(rr.Body).Decode(&out); err != nil {
+			t.Fatalf("decode /api/tags: %v", err)
+		}
+		return out, rr.Header().Get("Cache-Control")
+	}
+
+	// Prime the 30-second server tag cache while the newly created tag has count 0.
+	initial, cacheControlMiss := readTags()
+	if cacheControlMiss != "no-store" {
+		t.Fatalf("cache miss Cache-Control = %q, want no-store", cacheControlMiss)
+	}
+	_, cacheControlHit := readTags()
+	if cacheControlHit != "no-store" {
+		t.Fatalf("cache hit Cache-Control = %q, want no-store", cacheControlHit)
+	}
+	if len(initial) != 1 || initial[0].Label != "科幻" || initial[0].Count != 0 {
+		t.Fatalf("initial tags = %#v, want 科幻 count 0", initial)
+	}
+
+	// Assigning the tag via PUT /admin/api/videos/{id}/tags must invalidate the cache immediately.
+	updateReq := requestWithRouteParam(
+		http.MethodPut,
+		"/admin/api/videos/v-tag-cache/tags",
+		"id",
+		"v-tag-cache",
+		strings.NewReader(`{"tags":["科幻"]}`),
+	)
+	updateRR := httptest.NewRecorder()
+	server.handleUpdateVideoTags(updateRR, updateReq)
+	if updateRR.Code != http.StatusOK {
+		t.Fatalf("PUT /videos/{id}/tags status = %d, body = %s", updateRR.Code, updateRR.Body.String())
+	}
+
+	after, _ := readTags()
+	if len(after) != 1 || after[0].Label != "科幻" || after[0].Count != 1 {
+		t.Fatalf("refreshed tags = %#v, want 科幻 count 1", after)
+	}
+}
+
 func TestShortsRouteRejectsRemovedPostEndpoint(t *testing.T) {
 	ctx := context.Background()
 	cat, err := catalog.Open(t.TempDir() + "/catalog.db")

@@ -175,6 +175,9 @@ func (a *AdminServer) handleUpdateVideo(w http.ResponseWriter, r *http.Request) 
 		reload = changed
 	}
 	if reload {
+		if a.OnTagsChanged != nil {
+			a.OnTagsChanged()
+		}
 		v, err = a.Catalog.GetVideo(r.Context(), id)
 		if err != nil {
 			writeErr(w, r, http.StatusInternalServerError, err)
@@ -244,6 +247,9 @@ func (a *AdminServer) handleDeleteVideo(w http.ResponseWriter, r *http.Request) 
 	}
 	if !result.OK {
 		result.OK = true
+	}
+	if a.OnTagsChanged != nil {
+		a.OnTagsChanged()
 	}
 	writeJSON(w, http.StatusOK, result)
 }
