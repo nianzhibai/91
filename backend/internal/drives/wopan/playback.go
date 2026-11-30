@@ -17,21 +17,20 @@ func (d *Driver) PlaybackSources(ctx context.Context, fileID string) ([]drives.P
 }
 
 func (d *Driver) playbackSources(ctx context.Context, fileID string) ([]drives.PlaybackSource, error) {
-	d.clientMu.Lock()
-	defer d.clientMu.Unlock()
-	if d.client == nil {
-		return nil, fmt.Errorf("wopan playback: driver not initialized")
-	}
 	var data []struct {
 		FID  string `json:"fid"`
 		M3U8 string `json:"m3u8"`
 	}
-	_, err := d.client.RequestWoHome("VideoDisplayFiles", sdk.Json{
-		"fids":      []string{fileID},
-		"userId":    d.client.Phone,
-		"spaceType": d.spaceType(),
-		"clientId":  sdk.DefaultClientID,
-	}, sdk.JsonSecret, &data, func(req *resty.Request) { req.SetContext(ctx) })
+	err := d.withClientAuthRetry(ctx, func() error {
+		data = nil
+		_, reqErr := d.client.RequestWoHome("VideoDisplayFiles", sdk.Json{
+			"fids":      []string{fileID},
+			"userId":    d.client.Phone,
+			"spaceType": d.spaceType(),
+			"clientId":  sdk.DefaultClientID,
+		}, sdk.JsonSecret, &data, func(req *resty.Request) { req.SetContext(ctx) })
+		return reqErr
+	})
 	if err != nil {
 		return nil, wopanRequestError("playback", err)
 	}

@@ -35,7 +35,10 @@ type Driver struct {
 	// The upstream SDK stores encryption and rotating-token state on WoClient
 	// without synchronization. Serialize SDK calls at the adapter boundary so a
 	// refresh cannot race another request or consume the same refresh token twice.
-	clientMu sync.Mutex
+	clientMu       sync.Mutex
+	tokenExpiresAt time.Time
+	tokenRefreshAt time.Time
+	now            func() time.Time
 
 	listMu       sync.Mutex
 	lastListAt   time.Time
@@ -45,6 +48,8 @@ type Driver struct {
 	fileIDMu sync.RWMutex
 	fidToID  map[string]string
 }
+
+const tokenRefreshLeeway = 5 * time.Minute
 
 type Config struct {
 	ID            string
@@ -66,10 +71,11 @@ func New(c Config) *Driver {
 		id:            c.ID,
 		rootID:        rootID,
 		familyID:      c.FamilyID,
-		accessToken:   c.AccessToken,
-		refreshToken:  c.RefreshToken,
+		accessToken:   strings.TrimSpace(c.AccessToken),
+		refreshToken:  strings.TrimSpace(c.RefreshToken),
 		onTokenUpdate: c.OnTokenUpdate,
 		uploadTempDir: strings.TrimSpace(c.UploadTempDir),
+		now:           time.Now,
 		listInterval:  800 * time.Millisecond,
 		listCooldown:  5 * time.Minute,
 		fidToID:       make(map[string]string),
@@ -83,6 +89,9 @@ func (d *Driver) RootID() string {
 }
 
 func (d *Driver) Init(ctx context.Context) error {
+	d.clientMu.Lock()
+	defer d.clientMu.Unlock()
+
 	d.client = sdk.New(
 		sdk.WithUA(sdk.DefaultUA),
 		sdk.WithClient(scopedproxy.NewHTTPClient(0)),
@@ -90,18 +99,137 @@ func (d *Driver) Init(ctx context.Context) error {
 	)
 	// WithUA configures uploads; dispatcher requests need the HTTP header too.
 	d.client.SetUserAgent(sdk.DefaultUA)
-	d.client.SetAccessToken(d.accessToken)
+	if d.accessToken != "" {
+		d.client.SetAccessToken(d.accessToken)
+	}
 	d.client.OnRefreshToken(func(access, refresh string) {
-		d.accessToken = access
-		d.refreshToken = refresh
-		if d.onTokenUpdate != nil {
-			d.onTokenUpdate(access, refresh)
-		}
+		d.applyRefreshedTokenLocked(access, refresh, 0)
 	})
-	// InitData 会触发一次 token 校验
+	if len(d.accessToken) < 16 && d.refreshToken != "" {
+		if err := d.refreshTokenLocked(ctx); err != nil {
+			return err
+		}
+	}
+	// InitData 会触发一次 token 校验（其中 AppQueryUser 走 api-user，SDK 不会自动刷新）
+	err := d.client.InitData()
+	if err != nil && d.refreshToken != "" && isWopanInitTokenError(err) {
+		if refreshErr := d.refreshTokenLocked(ctx); refreshErr != nil {
+			return refreshErr
+		}
+		err = d.client.InitData()
+	}
+	return err
+}
+
+func (d *Driver) nowTime() time.Time {
+	if d.now != nil {
+		return d.now()
+	}
+	return time.Now()
+}
+
+func (d *Driver) withClientAuthRetry(ctx context.Context, fn func() error) error {
 	d.clientMu.Lock()
 	defer d.clientMu.Unlock()
-	return d.client.InitData()
+	if d.client == nil {
+		return errors.New("driver not initialized")
+	}
+	if err := d.maybeRefreshBeforeRequestLocked(ctx); err != nil {
+		return err
+	}
+	err := fn()
+	if err == nil || d.refreshToken == "" || !isWopanTokenError(err) {
+		return err
+	}
+	if refreshErr := d.refreshTokenLocked(ctx); refreshErr != nil {
+		return refreshErr
+	}
+	return fn()
+}
+
+func (d *Driver) maybeRefreshBeforeRequestLocked(ctx context.Context) error {
+	if d.refreshToken == "" || d.tokenRefreshAt.IsZero() {
+		return nil
+	}
+	now := d.nowTime()
+	if now.Before(d.tokenRefreshAt) {
+		return nil
+	}
+	if err := d.refreshTokenLocked(ctx); err != nil {
+		if d.accessToken != "" && now.Before(d.tokenExpiresAt) {
+			applog.Warn(ctx, "proactive token refresh failed; continuing with current token", err,
+				"component", "wopan", "driveId", d.id)
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func (d *Driver) refreshTokenLocked(ctx context.Context) error {
+	if d.client == nil {
+		return errors.New("driver not initialized")
+	}
+	if d.refreshToken == "" {
+		return errors.New("empty refresh token")
+	}
+	d.client.SetRefreshToken(d.refreshToken)
+	resp, err := d.client.AppRefreshToken(func(req *resty.Request) {
+		if ctx != nil {
+			req.SetContext(ctx)
+		}
+	})
+	if err != nil {
+		applog.Warn(ctx, "token refresh failed", err, "component", "wopan", "driveId", d.id)
+		return err
+	}
+	access := strings.TrimSpace(resp.AccessToken)
+	if access == "" {
+		return errors.New("empty access token in refresh response")
+	}
+	refresh := strings.TrimSpace(resp.RefreshToken)
+	if refresh == "" {
+		refresh = d.refreshToken
+	}
+	d.client.SetAccessToken(access)
+	d.client.SetRefreshToken(refresh)
+	d.applyRefreshedTokenLocked(access, refresh, resp.ExpiresIn)
+	return nil
+}
+
+func (d *Driver) applyRefreshedTokenLocked(access, refresh string, expiresIn int) {
+	access = strings.TrimSpace(access)
+	refresh = strings.TrimSpace(refresh)
+	if access == "" {
+		return
+	}
+	if refresh == "" {
+		refresh = d.refreshToken
+	}
+	d.accessToken = access
+	d.refreshToken = refresh
+	if expiresIn > 0 {
+		d.tokenExpiresAt, d.tokenRefreshAt = nextTokenRefreshWindow(d.nowTime(), expiresIn)
+	} else {
+		d.tokenExpiresAt = time.Time{}
+		d.tokenRefreshAt = time.Time{}
+	}
+	if d.onTokenUpdate != nil {
+		d.onTokenUpdate(d.accessToken, d.refreshToken)
+	}
+}
+
+func nextTokenRefreshWindow(now time.Time, expiresInSeconds int) (time.Time, time.Time) {
+	if expiresInSeconds <= 0 {
+		return time.Time{}, time.Time{}
+	}
+	ttl := time.Duration(expiresInSeconds) * time.Second
+	expiresAt := now.Add(ttl)
+	leeway := tokenRefreshLeeway
+	if ttl <= 2*leeway {
+		leeway = ttl / 2
+	}
+	return expiresAt, expiresAt.Add(-leeway)
 }
 
 func (d *Driver) spaceType() string {
@@ -124,12 +252,13 @@ func (d *Driver) List(ctx context.Context, dirID string) ([]drives.Entry, error)
 			if err := d.waitForListSlotLocked(ctx); err != nil {
 				return nil, err
 			}
-			var err error
-			d.clientMu.Lock()
-			data, err = d.client.QueryAllFiles(d.spaceType(), dirID, pageNum, pageSize, 0, d.familyID, func(req *resty.Request) {
-				req.SetContext(ctx)
+			err := d.withClientAuthRetry(ctx, func() error {
+				var reqErr error
+				data, reqErr = d.client.QueryAllFiles(d.spaceType(), dirID, pageNum, pageSize, 0, d.familyID, func(req *resty.Request) {
+					req.SetContext(ctx)
+				})
+				return reqErr
 			})
-			d.clientMu.Unlock()
 			if err == nil {
 				break
 			}
@@ -165,11 +294,14 @@ func (d *Driver) Stat(ctx context.Context, fileID string) (*drives.Entry, error)
 }
 
 func (d *Driver) StreamURL(ctx context.Context, fileID string) (*drives.StreamLink, error) {
-	d.clientMu.Lock()
-	data, err := d.client.GetDownloadUrlV2([]string{fileID}, func(req *resty.Request) {
-		req.SetContext(ctx)
+	var data *sdk.GetDownloadUrlV2Data
+	err := d.withClientAuthRetry(ctx, func() error {
+		var reqErr error
+		data, reqErr = d.client.GetDownloadUrlV2([]string{fileID}, func(req *resty.Request) {
+			req.SetContext(ctx)
+		})
+		return reqErr
 	})
-	d.clientMu.Unlock()
 	if err != nil {
 		return nil, wopanRequestError("download url", err)
 	}
@@ -202,17 +334,20 @@ func (d *Driver) Upload(ctx context.Context, parentID, name string, r io.Reader,
 	if _, err := io.Copy(tmp, r); err != nil {
 		return "", err
 	}
-	if _, err := tmp.Seek(0, 0); err != nil {
-		return "", err
-	}
-	d.clientMu.Lock()
-	fid, err := d.client.Upload2C(d.spaceType(), sdk.Upload2CFile{
-		Name:        name,
-		Size:        size,
-		Content:     tmp,
-		ContentType: "application/octet-stream",
-	}, parentID, d.familyID, sdk.Upload2COption{Ctx: ctx})
-	d.clientMu.Unlock()
+	var fid string
+	err = d.withClientAuthRetry(ctx, func() error {
+		if _, seekErr := tmp.Seek(0, io.SeekStart); seekErr != nil {
+			return seekErr
+		}
+		var reqErr error
+		fid, reqErr = d.client.Upload2C(d.spaceType(), sdk.Upload2CFile{
+			Name:        name,
+			Size:        size,
+			Content:     tmp,
+			ContentType: "application/octet-stream",
+		}, parentID, d.familyID, sdk.Upload2COption{Ctx: ctx})
+		return reqErr
+	})
 	if err != nil {
 		return "", fmt.Errorf("wopan upload: %w", err)
 	}
@@ -247,11 +382,11 @@ func (d *Driver) Rename(ctx context.Context, fileID, newName string) error {
 	if cached := d.cachedDeleteFileID(fileID); cached != "" {
 		renameID = cached
 	}
-	d.clientMu.Lock()
-	err := d.client.RenameFileOrDirectory(d.spaceType(), 1, renameID, newName, d.familyID, func(req *resty.Request) {
-		req.SetContext(ctx)
+	err := d.withClientAuthRetry(ctx, func() error {
+		return d.client.RenameFileOrDirectory(d.spaceType(), 1, renameID, newName, d.familyID, func(req *resty.Request) {
+			req.SetContext(ctx)
+		})
 	})
-	d.clientMu.Unlock()
 	if err != nil {
 		return wopanRequestError("rename", err)
 	}
@@ -295,12 +430,11 @@ func (d *Driver) RemoveSource(ctx context.Context, source drives.SourceFile) err
 }
 
 func (d *Driver) deleteFileByObjectID(ctx context.Context, fileID string) error {
-	d.clientMu.Lock()
-	err := d.client.DeleteFile(d.spaceType(), nil, []string{fileID}, func(req *resty.Request) {
-		req.SetContext(ctx)
+	return d.withClientAuthRetry(ctx, func() error {
+		return d.client.DeleteFile(d.spaceType(), nil, []string{fileID}, func(req *resty.Request) {
+			req.SetContext(ctx)
+		})
 	})
-	d.clientMu.Unlock()
-	return err
 }
 
 func (d *Driver) resolveDeleteFileID(ctx context.Context, source drives.SourceFile) (string, error) {
@@ -330,12 +464,13 @@ func (d *Driver) findDeleteFileIDInParent(ctx context.Context, parentID string, 
 			if err := d.waitForListSlotLocked(ctx); err != nil {
 				return "", err
 			}
-			var err error
-			d.clientMu.Lock()
-			data, err = d.client.QueryAllFiles(d.spaceType(), parentID, pageNum, pageSize, 0, d.familyID, func(req *resty.Request) {
-				req.SetContext(ctx)
+			err := d.withClientAuthRetry(ctx, func() error {
+				var reqErr error
+				data, reqErr = d.client.QueryAllFiles(d.spaceType(), parentID, pageNum, pageSize, 0, d.familyID, func(req *resty.Request) {
+					req.SetContext(ctx)
+				})
+				return reqErr
 			})
-			d.clientMu.Unlock()
 			if err == nil {
 				break
 			}
@@ -376,11 +511,14 @@ func (d *Driver) EnsureDir(ctx context.Context, pathFromRoot string) (string, er
 			return "", err
 		}
 		if childID == "" {
-			d.clientMu.Lock()
-			resp, err := d.client.CreateDirectory(d.spaceType(), currentID, name, d.familyID, func(req *resty.Request) {
-				req.SetContext(ctx)
+			var resp *sdk.CreateDirectoryData
+			err := d.withClientAuthRetry(ctx, func() error {
+				var reqErr error
+				resp, reqErr = d.client.CreateDirectory(d.spaceType(), currentID, name, d.familyID, func(req *resty.Request) {
+					req.SetContext(ctx)
+				})
+				return reqErr
 			})
-			d.clientMu.Unlock()
 			if err != nil {
 				return "", wopanRequestError("mkdir "+name, err)
 			}
@@ -557,6 +695,49 @@ func isWopanRateLimitError(err error) bool {
 		http.StatusGatewayTimeout,
 		509,
 	)
+}
+
+func isWopanTokenError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, sdk.ErrInvalidAccessToken) {
+		return true
+	}
+	if drives.ErrorMentionsHTTPStatus(err, http.StatusUnauthorized) {
+		return true
+	}
+	text := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"rsp_code: 1001",
+		"code: 1001",
+		"无效的令牌",
+		"无效登录信息",
+		"登录超时",
+		"登录已失效",
+		"invalid access token",
+		"token expired",
+		"expired token",
+		"invalid token",
+		"token is invalid",
+	} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWopanInitTokenError(err error) bool {
+	if isWopanTokenError(err) {
+		return true
+	}
+	if err == nil {
+		return false
+	}
+	// InitPhone uses ChannelAPIUser, where the upstream SDK disables its own
+	// rsp_code 9999 auto-refresh retry.
+	return strings.Contains(strings.ToLower(err.Error()), "rsp_code: 9999")
 }
 
 func guessMime(name string) string {
