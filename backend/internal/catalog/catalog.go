@@ -85,6 +85,10 @@ func Open(path string) (*Catalog, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate administrator setup: %w", err)
 	}
+	if err := c.migrateUserVideoReactions(context.Background()); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate user video reactions: %w", err)
+	}
 	return c, nil
 }
 
@@ -164,6 +168,7 @@ type Video struct {
 	AncestorDirIDs     []string  `json:"ancestorDirIds,omitempty"`
 	AncestorDirNames   []string  `json:"ancestorDirNames,omitempty"`
 	DirName            string    `json:"dirName"`
+	DirPath            string    `json:"-"`
 	Title              string    `json:"title"`
 	Author             string    `json:"author"`
 	Tags               []string  `json:"tags"`
@@ -217,17 +222,6 @@ type VideoSummary struct {
 	Dislikes           int
 	Badges             []string
 	PublishedAt        time.Time
-}
-
-// RecommendationCandidateParams describes one bounded recommendation pool.
-// Tags are matched as a single "any tag" filter so callers do not need to run
-// one public-list query per tag. Empty Tags selects from the whole public
-// library.
-type RecommendationCandidateParams struct {
-	Tags               []string
-	ExcludeIDs         []string
-	ThumbnailReadyOnly bool
-	Limit              int
 }
 
 // VideoCollectionOrderItem is the smallest projection needed to calculate a
@@ -601,61 +595,6 @@ func (c *Catalog) ListVideosByDriveID(ctx context.Context, driveID string, limit
 		out = append(out, v)
 	}
 	return out, nil
-}
-
-// IncrementLike 原子 +1，返回最新点赞数
-func (c *Catalog) IncrementLike(ctx context.Context, id string) (int, error) {
-	tx, err := c.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	now := time.Now().UnixMilli()
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE videos SET likes = likes + 1, last_liked_at = ?, updated_at = ? WHERE id = ?`,
-		now, now, id); err != nil {
-		return 0, err
-	}
-	var likes int
-	if err := tx.QueryRowContext(ctx, `SELECT likes FROM videos WHERE id = ?`, id).Scan(&likes); err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return likes, nil
-}
-
-// DecrementLike 原子 -1（不会减到负数），返回最新点赞数。
-// 视频不存在时返回 sql.ErrNoRows。
-func (c *Catalog) DecrementLike(ctx context.Context, id string) (int, error) {
-	tx, err := c.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	now := time.Now().UnixMilli()
-	res, err := tx.ExecContext(ctx,
-		`UPDATE videos
-		    SET likes = MAX(likes - 1, 0),
-		        last_liked_at = CASE WHEN likes <= 1 THEN 0 ELSE last_liked_at END,
-		        updated_at = ?
-		  WHERE id = ?`,
-		now, id)
-	if err != nil {
-		return 0, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return 0, sql.ErrNoRows
-	}
-	var likes int
-	if err := tx.QueryRowContext(ctx, `SELECT likes FROM videos WHERE id = ?`, id).Scan(&likes); err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return likes, nil
 }
 
 // IncrementView 原子 +1，返回最新观看数。视频不存在时返回 sql.ErrNoRows。
@@ -1573,6 +1512,12 @@ func deleteVideoRowTx(ctx context.Context, tx *sql.Tx, id string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM video_reaction_visits WHERE video_id = ?`, id); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM user_video_reactions WHERE video_id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM user_video_events WHERE video_id = ?`, id); err != nil {
+		return err
+	}
 	if err := deleteDriveScanMissForVideoTx(ctx, tx, id); err != nil {
 		return err
 	}
@@ -2072,6 +2017,8 @@ func (c *Catalog) restoreDeletedVideoDirect(
 		`DELETE FROM video_tags WHERE video_id = ?`,
 		`DELETE FROM video_shares WHERE video_id = ?`,
 		`DELETE FROM video_reaction_visits WHERE video_id = ?`,
+		`DELETE FROM user_video_reactions WHERE video_id = ?`,
+		`DELETE FROM user_video_events WHERE video_id = ?`,
 	} {
 		if _, err := tx.ExecContext(ctx, statement, id); err != nil {
 			return DeletedVideoRestoreResult{}, err
@@ -2890,78 +2837,6 @@ COALESCE(videos.views, 0), COALESCE(videos.favorites, 0),
 COALESCE(videos.comments, 0), COALESCE(videos.likes, 0), COALESCE(videos.dislikes, 0),
 COALESCE(videos.badges, '[]'), videos.published_at
 `
-
-// ListRecommendationCandidates loads one small, latest-first candidate window
-// using the same public visibility and deduplication rules as video listings.
-// It deliberately returns VideoSummary rather than the full persistence model:
-// recommendation cards do not need hashes, storage paths or processing state.
-func (c *Catalog) ListRecommendationCandidates(ctx context.Context, p RecommendationCandidateParams) ([]*VideoSummary, error) {
-	if p.Limit <= 0 {
-		return nil, nil
-	}
-
-	tags := uniqueStrings(cleanLabels(p.Tags))
-	excluded := cleanVideoIDs(p.ExcludeIDs)
-	where := []string{
-		"COALESCE(videos.hidden, 0) = 0",
-		activeDriveWhereSQL,
-		uniqueVideoWhereSQL,
-	}
-	args := make([]any, 0, len(tags)+len(excluded)+1)
-
-	if p.ThumbnailReadyOnly {
-		where = append(where, "COALESCE(videos.thumbnail_url, '') != ''")
-	}
-	if len(tags) > 0 {
-		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(tags)), ",")
-		where = append(where, `videos.id IN (
-			SELECT representative.representative_id
-			  FROM video_tags vt
-			  JOIN tags tag_filter ON tag_filter.id = vt.tag_id
-			  JOIN videos tagged ON tagged.id = vt.video_id
-			  JOIN video_dedup_representatives representative
-			    ON representative.video_id = tagged.id
-			 WHERE tag_filter.label COLLATE NOCASE IN (`+placeholders+`)
-			   AND COALESCE(tagged.hidden, 0) = 0
-		)`)
-		for _, tag := range tags {
-			args = append(args, tag)
-		}
-	}
-	if len(excluded) > 0 {
-		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(excluded)), ",")
-		where = append(where, "videos.id NOT IN ("+placeholders+")")
-		for _, id := range excluded {
-			args = append(args, id)
-		}
-	}
-	args = append(args, p.Limit)
-
-	rows, err := c.db.QueryContext(ctx,
-		`SELECT `+videoSummaryCols+` FROM videos
-		  WHERE `+strings.Join(where, " AND ")+`
-		  ORDER BY videos.published_at DESC, videos.id ASC
-		  LIMIT ?`,
-		args...,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	out := make([]*VideoSummary, 0, p.Limit)
-	for rows.Next() {
-		video, err := scanVideoSummary(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, video)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
 
 // VisibleVideoSummariesByIDs loads only the fields rendered by public video
 // cards. Detail, playback and maintenance fields deliberately stay out of this
@@ -4179,7 +4054,7 @@ func (c *Catalog) DeleteSettings(ctx context.Context, keys ...string) error {
 const allVideoCols = `
 id, drive_id, file_id, COALESCE(file_name, ''), COALESCE(content_hash, ''), source_mod_time,
 COALESCE(sampled_sha256, ''), COALESCE(fingerprint_status, 'pending'), COALESCE(fingerprint_error, ''),
-COALESCE(parent_id, ''), COALESCE(ancestor_dir_ids, ''), COALESCE(ancestor_dir_names, ''), COALESCE(dir_name, ''), title, COALESCE(author, ''), COALESCE(tags, '[]'),
+COALESCE(parent_id, ''), COALESCE(ancestor_dir_ids, ''), COALESCE(ancestor_dir_names, ''), COALESCE(dir_name, ''), COALESCE(dir_path, ''), title, COALESCE(author, ''), COALESCE(tags, '[]'),
 duration_seconds, COALESCE(size_bytes, 0), COALESCE(ext, ''), COALESCE(thumbnail_url, ''), COALESCE(thumbnail_updated_at, 0), COALESCE(thumbnail_source, ''),
 COALESCE(preview_file_id, ''), COALESCE(preview_local, ''), COALESCE(preview_updated_at, 0), COALESCE(preview_status, 'pending'),
 COALESCE(media_status, 'pending'),
@@ -4293,7 +4168,7 @@ func scanVideo(row rowScanner) (*Video, error) {
 	err := row.Scan(
 		&v.ID, &v.DriveID, &v.FileID, &v.FileName, &v.ContentHash, &v.SourceModTime,
 		&v.SampledSHA256, &v.FingerprintStatus, &v.FingerprintError,
-		&v.ParentID, &ancestorDirIDsJSON, &ancestorDirNamesJSON, &v.DirName, &v.Title, &v.Author, &tagsJSON,
+		&v.ParentID, &ancestorDirIDsJSON, &ancestorDirNamesJSON, &v.DirName, &v.DirPath, &v.Title, &v.Author, &tagsJSON,
 		&v.DurationSeconds, &v.Size, &v.Ext, &v.ThumbnailURL, &thumbnailUpdatedAt, &v.ThumbnailSource,
 		&v.PreviewFileID, &v.PreviewLocal, &previewUpdatedAt, &v.PreviewStatus,
 		&v.MediaStatus,

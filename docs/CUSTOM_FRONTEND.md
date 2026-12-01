@@ -150,6 +150,7 @@ await client.admin.updateSettings({ theme: "light" });
 | 登录 | POST `/api/auth/login`，浏览器保存 HttpOnly Cookie；GET `/api/auth/me` 查询身份，POST `/api/auth/logout` 撤销会话 |
 | 权限 | 普通用户接口也需要登录；管理操作由服务端检查角色。401 为缺少有效会话，403 为权限不足 |
 | 列表 | `page` 从 1 开始。feed 首次指定 `kind=listing/recommend/latest`、空 token、cursor=0，之后沿用 token 和返回游标；410 时重新建立 feed |
+| 互动与推荐 | 互动按登录账号持久化，推荐统一使用 `PUT /api/video/{id}/reaction`（`visitId` 已废弃并忽略）；旧 `POST/DELETE /api/video/{id}/like` 已废弃且改为按账号幂等（不再累加计数）。短视频 `GET /api/shorts/next` 支持传 `after` 做续播引导并自动返回账号级 `reaction`，播放行为通过 `POST /api/shorts/events`（或 SDK `createShortsTelemetry`）批量上报。机制详见 [推荐、账号互动与短视频遥测](RECOMMENDATIONS.md) |
 | 播放 | 获取 sources；`unknown` 通过 `resolveUrl` 解析；`processing` 根据用户选择 POST `prepareUrl`，随后轮询。离开播放器时停止请求，过期地址重新解析 |
 | 媒体 | `file` 支持浏览器文件播放，`hls` 使用原生 HLS 或 hls.js。后端可能代理或跳转上游；不要把管理凭据附加到第三方媒体 URL |
 | 配置 | GET YAML 并保存 ETag；PUT 时带 If-Match。409 时重新读取并让用户处理冲突，避免自动覆盖 |

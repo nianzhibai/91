@@ -59,6 +59,29 @@ VALUES
   ('final', 'visit-shared-0001', 'like', 4, 4)`); err != nil {
 		t.Fatalf("seed reactions: %v", err)
 	}
+	aliceID, err := cat.CreateUser(ctx, "alice", "hash", "user")
+	if err != nil {
+		t.Fatalf("create alice: %v", err)
+	}
+	bobID, err := cat.CreateUser(ctx, "bob", "hash", "user")
+	if err != nil {
+		t.Fatalf("create bob: %v", err)
+	}
+	if _, err := cat.db.ExecContext(ctx, `
+INSERT INTO user_video_reactions (user_id, video_id, reaction, created_at, updated_at)
+VALUES
+  (?, 'old-a', 'dislike', 4, 5),
+  (?, 'final', 'like', 4, 4),
+  (?, 'old-b', 'like', 2, 2)`, aliceID, aliceID, bobID); err != nil {
+		t.Fatalf("seed user reactions: %v", err)
+	}
+	if _, err := cat.db.ExecContext(ctx, `
+INSERT INTO user_video_events (user_id, video_id, source, kind, watch_ms, duration_ms, loop_count, created_at)
+VALUES
+  (?, 'old-a', 'shorts', 'complete', 5000, 5000, 1, 100),
+  (?, 'old-b', 'shorts', 'partial', 2000, 5000, 0, 200)`, aliceID, bobID); err != nil {
+		t.Fatalf("seed user video events: %v", err)
+	}
 	if _, err := cat.db.ExecContext(ctx, `
 INSERT INTO video_shares (id, token_hash, video_id, created_at)
 VALUES ('share-a', 'token-a', 'old-a', 1), ('share-b', 'token-b', 'old-b', 2)`); err != nil {
@@ -143,6 +166,28 @@ SELECT vt.source
 	}
 	if sharedReaction != "dislike" {
 		t.Fatalf("merged reaction = %q, want latest dislike", sharedReaction)
+	}
+	var mergedUserReactions, staleUserReactions, mergedUserEvents, staleUserEvents int
+	if err := cat.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_video_reactions WHERE video_id = 'final'`).Scan(&mergedUserReactions); err != nil {
+		t.Fatalf("count merged user reactions: %v", err)
+	}
+	if err := cat.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_video_reactions WHERE video_id IN ('old-a', 'old-b')`).Scan(&staleUserReactions); err != nil {
+		t.Fatalf("count stale user reactions: %v", err)
+	}
+	if err := cat.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_video_events WHERE video_id = 'final'`).Scan(&mergedUserEvents); err != nil {
+		t.Fatalf("count merged user events: %v", err)
+	}
+	if err := cat.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_video_events WHERE video_id IN ('old-a', 'old-b')`).Scan(&staleUserEvents); err != nil {
+		t.Fatalf("count stale user events: %v", err)
+	}
+	if mergedUserReactions != 2 || staleUserReactions != 0 || mergedUserEvents != 2 || staleUserEvents != 0 {
+		t.Fatalf("merged user state = reactions:%d stale_reactions:%d events:%d stale_events:%d", mergedUserReactions, staleUserReactions, mergedUserEvents, staleUserEvents)
+	}
+	if got, err := cat.UserReactionByVideoID(ctx, aliceID, "final"); err != nil || got != VideoReactionDislike {
+		t.Fatalf("alice merged user reaction = %q err=%v, want latest dislike", got, err)
+	}
+	if got, err := cat.UserReactionByVideoID(ctx, bobID, "final"); err != nil || got != VideoReactionLike {
+		t.Fatalf("bob merged user reaction = %q err=%v, want like", got, err)
 	}
 	var completedVideoID string
 	if err := cat.db.QueryRowContext(ctx, `SELECT completed_video_id FROM remote_upload_jobs WHERE id = 'upload-a'`).Scan(&completedVideoID); err != nil {

@@ -129,6 +129,9 @@ func (a *AdminServer) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusInternalServerError, err)
 		return
 	}
+	if a.OnUserDeleted != nil {
+		a.OnUserDeleted(id)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

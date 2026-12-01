@@ -724,7 +724,7 @@ func TestRestoreRejectsCrossKindDriveIDConflict(t *testing.T) {
 	}
 }
 
-func TestRestorePreservesVisitReactionIdempotency(t *testing.T) {
+func TestRestorePreservesLegacyVisitReactionRows(t *testing.T) {
 	env := newTestBackupEnv(t)
 	ctx := context.Background()
 	now := time.Now()
@@ -735,13 +735,24 @@ func TestRestorePreservesVisitReactionIdempotency(t *testing.T) {
 	}
 	if err := env.cat.UpsertVideo(ctx, &catalog.Video{
 		ID: "reaction-video", DriveID: "reaction-cloud-drive", FileID: "reaction-file",
-		Title: "Reaction Video", Size: 1, Ext: "mp4", PublishedAt: now, CreatedAt: now, UpdatedAt: now,
+		Title: "Reaction Video", Size: 1, Ext: "mp4", Likes: 1, PublishedAt: now, CreatedAt: now, UpdatedAt: now,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	const visitID = "restore-visit-000000000001"
-	if result, err := env.cat.SetVisitReaction(ctx, "reaction-video", visitID, catalog.VideoReactionLike); err != nil || result.Likes != 1 {
-		t.Fatalf("initial reaction = %+v err=%v", result, err)
+	ts := now.UnixMilli()
+	rawDB, err := sql.Open("sqlite", env.cfg.Storage.DBPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+INSERT INTO video_reaction_visits (video_id, visit_id, reaction, created_at, updated_at)
+VALUES ('reaction-video', ?, 'like', ?, ?)`, visitID, ts, ts); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy visit reaction: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
 	}
 	record := createAndWaitForBackup(t, env.manager, BackupSelection{CloudDrives: true})
 	if _, err := env.manager.PrepareRestore(ctx, record.ID); err != nil {
@@ -768,15 +779,111 @@ func TestRestorePreservesVisitReactionIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("restored reaction video: %v", err)
 	}
-	if restoredVideo.Hidden {
-		t.Fatalf("restored reaction video is unexpectedly hidden: %+v", restoredVideo)
+	if restoredVideo.Hidden || restoredVideo.Likes != 1 {
+		t.Fatalf("restored reaction video = %+v, want visible with likes=1", restoredVideo)
 	}
-	result, err := restored.SetVisitReaction(ctx, "reaction-video", visitID, catalog.VideoReactionLike)
+	checkDB, err := sql.Open("sqlite", env.cfg.Storage.DBPath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Likes != 1 || result.Reaction != catalog.VideoReactionLike {
-		t.Fatalf("replayed restored reaction = %+v, want one idempotent like", result)
+	defer checkDB.Close()
+	var restoredReaction string
+	if err := checkDB.QueryRowContext(ctx,
+		`SELECT reaction FROM video_reaction_visits WHERE video_id = 'reaction-video' AND visit_id = ?`,
+		visitID,
+	).Scan(&restoredReaction); err != nil {
+		t.Fatalf("read restored legacy visit reaction: %v", err)
+	}
+	if restoredReaction != string(catalog.VideoReactionLike) {
+		t.Fatalf("restored visit reaction = %q, want like", restoredReaction)
+	}
+}
+
+func TestRestoreMapsUserVideoReactionsByUsernameAndExcludesEvents(t *testing.T) {
+	env := newTestBackupEnv(t)
+	ctx := context.Background()
+	now := time.Now()
+	if err := env.cat.UpsertDrive(ctx, &catalog.Drive{
+		ID: "user-reaction-drive", Kind: "quark", Name: "User Reaction Cloud", RootID: "0",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.cat.UpsertVideo(ctx, &catalog.Video{
+		ID: "user-reaction-video", DriveID: "user-reaction-drive", FileID: "file-1",
+		Title: "User Reaction Video", Size: 1, Ext: "mp4", PublishedAt: now, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.cat.CreateUser(ctx, "alice", "hash-a", "user"); err != nil {
+		t.Fatal(err)
+	}
+	sourceBobID, err := env.cat.CreateUser(ctx, "Bob", "hash-b", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, err := env.cat.SetUserReaction(ctx, sourceBobID, "user-reaction-video", catalog.VideoReactionLike); err != nil || result.Likes != 1 {
+		t.Fatalf("initial user reaction = %+v err=%v", result, err)
+	}
+	if persisted, err := env.cat.RecordUserVideoEvents(ctx, sourceBobID, []catalog.UserVideoEventInput{
+		{VideoID: "user-reaction-video", Kind: catalog.UserVideoEventComplete, WatchMS: 5000, DurationMS: 5000},
+	}, now); err != nil || len(persisted) != 1 {
+		t.Fatalf("record watch event = %+v err=%v", persisted, err)
+	}
+
+	record := createAndWaitForBackup(t, env.manager, BackupSelection{CloudDrives: true, UserInfo: true})
+
+	// Replace users in the target so "bob" gets a different numeric user_id
+	// than in the archive, proving mergeUserVideoReactions remaps by username
+	// (case-insensitively) and user_video_events stay deployment-local.
+	if err := env.cat.DeleteUser(ctx, sourceBobID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.cat.CreateUser(ctx, "extra-user", "hash-x", "user"); err != nil {
+		t.Fatal(err)
+	}
+	targetBobID, err := env.cat.CreateUser(ctx, "bob", "hash-b2", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if targetBobID == sourceBobID {
+		t.Fatalf("expected targetBobID (%d) to differ from sourceBobID (%d)", targetBobID, sourceBobID)
+	}
+
+	if _, err := env.manager.PrepareRestore(ctx, record.ID); err != nil {
+		t.Fatal(err)
+	}
+	env.manager.Close()
+	if err := env.cat.Close(); err != nil {
+		t.Fatal(err)
+	}
+	applied, err := ApplyPendingRestore(env.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err := catalog.Open(env.cfg.Storage.DBPath)
+	if err != nil {
+		_ = RollbackAppliedRestore(applied, err)
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	if err := CommitAppliedRestore(applied); err != nil {
+		t.Fatal(err)
+	}
+
+	gotReaction, err := restored.UserReactionByVideoID(ctx, targetBobID, "user-reaction-video")
+	if err != nil || gotReaction != catalog.VideoReactionLike {
+		t.Fatalf("restored reaction for remapped bob(%d) = %q err=%v, want like", targetBobID, gotReaction, err)
+	}
+	replayed, err := restored.SetUserReaction(ctx, targetBobID, "user-reaction-video", catalog.VideoReactionLike)
+	if err != nil || replayed.Likes != 1 {
+		t.Fatalf("idempotent re-like after restore = %+v err=%v, want likes=1", replayed, err)
+	}
+	signals, err := restored.LoadUserWatchSignals(ctx, targetBobID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(signals.Events) != 0 {
+		t.Fatalf("restored watch events = %+v, want 0 (user_video_events is localRows)", signals.Events)
 	}
 }
 

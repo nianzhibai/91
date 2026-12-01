@@ -46,7 +46,7 @@ func TestIncrementViewStoresLastViewedAt(t *testing.T) {
 	}
 }
 
-func TestIncrementLikeStoresLastLikedAt(t *testing.T) {
+func TestSetUserReactionStoresAndClearsLastLikedAt(t *testing.T) {
 	ctx := context.Background()
 	cat, err := Open(t.TempDir() + "/catalog.db")
 	if err != nil {
@@ -57,6 +57,11 @@ func TestIncrementLikeStoresLastLikedAt(t *testing.T) {
 			t.Fatalf("close catalog: %v", err)
 		}
 	})
+
+	userID, err := cat.CreateUser(ctx, "viewer", "hash", "user")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
 
 	now := time.Now()
 	if err := cat.UpsertVideo(ctx, &Video{
@@ -71,8 +76,8 @@ func TestIncrementLikeStoresLastLikedAt(t *testing.T) {
 		t.Fatalf("seed video: %v", err)
 	}
 
-	if _, err := cat.IncrementLike(ctx, "video-1"); err != nil {
-		t.Fatalf("increment like: %v", err)
+	if _, err := cat.SetUserReaction(ctx, userID, "video-1", VideoReactionLike); err != nil {
+		t.Fatalf("like video: %v", err)
 	}
 	got, err := cat.GetVideo(ctx, "video-1")
 	if err != nil {
@@ -85,8 +90,8 @@ func TestIncrementLikeStoresLastLikedAt(t *testing.T) {
 		t.Fatal("last liked time was not stored")
 	}
 
-	if _, err := cat.DecrementLike(ctx, "video-1"); err != nil {
-		t.Fatalf("decrement like: %v", err)
+	if _, err := cat.ClearUserLike(ctx, userID, "video-1"); err != nil {
+		t.Fatalf("unlike video: %v", err)
 	}
 	got, err = cat.GetVideo(ctx, "video-1")
 	if err != nil {
@@ -134,11 +139,15 @@ func TestThumbnailRevisionOnlyChangesWhenThumbnailChanges(t *testing.T) {
 		t.Fatal("thumbnail revision was not initialized")
 	}
 
+	userID, err := cat.CreateUser(ctx, "viewer", "hash", "user")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
 	if _, err := cat.IncrementView(ctx, "video-1"); err != nil {
 		t.Fatalf("increment view: %v", err)
 	}
-	if _, err := cat.IncrementLike(ctx, "video-1"); err != nil {
-		t.Fatalf("increment like: %v", err)
+	if _, err := cat.SetUserReaction(ctx, userID, "video-1", VideoReactionLike); err != nil {
+		t.Fatalf("like video: %v", err)
 	}
 	afterMetadata, err := cat.GetVideo(ctx, "video-1")
 	if err != nil {

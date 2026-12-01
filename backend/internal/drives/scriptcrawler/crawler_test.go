@@ -999,7 +999,11 @@ func TestCrawlerProcessItemKeepsExistingNearDuplicateEvenWhenCandidateLarger(t *
 			}
 			writeScriptCrawlerWebP(t, mediaasset.ThumbnailPathInDir(commonThumbDir, smallerID))
 			seedNearDuplicateSignature(t, cat, ffmpeg, smallerID)
-			if _, err := cat.SetVisitReaction(ctx, smallerID, "visit-1234567890123456", catalog.VideoReactionLike); err != nil {
+			userID, err := cat.CreateUser(ctx, "crawler-viewer", "hash", "user")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := cat.SetUserReaction(ctx, userID, smallerID, catalog.VideoReactionLike); err != nil {
 				t.Fatal(err)
 			}
 			if err := cat.CreateVideoShare(ctx, "share", "share-token", smallerID, time.Now()); err != nil {

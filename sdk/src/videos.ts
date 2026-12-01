@@ -44,6 +44,9 @@ export type ShortsFeedItem = ShortsItem & {
 
 export type ShortsNextResponse = Omit<Schema<"shortsFeedResponse">, "items"> & { items: ShortsFeedItem[] };
 
+export type ShortsWatchEventInput = Schema<"shortsEventInput">;
+export type ShortsEventsResponse = Schema<"shortsEventsResponse">;
+
 export class ShortsFeedExpiredError extends Error {
   constructor() {
     super("Shorts feed expired");
@@ -316,8 +319,10 @@ export function createVideoClient(http: Transport) {
     return post<{ views: number }>(`/api/video/${encodeURIComponent(id)}/view`);
   }
 
-  /** Legacy counter-style like endpoint used by the immersive shorts UI. */
-
+  /**
+   * @deprecated Use `setReaction` instead. Account-scoped and idempotent:
+   * repeated likes do not accumulate, and unliking preserves an existing dislike.
+   */
   async function setLike(id: string, liked: boolean): Promise<number> {
     const result = await post<{ likes: number }>(
       `/api/video/${encodeURIComponent(id)}/like`,
@@ -330,14 +335,19 @@ export function createVideoClient(http: Transport) {
     return result.likes;
   }
 
+  /**
+   * Sets the authenticated account's reaction (`none` | `like` | `dislike`).
+   * Pass `""` for `visitId`; `visitId` is deprecated and ignored by the backend.
+   */
   async function setReaction(
     id: string,
     visitId: string,
     reaction: VideoReaction
   ): Promise<VideoReactionResult> {
+    const payload = visitId ? { visitId, reaction } : { reaction };
     const result = await post<VideoReactionResult>(
       `/api/video/${encodeURIComponent(id)}/reaction`,
-      { visitId, reaction },
+      payload,
       "PUT"
     );
     if (
@@ -364,7 +374,12 @@ export function createVideoClient(http: Transport) {
     cursor: number,
     count: number,
     mode: ShortsFeedMode = "recommend",
-    options: { signal?: AbortSignal; visitId?: string } = {}
+    options: {
+      signal?: AbortSignal;
+      /** @deprecated Ignored by the backend; authenticated callers receive account reactions automatically. */
+      visitId?: string;
+      after?: string;
+    } = {}
   ): Promise<ShortsNextResponse> {
     const params = new URLSearchParams({
       cursor: String(cursor),
@@ -373,6 +388,7 @@ export function createVideoClient(http: Transport) {
     });
     if (feedToken) params.set("feedToken", feedToken);
     if (options.visitId) params.set("visitId", options.visitId);
+    if (options.after) params.set("after", options.after);
 
     let result: ShortsNextResponse;
     try {
@@ -407,6 +423,18 @@ export function createVideoClient(http: Transport) {
       throw new Error("Invalid /api/shorts/next response");
     }
     return result;
+  }
+
+  function reportShortsEvents(
+    events: ShortsWatchEventInput[],
+    options: { signal?: AbortSignal; keepalive?: boolean } = {}
+  ): Promise<ShortsEventsResponse> {
+    return http.request<ShortsEventsResponse>("/api/shorts/events", {
+      method: "POST",
+      body: JSON.stringify({ events }),
+      signal: options.signal,
+      keepalive: options.keepalive,
+    });
   }
 
   function prewarmShorts(
@@ -448,6 +476,7 @@ export function createVideoClient(http: Transport) {
     setReaction,
     listTags,
     getShorts,
+    reportShortsEvents,
     prewarmShorts
   };
 }

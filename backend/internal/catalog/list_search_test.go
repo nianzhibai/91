@@ -233,7 +233,7 @@ func TestOpenBackfillsVideoDirectoryPaths(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := cat.db.ExecContext(ctx, `DROP TRIGGER sync_video_dir_path_on_insert; DROP TRIGGER sync_video_dir_path_on_update; ALTER TABLE videos DROP COLUMN dir_path`); err != nil {
+	if _, err := cat.db.ExecContext(ctx, `DROP INDEX IF EXISTS idx_videos_canonical_drive_dirpath; DROP TRIGGER sync_video_dir_path_on_insert; DROP TRIGGER sync_video_dir_path_on_update; ALTER TABLE videos DROP COLUMN dir_path`); err != nil {
 		t.Fatal(err)
 	}
 	if err := cat.Close(); err != nil {

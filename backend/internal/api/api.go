@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
@@ -66,8 +65,9 @@ type Server struct {
 	tagCache        []TagDTO
 	tagCacheVersion uint64
 
-	shortsFeeds   feedSessionStore[struct{}, *catalog.ShortsFeedSnapshot]
-	shortsFeedNow func() time.Time
+	shortsFeeds    feedSessionStore[struct{}, *shortsFeedEntry]
+	shortsFeedNow  func() time.Time
+	recommendCache recommendCache
 
 	videoFeeds   feedSessionStore[videoFeedSnapshotKey, []string]
 	videoFeedNow func() time.Time
@@ -99,7 +99,7 @@ type Server struct {
 }
 
 // InvalidateTagCache makes catalog mutations visible to the public tag list
-// immediately instead of waiting for the short response cache to expire.
+// and recommendation caches immediately instead of waiting for TTL expiry.
 func (s *Server) InvalidateTagCache() {
 	if s == nil {
 		return
@@ -109,6 +109,17 @@ func (s *Server) InvalidateTagCache() {
 	s.tagCache = nil
 	s.tagCacheUntil = time.Time{}
 	s.tagCacheMu.Unlock()
+
+	s.recommendCache.invalidateCatalog()
+}
+
+// InvalidateUserProfile drops any cached recommendation profile for userID
+// (e.g. after account deletion or reaction removal).
+func (s *Server) InvalidateUserProfile(userID int64) {
+	if s == nil || userID <= 0 {
+		return
+	}
+	s.recommendCache.userProfiles.invalidateKey(userID)
 }
 
 type subtitleCacheEntry struct {
@@ -186,15 +197,16 @@ type TagDTO struct {
 
 type VideoDetailDTO struct {
 	VideoDTO
-	VideoSrc            string        `json:"videoSrc"`
-	PlaybackURL         string        `json:"playbackUrl,omitempty"`
-	MediaType           string        `json:"mediaType,omitempty"`
-	Poster              string        `json:"poster"`
-	EmbedURL            string        `json:"embedUrl"`
-	Points              int           `json:"points,omitempty"`
-	AuthorProfile       AuthorProfile `json:"authorProfile"`
-	CollectionCandidate bool          `json:"collectionCandidate,omitempty"`
-	CommentsList        []Comment     `json:"commentsList"`
+	VideoSrc            string                `json:"videoSrc"`
+	PlaybackURL         string                `json:"playbackUrl,omitempty"`
+	MediaType           string                `json:"mediaType,omitempty"`
+	Poster              string                `json:"poster"`
+	EmbedURL            string                `json:"embedUrl"`
+	Points              int                   `json:"points,omitempty"`
+	AuthorProfile       AuthorProfile         `json:"authorProfile"`
+	CollectionCandidate bool                  `json:"collectionCandidate,omitempty"`
+	Reaction            catalog.VideoReaction `json:"reaction,omitempty"`
+	CommentsList        []Comment             `json:"commentsList"`
 }
 
 type VideoCollectionSummary struct {
@@ -293,6 +305,7 @@ func (s *Server) RegisterRoutes(r chi.Router, a *auth.Authenticator) {
 		r.Post("/api/video/{id}/view", s.handleView)
 		r.Get("/api/tags", s.handleTags)
 		r.Get("/api/shorts/next", s.handleShortsNext)
+		r.Post("/api/shorts/events", s.handleShortsEvents)
 		r.Post("/api/shorts/prewarm", s.handleShortsPrewarm)
 
 		// 代理路由同样需要鉴权，防止绕过
@@ -476,6 +489,13 @@ func (s *Server) handleVideoDetail(w http.ResponseWriter, r *http.Request) {
 	dto := mapVideo(v, s.previewsEnabled())
 	dto.SourceLabel = s.videoSourceLabel(r.Context(), v)
 
+	var userReaction catalog.VideoReaction
+	if userID, ok := auth.UserIDFromContext(r.Context()); ok && s.Catalog != nil {
+		if loaded, err := s.Catalog.UserReactionByVideoID(r.Context(), userID, v.ID); err == nil && loaded != catalog.VideoReactionNone {
+			userReaction = loaded
+		}
+	}
+
 	detail := VideoDetailDTO{
 		VideoDTO:    dto,
 		VideoSrc:    s.videoSource(v),
@@ -490,6 +510,7 @@ func (s *Server) handleVideoDetail(w http.ResponseWriter, r *http.Request) {
 			Badges: []string{},
 		},
 		CollectionCandidate: strings.TrimSpace(v.ParentID) != "",
+		Reaction:            userReaction,
 		CommentsList:        []Comment{},
 	}
 	// Reactions and editable metadata must stay fresh across detail navigations.
@@ -661,130 +682,6 @@ func (s *Server) videoCollectionSummary(ctx context.Context, current *catalog.Vi
 	}, nil
 }
 
-const recommendationCandidateWindow = 48
-
-// pickRelatedVideos 选 total 个推荐视频。
-// 一半来自同标签命中，剩下用全库随机补齐；两段都优先取已有封面的视频，
-// 不够时再回退到未生成封面的候选。每一段只读取一个固定大小的卡片摘要池，
-// 结果不会重复，也不会包含当前视频。
-func (s *Server) pickRelatedVideos(ctx context.Context, current *catalog.Video, total int) ([]*catalog.VideoSummary, error) {
-	if total <= 0 || current == nil {
-		return nil, nil
-	}
-	tagQuota := total / 2
-	if tagQuota <= 0 && len(current.Tags) > 0 {
-		tagQuota = 1
-	}
-
-	picked := make([]*catalog.VideoSummary, 0, total)
-	seen := map[string]struct{}{current.ID: {}}
-	candidateLimit := max(total, recommendationCandidateWindow)
-
-	// 1) 所有标签合并成一次候选查询；不再按标签重复查询公共列表。
-	if tagQuota > 0 && len(current.Tags) > 0 {
-		pool, err := s.recommendationPool(ctx, current.Tags, seen, true, candidateLimit)
-		if err != nil {
-			return nil, err
-		}
-		picked = appendRandomRelated(
-			picked,
-			pool,
-			tagQuota,
-			seen,
-		)
-		if len(picked) < tagQuota {
-			pool, err = s.recommendationPool(ctx, current.Tags, seen, false, candidateLimit)
-			if err != nil {
-				return nil, err
-			}
-			picked = appendRandomRelated(
-				picked,
-				pool,
-				tagQuota,
-				seen,
-			)
-		}
-	}
-
-	// 2) 随机补齐：同样优先已有封面的全库候选，不够再回退。
-	if len(picked) < total {
-		pool, err := s.recommendationPool(ctx, nil, seen, true, candidateLimit)
-		if err != nil {
-			return nil, err
-		}
-		picked = appendRandomRelated(
-			picked,
-			pool,
-			total,
-			seen,
-		)
-	}
-	if len(picked) < total {
-		pool, err := s.recommendationPool(ctx, nil, seen, false, candidateLimit)
-		if err != nil {
-			return nil, err
-		}
-		picked = appendRandomRelated(
-			picked,
-			pool,
-			total,
-			seen,
-		)
-	}
-
-	return picked, nil
-}
-
-func (s *Server) recommendationPool(
-	ctx context.Context,
-	tags []string,
-	seen map[string]struct{},
-	readyOnly bool,
-	limit int,
-) ([]*catalog.VideoSummary, error) {
-	items, err := s.Catalog.ListRecommendationCandidates(ctx, catalog.RecommendationCandidateParams{
-		Tags:               tags,
-		ExcludeIDs:         recommendationSeenIDs(seen),
-		ThumbnailReadyOnly: readyOnly,
-		Limit:              limit,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-func recommendationSeenIDs(seen map[string]struct{}) []string {
-	ids := make([]string, 0, len(seen))
-	for id := range seen {
-		ids = append(ids, id)
-	}
-	return ids
-}
-
-func appendRandomRelated(picked []*catalog.VideoSummary, pool []*catalog.VideoSummary, targetLen int, seen map[string]struct{}) []*catalog.VideoSummary {
-	if len(picked) >= targetLen || len(pool) == 0 {
-		return picked
-	}
-	rand.Shuffle(len(pool), func(i, j int) {
-		pool[i], pool[j] = pool[j], pool[i]
-	})
-	for _, v := range pool {
-		if len(picked) >= targetLen {
-			break
-		}
-		if v == nil {
-			continue
-		}
-		if _, ok := seen[v.ID]; ok {
-			continue
-		}
-		seen[v.ID] = struct{}{}
-		picked = append(picked, v)
-	}
-	return picked
-}
-
 func (s *Server) handleTags(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	s.tagCacheMu.Lock()
@@ -861,21 +758,39 @@ func (s *Server) handleUpdateVideoTags(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLike(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		writeErr(w, r, http.StatusUnauthorized, errors.New("unauthorized"))
+		return
+	}
 	id := routeParam(r, "id")
-	likes, err := s.Catalog.IncrementLike(r.Context(), id)
+	mutation := s.beginUserProfileMutation(userID, s.shortsNow())
+	result, err := s.Catalog.SetUserReaction(r.Context(), userID, id, catalog.VideoReactionLike)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, r, http.StatusNotFound, err)
+			return
+		}
 		writeErr(w, r, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"likes": likes})
+	s.applyUserProfileReaction(r.Context(), userID, mutation, id, result.Previous, result.Reaction)
+	writeJSON(w, http.StatusOK, map[string]any{"likes": result.Likes})
 }
 
 type setVideoReactionReq struct {
-	VisitID  string                `json:"visitId"`
+	// Deprecated: accepted for backward compatibility with older frontends and
+	// ignored. Reactions are persisted per authenticated account.
+	VisitID  string                `json:"visitId,omitempty"`
 	Reaction catalog.VideoReaction `json:"reaction"`
 }
 
 func (s *Server) handleSetVideoReaction(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		writeErr(w, r, http.StatusUnauthorized, errors.New("unauthorized"))
+		return
+	}
 	var body setVideoReactionReq
 	decoder := json.NewDecoder(io.LimitReader(r.Body, 2048))
 	decoder.DisallowUnknownFields()
@@ -888,16 +803,13 @@ func (s *Server) handleSetVideoReaction(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	result, err := s.Catalog.SetVisitReaction(
-		r.Context(),
-		routeParam(r, "id"),
-		body.VisitID,
-		body.Reaction,
-	)
+	id := routeParam(r, "id")
+	mutation := s.beginUserProfileMutation(userID, s.shortsNow())
+	result, err := s.Catalog.SetUserReaction(r.Context(), userID, id, body.Reaction)
 	if err != nil {
 		switch {
 		case errors.Is(err, catalog.ErrInvalidVideoReaction),
-			errors.Is(err, catalog.ErrInvalidVideoReactionVisitID):
+			errors.Is(err, catalog.ErrInvalidVideoReactionUserID):
 			writeErr(w, r, http.StatusBadRequest, err)
 		case errors.Is(err, sql.ErrNoRows):
 			writeErr(w, r, http.StatusNotFound, err)
@@ -906,14 +818,22 @@ func (s *Server) handleSetVideoReaction(w http.ResponseWriter, r *http.Request) 
 		}
 		return
 	}
+	s.applyUserProfileReaction(r.Context(), userID, mutation, id, result.Previous, result.Reaction)
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, result)
 }
 
-// handleUnlike 取消点赞：likes - 1（保底 0）。
-// 短视频模式中爱心按钮点击切换状态时使用。
+// handleUnlike clears the authenticated account's like without erasing a
+// stored dislike suppression.
 func (s *Server) handleUnlike(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		writeErr(w, r, http.StatusUnauthorized, errors.New("unauthorized"))
+		return
+	}
 	id := routeParam(r, "id")
-	likes, err := s.Catalog.DecrementLike(r.Context(), id)
+	mutation := s.beginUserProfileMutation(userID, s.shortsNow())
+	result, err := s.Catalog.ClearUserLike(r.Context(), userID, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeErr(w, r, http.StatusNotFound, err)
@@ -922,7 +842,8 @@ func (s *Server) handleUnlike(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"likes": likes})
+	s.applyUserProfileReaction(r.Context(), userID, mutation, id, result.Previous, result.Reaction)
+	writeJSON(w, http.StatusOK, map[string]any{"likes": result.Likes})
 }
 
 func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {

@@ -1,4 +1,5 @@
 export * from "./shorts/feed.js";
+export * from "./shorts/telemetry.js";
 export * from "./shorts/mediaBuffer.js";
 export * from "./shorts/playbackRate.js";
 export * from "./shorts/gestureBoundary.js";

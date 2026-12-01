@@ -458,6 +458,23 @@ func mergeVideoReactionVisits(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
+func mergeUserVideoReactions(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO main.user_video_reactions (
+			user_id, video_id, reaction, created_at, updated_at
+		)
+		SELECT target_user.id, source.video_id, source.reaction,
+		       source.created_at, source.updated_at
+		  FROM backup_source.user_video_reactions AS source
+		  JOIN backup_source.users AS source_user ON source_user.id = source.user_id
+		  JOIN main.users AS target_user ON target_user.username = source_user.username COLLATE NOCASE
+		  JOIN restore_imported_videos AS imported ON imported.id = source.video_id`)
+	if err != nil {
+		return fmt.Errorf("backup: merge user video reactions: %w", err)
+	}
+	return nil
+}
+
 func quoteIdentifier(value string) string {
 	return `"` + strings.ReplaceAll(value, `"`, `""`) + `"`
 }

@@ -20,6 +20,7 @@ export {
 export type {
   VideoFeedKind, VideoFeedCursor, VideoFeedResponse, VideoShareClaim,
   VideoReactionResult, ShortsItem, ShortsFeedItem, ShortsNextResponse,
+  ShortsWatchEventInput, ShortsEventsResponse,
 } from "./videos.js";
 
 export type ServerInfo = Schema<"ServerInfo">;

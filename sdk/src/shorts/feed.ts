@@ -74,8 +74,8 @@ function isValidShortsVisitId(value: string): boolean {
 }
 
 /**
- * 为短视频页读取或生成一个稳定的匿名 reaction visitId，确保刷新页面后仍能
- * 还原自己在短视频中点过的赞并保持 PUT /api/video/:id/reaction 幂等。
+ * @deprecated Reactions are now persisted per authenticated account and hydrated
+ * automatically without a client visitId. Kept temporarily for older frontends.
  */
 export function loadOrCreateShortsVisitId(): string {
   try {

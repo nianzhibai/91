@@ -123,7 +123,9 @@ type AdminServer struct {
 	OnRemoveBlacklist func(ctx context.Context, videoID string) error
 	OnStartTagRetag   func() bool
 	// OnTagsChanged invalidates read-side tag caches after a catalog mutation.
-	OnTagsChanged                func()
+	OnTagsChanged func()
+	// OnUserDeleted invalidates account-scoped read caches after user removal.
+	OnUserDeleted                func(userID int64)
 	GetTagJobStatus              func() TagJobStatus
 	GetDriveGenerationStatuses   func() map[string]DriveGenerationStatuses
 	GetDriveGenerationStatus     func(string) DriveGenerationStatuses

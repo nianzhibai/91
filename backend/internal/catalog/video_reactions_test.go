@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-func TestVisitReactionFollowsThreeStateTransitions(t *testing.T) {
+func TestUserReactionFollowsThreeStateTransitions(t *testing.T) {
 	ctx := context.Background()
 	cat, err := Open(t.TempDir() + "/catalog.db")
 	if err != nil {
@@ -18,16 +18,25 @@ func TestVisitReactionFollowsThreeStateTransitions(t *testing.T) {
 	t.Cleanup(func() { _ = cat.Close() })
 	seedReactionTestVideo(t, cat, "video-1", 10, 2)
 
+	aliceID, err := cat.CreateUser(ctx, "alice", "hash", "user")
+	if err != nil {
+		t.Fatalf("create alice: %v", err)
+	}
+	bobID, err := cat.CreateUser(ctx, "bob", "hash", "user")
+	if err != nil {
+		t.Fatalf("create bob: %v", err)
+	}
+
 	assertReaction := func(
-		visitID string,
+		userID int64,
 		reaction VideoReaction,
 		wantLikes int,
 		wantDislikes int,
 	) {
 		t.Helper()
-		got, err := cat.SetVisitReaction(ctx, "video-1", visitID, reaction)
+		got, err := cat.SetUserReaction(ctx, userID, "video-1", reaction)
 		if err != nil {
-			t.Fatalf("set reaction %q for %s: %v", reaction, visitID, err)
+			t.Fatalf("set reaction %q for user %d: %v", reaction, userID, err)
 		}
 		if got.Reaction != reaction ||
 			got.Likes != wantLikes ||
@@ -42,21 +51,18 @@ func TestVisitReactionFollowsThreeStateTransitions(t *testing.T) {
 		}
 	}
 
-	const firstVisit = "visit-0000000000000001"
-	assertReaction(firstVisit, VideoReactionLike, 11, 2)
-	assertReaction(firstVisit, VideoReactionLike, 11, 2) // idempotent retry
-	assertReaction(firstVisit, VideoReactionDislike, 10, 3)
-	assertReaction(firstVisit, VideoReactionNone, 10, 2)
-	assertReaction(firstVisit, VideoReactionNone, 10, 2) // idempotent retry
+	assertReaction(aliceID, VideoReactionLike, 11, 2)
+	assertReaction(aliceID, VideoReactionLike, 11, 2) // idempotent retry
+	assertReaction(aliceID, VideoReactionDislike, 10, 3)
+	assertReaction(aliceID, VideoReactionNone, 10, 2)
+	assertReaction(aliceID, VideoReactionNone, 10, 2) // idempotent retry
 
-	// A refreshed/re-entered page carries a new visit ID and therefore starts
-	// from none even though an older visit for the same video already exists.
-	const secondVisit = "visit-0000000000000002"
-	assertReaction(secondVisit, VideoReactionDislike, 10, 3)
-	assertReaction(secondVisit, VideoReactionLike, 11, 2)
+	// A separate account maintains its own independent ballot.
+	assertReaction(bobID, VideoReactionDislike, 10, 3)
+	assertReaction(bobID, VideoReactionLike, 11, 2)
 }
 
-func TestVisitReactionRejectsInvalidInputAndUnavailableVideos(t *testing.T) {
+func TestUserReactionRejectsInvalidInputAndUnavailableVideos(t *testing.T) {
 	ctx := context.Background()
 	cat, err := Open(t.TempDir() + "/catalog.db")
 	if err != nil {
@@ -64,34 +70,38 @@ func TestVisitReactionRejectsInvalidInputAndUnavailableVideos(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = cat.Close() })
 	seedReactionTestVideo(t, cat, "video-1", 0, 0)
-
-	if _, err := cat.SetVisitReaction(
-		ctx,
-		"video-1",
-		"short",
-		VideoReactionLike,
-	); !errors.Is(err, ErrInvalidVideoReactionVisitID) {
-		t.Fatalf("short visit id error = %v, want invalid visit id", err)
+	userID, err := cat.CreateUser(ctx, "alice", "hash", "user")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
 	}
-	if _, err := cat.SetVisitReaction(
+
+	if _, err := cat.SetUserReaction(
 		ctx,
+		0,
 		"video-1",
-		"visit-0000000000000001",
+		VideoReactionLike,
+	); !errors.Is(err, ErrInvalidVideoReactionUserID) {
+		t.Fatalf("invalid user id error = %v, want invalid user id", err)
+	}
+	if _, err := cat.SetUserReaction(
+		ctx,
+		userID,
+		"video-1",
 		VideoReaction("love"),
 	); !errors.Is(err, ErrInvalidVideoReaction) {
 		t.Fatalf("invalid reaction error = %v, want invalid reaction", err)
 	}
-	if _, err := cat.SetVisitReaction(
+	if _, err := cat.SetUserReaction(
 		ctx,
+		userID,
 		"missing-video",
-		"visit-0000000000000001",
 		VideoReactionLike,
 	); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("missing video error = %v, want sql.ErrNoRows", err)
 	}
 }
 
-func TestConcurrentIdenticalVisitReactionOnlyCountsOnce(t *testing.T) {
+func TestConcurrentIdenticalUserReactionOnlyCountsOnce(t *testing.T) {
 	ctx := context.Background()
 	cat, err := Open(t.TempDir() + "/catalog.db")
 	if err != nil {
@@ -99,8 +109,11 @@ func TestConcurrentIdenticalVisitReactionOnlyCountsOnce(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = cat.Close() })
 	seedReactionTestVideo(t, cat, "video-1", 0, 0)
+	userID, err := cat.CreateUser(ctx, "alice", "hash", "user")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
 
-	const visitID = "visit-concurrent-00000001"
 	start := make(chan struct{})
 	errs := make(chan error, 2)
 	var wg sync.WaitGroup
@@ -109,10 +122,10 @@ func TestConcurrentIdenticalVisitReactionOnlyCountsOnce(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			_, err := cat.SetVisitReaction(
+			_, err := cat.SetUserReaction(
 				ctx,
+				userID,
 				"video-1",
-				visitID,
 				VideoReactionLike,
 			)
 			errs <- err
@@ -136,7 +149,7 @@ func TestConcurrentIdenticalVisitReactionOnlyCountsOnce(t *testing.T) {
 	}
 }
 
-func TestDeletingVideoDeletesVisitReactions(t *testing.T) {
+func TestDeletingVideoDeletesUserAndLegacyVisitReactions(t *testing.T) {
 	ctx := context.Background()
 	cat, err := Open(t.TempDir() + "/catalog.db")
 	if err != nil {
@@ -144,29 +157,35 @@ func TestDeletingVideoDeletesVisitReactions(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = cat.Close() })
 	seedReactionTestVideo(t, cat, "video-1", 0, 0)
+	userID, err := cat.CreateUser(ctx, "alice", "hash", "user")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
 
-	if _, err := cat.SetVisitReaction(
-		ctx,
-		"video-1",
-		"visit-0000000000000001",
-		VideoReactionLike,
-	); err != nil {
-		t.Fatalf("set reaction: %v", err)
+	if _, err := cat.SetUserReaction(ctx, userID, "video-1", VideoReactionLike); err != nil {
+		t.Fatalf("set user reaction: %v", err)
+	}
+	if _, err := cat.db.ExecContext(ctx, `
+INSERT INTO video_reaction_visits (video_id, visit_id, reaction, created_at, updated_at)
+VALUES ('video-1', 'visit-0000000000000001', 'like', 1, 1)`); err != nil {
+		t.Fatalf("seed legacy visit reaction: %v", err)
 	}
 	if err := cat.DeleteVideo(ctx, "video-1"); err != nil {
 		t.Fatalf("delete video: %v", err)
 	}
 
-	var count int
-	if err := cat.db.QueryRowContext(
-		ctx,
-		`SELECT COUNT(*) FROM video_reaction_visits WHERE video_id = ?`,
-		"video-1",
-	).Scan(&count); err != nil {
-		t.Fatalf("count visit reactions: %v", err)
-	}
-	if count != 0 {
-		t.Fatalf("visit reactions after delete = %d, want 0", count)
+	for _, table := range []string{"user_video_reactions", "video_reaction_visits"} {
+		var count int
+		if err := cat.db.QueryRowContext(
+			ctx,
+			`SELECT COUNT(*) FROM `+table+` WHERE video_id = ?`,
+			"video-1",
+		).Scan(&count); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		if count != 0 {
+			t.Fatalf("%s after delete = %d, want 0", table, count)
+		}
 	}
 }
 

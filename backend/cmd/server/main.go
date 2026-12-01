@@ -379,6 +379,7 @@ func main() {
 			return app.startTagRetag(ctx)
 		},
 		OnTagsChanged: apiServer.InvalidateTagCache,
+		OnUserDeleted: apiServer.InvalidateUserProfile,
 		GetTagJobStatus: func() api.TagJobStatus {
 			return app.tagJobStatus()
 		},

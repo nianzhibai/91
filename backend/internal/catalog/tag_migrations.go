@@ -796,6 +796,12 @@ DROP INDEX IF EXISTS idx_videos_canonical_recent_ready;
 				id ASC
 			)
 			WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0`,
+		`CREATE INDEX IF NOT EXISTS idx_videos_canonical_author
+			ON videos(author COLLATE NOCASE, published_at DESC, id ASC)
+			WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0 AND COALESCE(author, '') != ''`,
+		`CREATE INDEX IF NOT EXISTS idx_videos_canonical_drive_dirpath
+			ON videos(drive_id, dir_path, published_at DESC, id ASC)
+			WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0 AND dir_path != ''`,
 	} {
 		if _, err := c.db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("create canonical video index: %w", err)

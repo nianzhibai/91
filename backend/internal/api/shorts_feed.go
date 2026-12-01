@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/nianzhibai/91/backend/internal/applog"
+	"github.com/nianzhibai/91/backend/internal/auth"
 	"github.com/nianzhibai/91/backend/internal/catalog"
+	"github.com/nianzhibai/91/backend/internal/recommend"
 )
 
 const (
@@ -103,12 +105,13 @@ func (s *Server) handleShortsNext(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusBadRequest, errors.New("invalid shorts feed token"))
 		return
 	}
-	visitID := strings.TrimSpace(r.URL.Query().Get("visitId"))
-	if len(visitID) > 128 {
-		writeErr(w, r, http.StatusBadRequest, errors.New("invalid shorts visit id"))
+	afterID := strings.TrimSpace(r.URL.Query().Get("after"))
+	if len(afterID) > 128 {
+		writeErr(w, r, http.StatusBadRequest, errors.New("invalid shorts after video id"))
 		return
 	}
 
+	var feedEntry *shortsFeedEntry
 	var snapshot *catalog.ShortsFeedSnapshot
 	if feedToken == "" {
 		if cursor != 0 {
@@ -126,14 +129,15 @@ func (s *Server) handleShortsNext(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, r, http.StatusInternalServerError, err)
 				return
 			}
-			s.storeShortsFeedSnapshot(feedToken, snapshot)
+			feedEntry = s.storeShortsFeedSnapshot(feedToken, snapshot)
 		}
 	} else {
-		snapshot, err = s.loadShortsFeedSnapshot(feedToken)
+		feedEntry, err = s.loadShortsFeedSnapshot(feedToken)
 		if err != nil {
 			writeErr(w, r, http.StatusGone, err)
 			return
 		}
+		snapshot = feedEntry.ShortsFeedSnapshot
 		// Reject tokens created for a different mode so switching tabs or
 		// misrouted tokens cannot mix feed pools.
 		if snapshot.Mode != "" && snapshot.Mode != mode {
@@ -153,17 +157,53 @@ func (s *Server) handleShortsNext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	userID, hasUserID := auth.UserIDFromContext(r.Context())
+
 	var videos []*catalog.Video
 	var itemCursors []int
 	var nextCursor int
 	if snapshot.RowIDs != nil {
-		videos, itemCursors, nextCursor, err = s.loadShortsRowIDBatch(
-			r.Context(),
-			snapshot.RowIDs,
-			cursor,
-			count,
-			mode == "hot",
-		)
+		usePersonalized := false
+		var profile recommend.UserProfile
+		if mode == "recommend" && (hasUserID || afterID != "") {
+			if hasUserID {
+				loadedProfile, profileErr := s.loadUserProfile(r.Context(), userID)
+				if profileErr != nil {
+					writeErr(w, r, http.StatusInternalServerError, profileErr)
+					return
+				}
+				profile = loadedProfile
+			}
+			// Enter the hybrid recommender whenever the account has positive
+			// signals, an explicit dislike to suppress, an after anchor, or an
+			// already-active personalized session for this token.
+			if profile.HasPositiveSignals() || len(profile.DislikedIDs) > 0 || afterID != "" || feedEntry.hasPersonalizedSession(userID) {
+				usePersonalized = true
+			}
+		}
+		if usePersonalized {
+			videos, itemCursors, nextCursor, err = s.nextShortsRecommendBatch(
+				r.Context(),
+				feedEntry,
+				userID,
+				snapshot.RowIDs,
+				profile,
+				afterID,
+				cursor,
+				count,
+			)
+		} else {
+			videos, itemCursors, nextCursor, err = s.loadShortsRowIDBatch(
+				r.Context(),
+				snapshot.RowIDs,
+				cursor,
+				count,
+				mode == "hot",
+			)
+			if err == nil && mode == "recommend" && feedEntry != nil && len(videos) > 0 {
+				feedEntry.recordColdStartBatch(userID, videos, nextCursor)
+			}
+		}
 	} else {
 		videos, itemCursors, nextCursor, err = s.loadShortsFeedBatch(
 			r.Context(),
@@ -180,12 +220,12 @@ func (s *Server) handleShortsNext(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var reactions map[string]catalog.VideoReaction
-	if visitID != "" && len(videos) > 0 && s.Catalog != nil {
+	if hasUserID && len(videos) > 0 && s.Catalog != nil {
 		ids := make([]string, len(videos))
 		for i, video := range videos {
 			ids[i] = video.ID
 		}
-		if loadedReactions, reactionErr := s.Catalog.VisitReactionsByVideoIDs(r.Context(), visitID, ids); reactionErr == nil {
+		if loadedReactions, reactionErr := s.Catalog.UserReactionsByVideoIDs(r.Context(), userID, ids); reactionErr == nil {
 			reactions = loadedReactions
 		}
 	}
@@ -332,22 +372,25 @@ func (s *Server) storeShortsFeed(token string, videoIDs []string) {
 	}
 }
 
-func (s *Server) storeShortsFeedSnapshot(token string, snapshot *catalog.ShortsFeedSnapshot) {
+func (s *Server) storeShortsFeedSnapshot(token string, snapshot *catalog.ShortsFeedSnapshot) *shortsFeedEntry {
 	now := s.shortsNow()
-	s.rememberShortsFeed(token, snapshot, now)
+	entry := s.rememberShortsFeed(token, snapshot, now)
 	s.persistShortsFeedSnapshot(token, snapshot, now)
+	return entry
 }
 
-func (s *Server) rememberShortsFeed(token string, snapshot *catalog.ShortsFeedSnapshot, now time.Time) {
-	s.shortsFeeds.put(
+func (s *Server) rememberShortsFeed(token string, snapshot *catalog.ShortsFeedSnapshot, now time.Time) *shortsFeedEntry {
+	entry := &shortsFeedEntry{ShortsFeedSnapshot: snapshot}
+	_, stored := s.shortsFeeds.put(
 		token,
-		snapshot,
+		entry,
 		now,
 		shortsFeedTTL,
 		maxShortsFeedSessions,
 		nil,
 		nil,
 	)
+	return stored
 }
 
 // persistShortsFeedSnapshot 尽力而为地把快照落盘：失败只影响重启后的续播，
@@ -367,11 +410,11 @@ func (s *Server) persistShortsFeedSnapshot(token string, snapshot *catalog.Short
 	}
 }
 
-func (s *Server) loadShortsFeedSnapshot(token string) (*catalog.ShortsFeedSnapshot, error) {
+func (s *Server) loadShortsFeedSnapshot(token string) (*shortsFeedEntry, error) {
 	now := s.shortsNow()
-	if snapshot, ok := s.shortsFeeds.get(token, now, shortsFeedTTL); ok && snapshot != nil {
+	if entry, ok := s.shortsFeeds.get(token, now, shortsFeedTTL); ok && entry != nil && entry.ShortsFeedSnapshot != nil {
 		s.touchPersistedShortsFeed(token, now)
-		return snapshot, nil
+		return entry, nil
 	}
 
 	// 内存里没有（进程重启或被 LRU 淘汰）：尝试从持久化快照恢复同一轮次。
@@ -379,8 +422,7 @@ func (s *Server) loadShortsFeedSnapshot(token string) (*catalog.ShortsFeedSnapsh
 	if snapshot == nil {
 		return nil, errShortsFeedExpired
 	}
-	s.rememberShortsFeed(token, snapshot, now)
-	return snapshot, nil
+	return s.rememberShortsFeed(token, snapshot, now), nil
 }
 
 // loadPersistedShortsFeedSnapshot 读取并校验持久化快照；确定过期时顺带删除，

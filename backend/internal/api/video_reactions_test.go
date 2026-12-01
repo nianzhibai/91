@@ -11,27 +11,30 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/nianzhibai/91/backend/internal/auth"
 	"github.com/nianzhibai/91/backend/internal/catalog"
 )
 
 func TestHandleSetVideoReactionReturnsAuthoritativeState(t *testing.T) {
+	ctx := context.Background()
 	cat, err := catalog.Open(t.TempDir() + "/catalog.db")
 	if err != nil {
 		t.Fatalf("open catalog: %v", err)
 	}
 	t.Cleanup(func() { _ = cat.Close() })
 	seedAPIReactionVideo(t, cat, "video-1")
+	userID, err := cat.CreateUser(ctx, "viewer", "hash", "user")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
 
 	srv := &Server{Catalog: cat}
 	router := chi.NewRouter()
 	router.Put("/api/video/{id}/reaction", srv.handleSetVideoReaction)
 
-	call := func(reaction string) VideoReactionResponse {
+	call := func(payload map[string]string) VideoReactionResponse {
 		t.Helper()
-		body, err := json.Marshal(map[string]string{
-			"visitId":  "visit-0000000000000001",
-			"reaction": reaction,
-		})
+		body, err := json.Marshal(payload)
 		if err != nil {
 			t.Fatalf("encode request: %v", err)
 		}
@@ -40,10 +43,11 @@ func TestHandleSetVideoReactionReturnsAuthoritativeState(t *testing.T) {
 			"/api/video/video-1/reaction",
 			bytes.NewReader(body),
 		)
+		req = req.WithContext(auth.WithUserID(req.Context(), userID))
 		rr := httptest.NewRecorder()
 		router.ServeHTTP(rr, req)
 		if rr.Code != http.StatusOK {
-			t.Fatalf("reaction %s status = %d, body = %s", reaction, rr.Code, rr.Body.String())
+			t.Fatalf("reaction %v status = %d, body = %s", payload, rr.Code, rr.Body.String())
 		}
 		var got VideoReactionResponse
 		if err := json.NewDecoder(rr.Body).Decode(&got); err != nil {
@@ -52,31 +56,57 @@ func TestHandleSetVideoReactionReturnsAuthoritativeState(t *testing.T) {
 		return got
 	}
 
-	liked := call("like")
+	// Legacy visitId values are accepted and ignored for backward compatibility.
+	liked := call(map[string]string{"visitId": "short", "reaction": "like"})
 	if liked.Reaction != "like" || liked.Likes != 1 || liked.Dislikes != 0 {
 		t.Fatalf("liked response = %#v", liked)
 	}
-	disliked := call("dislike")
+	disliked := call(map[string]string{"reaction": "dislike"})
 	if disliked.Reaction != "dislike" || disliked.Likes != 0 || disliked.Dislikes != 1 {
 		t.Fatalf("disliked response = %#v", disliked)
 	}
-	cleared := call("none")
+	cleared := call(map[string]string{"reaction": "none"})
 	if cleared.Reaction != "none" || cleared.Likes != 0 || cleared.Dislikes != 0 {
 		t.Fatalf("cleared response = %#v", cleared)
 	}
 }
 
-func TestHandleSetVideoReactionValidatesRequest(t *testing.T) {
+func TestHandleSetVideoReactionValidatesRequestAndRequiresAuth(t *testing.T) {
+	ctx := context.Background()
 	cat, err := catalog.Open(t.TempDir() + "/catalog.db")
 	if err != nil {
 		t.Fatalf("open catalog: %v", err)
 	}
 	t.Cleanup(func() { _ = cat.Close() })
 	seedAPIReactionVideo(t, cat, "video-1")
+	userID, err := cat.CreateUser(ctx, "viewer", "hash", "user")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
 
 	srv := &Server{Catalog: cat}
 	router := chi.NewRouter()
 	router.Put("/api/video/{id}/reaction", srv.handleSetVideoReaction)
+	router.Post("/api/video/{id}/like", srv.handleLike)
+	router.Delete("/api/video/{id}/like", srv.handleUnlike)
+
+	// Unauthenticated callers must get 401 rather than falling back to anonymous counters.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPut, "/api/video/video-1/reaction", `{"reaction":"like"}`},
+		{http.MethodPost, "/api/video/video-1/like", ``},
+		{http.MethodDelete, "/api/video/video-1/like", ``},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body))
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s without userID status = %d, want 401", tc.method, tc.path, rr.Code)
+		}
+	}
 
 	tests := []struct {
 		name string
@@ -91,27 +121,21 @@ func TestHandleSetVideoReactionValidatesRequest(t *testing.T) {
 			want: http.StatusBadRequest,
 		},
 		{
-			name: "invalid visit id",
-			id:   "video-1",
-			body: `{"visitId":"short","reaction":"like"}`,
-			want: http.StatusBadRequest,
-		},
-		{
 			name: "invalid reaction",
 			id:   "video-1",
-			body: `{"visitId":"visit-0000000000000001","reaction":"love"}`,
+			body: `{"reaction":"love"}`,
 			want: http.StatusBadRequest,
 		},
 		{
 			name: "trailing json object",
 			id:   "video-1",
-			body: `{"visitId":"visit-0000000000000001","reaction":"like"}{}`,
+			body: `{"reaction":"like"}{}`,
 			want: http.StatusBadRequest,
 		},
 		{
 			name: "missing video",
 			id:   "missing-video",
-			body: `{"visitId":"visit-0000000000000001","reaction":"like"}`,
+			body: `{"reaction":"like"}`,
 			want: http.StatusNotFound,
 		},
 	}
@@ -123,6 +147,7 @@ func TestHandleSetVideoReactionValidatesRequest(t *testing.T) {
 				"/api/video/"+tt.id+"/reaction",
 				bytes.NewBufferString(tt.body),
 			)
+			req = req.WithContext(auth.WithUserID(req.Context(), userID))
 			rr := httptest.NewRecorder()
 			router.ServeHTTP(rr, req)
 			if rr.Code != tt.want {

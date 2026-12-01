@@ -1514,6 +1514,7 @@
       "put": {
         "operationId": "put_api_video_id_reaction",
         "summary": "Set Video Reaction",
+        "description": "Sets the authenticated account's three-state reaction (none, like, or dislike) for a video idempotently and returns the authoritative aggregate counts.",
         "tags": [
           "Library"
         ],
@@ -1562,6 +1563,8 @@
       "post": {
         "operationId": "post_api_video_id_like",
         "summary": "Like",
+        "deprecated": true,
+        "description": "Deprecated: use PUT /api/video/{id}/reaction with reaction=\"like\". Idempotently sets the authenticated account's reaction to like (repeated calls no longer increment likes).",
         "tags": [
           "Library"
         ],
@@ -1606,6 +1609,8 @@
       "delete": {
         "operationId": "delete_api_video_id_like",
         "summary": "Unlike",
+        "deprecated": true,
+        "description": "Deprecated: use PUT /api/video/{id}/reaction with reaction=\"none\". Clears only an existing like owned by the authenticated account while preserving any stored dislike.",
         "tags": [
           "Library"
         ],
@@ -1770,6 +1775,16 @@
           {
             "name": "visitId",
             "in": "query",
+            "deprecated": true,
+            "description": "Deprecated and ignored: reactions are hydrated from the authenticated account automatically.",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
             "schema": {
               "type": "string",
               "maxLength": 128
@@ -1794,7 +1809,46 @@
             "$ref": "#/components/responses/Unauthorized"
           }
         },
-        "description": "Start with an empty feedToken and cursor=0. Continue with the returned token and nextCursor. A 410 means the snapshot expired or belonged to another mode: discard the token and restart. Pass visitId to hydrate per-visit reactions."
+        "description": "Start with an empty feedToken and cursor=0. Continue with the returned token and nextCursor. A 410 means the snapshot expired or belonged to another mode: discard the token and restart. Authenticated callers receive account-scoped reactions automatically; pass after in recommend mode to continue from the current video."
+      }
+    },
+    "/api/shorts/events": {
+      "post": {
+        "operationId": "post_api_shorts_events",
+        "summary": "Report Shorts Watch Events",
+        "tags": [
+          "Library"
+        ],
+        "x-role": "user",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/shortsEventsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/shortsEventsResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "description": "Records a batch of shorts playback watch events (up to 32 per request) for the authenticated account's recommendation profile. Unknown or deleted video IDs are ignored."
       }
     },
     "/api/shorts/prewarm": {
@@ -9431,6 +9485,14 @@
           "publishedAt": {
             "type": "string"
           },
+          "reaction": {
+            "enum": [
+              "none",
+              "like",
+              "dislike"
+            ],
+            "type": "string"
+          },
           "sourceLabel": {
             "type": "string"
           },
@@ -11616,7 +11678,9 @@
             ]
           },
           "visitId": {
-            "type": "string"
+            "type": "string",
+            "deprecated": true,
+            "description": "Ignored: reactions are persisted per authenticated account."
           }
         },
         "type": "object"
@@ -11647,6 +11711,61 @@
           "username",
           "password"
         ]
+      },
+      "shortsEventInput": {
+        "properties": {
+          "durationMs": {
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "complete",
+              "partial",
+              "skip"
+            ],
+            "type": "string"
+          },
+          "loopCount": {
+            "type": "integer"
+          },
+          "videoId": {
+            "type": "string"
+          },
+          "watchMs": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "videoId",
+          "kind",
+          "watchMs"
+        ],
+        "type": "object"
+      },
+      "shortsEventsRequest": {
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/shortsEventInput"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "events"
+        ],
+        "type": "object"
+      },
+      "shortsEventsResponse": {
+        "properties": {
+          "accepted": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "accepted"
+        ],
+        "type": "object"
       },
       "shortsFeedResponse": {
         "properties": {

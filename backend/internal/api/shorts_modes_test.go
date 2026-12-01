@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nianzhibai/91/backend/internal/auth"
 	"github.com/nianzhibai/91/backend/internal/catalog"
 )
 
@@ -69,7 +70,11 @@ func TestShortsOrderedModesFreezeSortingAndResumeAfterRestart(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := cat.IncrementLike(ctx, "latest"); err != nil {
+			likerID, err := cat.CreateUser(ctx, "liker", "hash", "user")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := cat.SetUserReaction(ctx, likerID, "latest", catalog.VideoReactionLike); err != nil {
 				t.Fatal(err)
 			}
 			server := &Server{Catalog: cat}
@@ -245,22 +250,31 @@ func TestShortsHotIncludesAllLikedVisibleVideos(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = cat.Close() })
 	now := time.Now()
+	likerID, err := cat.CreateUser(ctx, "hot-liker", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
 	var want []string
 	for index := 0; index < 125; index++ {
 		id := fmt.Sprintf("video-%03d", index)
 		likes := 0
-		if index < 120 {
+		var lastLikedAt time.Time
+		if index < 120 && index != 20 {
 			likes = 1
-			if index != 20 {
-				want = append(want, id)
+			if index < 20 {
+				lastLikedAt = now.Add(time.Hour)
 			}
+			want = append(want, id)
 		}
 		if err := cat.UpsertVideo(ctx, &catalog.Video{
-			ID: id, DriveID: "drive", FileID: id, Title: id, Likes: likes,
+			ID: id, DriveID: "drive", FileID: id, Title: id, Likes: likes, LastLikedAt: lastLikedAt,
 			PublishedAt: now.Add(-time.Duration(index) * time.Minute), CreatedAt: now, UpdatedAt: now,
 		}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := cat.SetUserReaction(ctx, likerID, "video-020", catalog.VideoReactionLike); err != nil {
+		t.Fatal(err)
 	}
 	if err := cat.UpsertVideo(ctx, &catalog.Video{
 		ID: "hidden-liked", DriveID: "drive", FileID: "hidden-liked", Title: "hidden",
@@ -286,8 +300,8 @@ func TestShortsHotIncludesAllLikedVisibleVideos(t *testing.T) {
 	if first.Total != 120 || first.NextCursor != 20 || first.RoundComplete {
 		t.Fatalf("invalid liked snapshot: %#v", first)
 	}
-	if likes, err := cat.DecrementLike(ctx, "video-020"); err != nil || likes != 0 {
-		t.Fatalf("remove last like: likes=%d, err=%v", likes, err)
+	if res, err := cat.ClearUserLike(ctx, likerID, "video-020"); err != nil || res.Likes != 0 {
+		t.Fatalf("remove last like: res=%+v, err=%v", res, err)
 	}
 	server = &Server{Catalog: cat}
 	var got []string
@@ -571,13 +585,17 @@ func TestShortsRecommendShuffleAvoidsThreeGapPattern(t *testing.T) {
 	}
 }
 
-func TestShortsHydratesVisitReactionsAndPrewarmValidatesPayload(t *testing.T) {
+func TestShortsHydratesAccountReactionsAndPrewarmValidatesPayload(t *testing.T) {
 	ctx := context.Background()
 	cat, err := catalog.Open(t.TempDir() + "/catalog.db")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cat.Close() })
+	userID, err := cat.CreateUser(ctx, "shorts-viewer", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
 	now := time.Now()
 	for _, id := range []string{"v1", "v2"} {
 		if err := cat.UpsertVideo(ctx, &catalog.Video{
@@ -587,14 +605,15 @@ func TestShortsHydratesVisitReactionsAndPrewarmValidatesPayload(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	visitID := "shorts-visit-id-0123456789abcdef"
-	if _, err := cat.SetVisitReaction(ctx, "v1", visitID, catalog.VideoReactionLike); err != nil {
+	if _, err := cat.SetUserReaction(ctx, userID, "v1", catalog.VideoReactionLike); err != nil {
 		t.Fatal(err)
 	}
 
 	server := &Server{Catalog: cat}
 	rr := httptest.NewRecorder()
-	server.handleShortsNext(rr, httptest.NewRequest(http.MethodGet, "/api/shorts/next?mode=latest&count=5&visitId="+visitID, nil))
+	req := httptest.NewRequest(http.MethodGet, "/api/shorts/next?mode=latest&count=5", nil)
+	req = req.WithContext(auth.WithUserID(req.Context(), userID))
+	server.handleShortsNext(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d: %s", rr.Code, rr.Body.String())
 	}
@@ -617,8 +636,8 @@ func TestShortsHydratesVisitReactionsAndPrewarmValidatesPayload(t *testing.T) {
 		t.Fatalf("empty body status = %d, want 400", bad.Code)
 	}
 	okRR := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/api/shorts/prewarm", strings.NewReader(`{"videoIds":["v1","v2"]}`))
-	server.handleShortsPrewarm(okRR, req)
+	prewarmReq := httptest.NewRequest(http.MethodPost, "/api/shorts/prewarm", strings.NewReader(`{"videoIds":["v1","v2"]}`))
+	server.handleShortsPrewarm(okRR, prewarmReq)
 	if okRR.Code != http.StatusOK {
 		t.Fatalf("prewarm status = %d: %s", okRR.Code, okRR.Body.String())
 	}

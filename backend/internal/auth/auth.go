@@ -35,6 +35,7 @@ type Authenticator struct {
 }
 
 type sessionIdentityContextKey struct{}
+type userIDContextKey struct{}
 
 // SessionIdentityFromContext returns an opaque, server-only identity for the
 // authenticated login session. The raw session token is never exposed to
@@ -42,6 +43,18 @@ type sessionIdentityContextKey struct{}
 func SessionIdentityFromContext(ctx context.Context) (string, bool) {
 	identity, ok := ctx.Value(sessionIdentityContextKey{}).(string)
 	return identity, ok && identity != ""
+}
+
+// WithUserID binds the authenticated account ID to ctx.
+func WithUserID(ctx context.Context, userID int64) context.Context {
+	return context.WithValue(ctx, userIDContextKey{}, userID)
+}
+
+// UserIDFromContext returns the authenticated account ID attached by the auth
+// middleware, if present.
+func UserIDFromContext(ctx context.Context) (int64, bool) {
+	userID, ok := ctx.Value(userIDContextKey{}).(int64)
+	return userID, ok && userID > 0
 }
 
 // CheckCurrentPassword re-authenticates the administrator represented by the
@@ -255,7 +268,9 @@ func (a *Authenticator) require(next http.Handler, adminOnly bool) http.Handler 
 			httpapi.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		next.ServeHTTP(w, withSessionIdentity(r))
+		authedReq := withSessionIdentity(r)
+		authedReq = authedReq.WithContext(WithUserID(authedReq.Context(), userID))
+		next.ServeHTTP(w, authedReq)
 	})
 }
 

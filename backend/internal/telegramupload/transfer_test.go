@@ -128,7 +128,11 @@ func fixture(t *testing.T) (Config, *catalog.Video, *fakeCloud) {
 	if err := c.FinalizeRemoteUpload(ctx, "job", v, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.IncrementLike(ctx, v.ID); err != nil {
+	userID, err := c.CreateUser(ctx, "tg-viewer", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SetUserReaction(ctx, userID, v.ID, catalog.VideoReactionLike); err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()

@@ -861,7 +861,21 @@ export type Schemas = {
   };
   setVideoReactionReq: {
     reaction?: "none" | "like" | "dislike";
+    /** @deprecated Ignored: reactions are persisted per authenticated account. */
     visitId?: string;
+  };
+  shortsEventInput: {
+    durationMs?: number;
+    kind: "complete" | "partial" | "skip";
+    loopCount?: number;
+    videoId: string;
+    watchMs: number;
+  };
+  shortsEventsRequest: {
+    events: Schemas["shortsEventInput"][];
+  };
+  shortsEventsResponse: {
+    accepted: number;
   };
   shortsFeedResponse: {
     feedToken: string;
@@ -1133,6 +1147,7 @@ export type Schemas = {
     previewSrc: string;
     previewStrategy: "teaser-file";
     publishedAt: string;
+    reaction?: "none" | "like" | "dislike";
     sourceLabel?: string;
     tags?: string[];
     thumbnail: string;

@@ -279,7 +279,7 @@ func orderSearchPathCandidates(rows []searchCandidate) []searchCandidate {
 
 	for i := range groups {
 		slices.SortFunc(groups[i].rows, func(a, b searchCandidate) int {
-			return a.natural.compare(b.natural)
+			return a.natural.Compare(b.natural)
 		})
 	}
 

@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"database/sql"
+	"time"
 )
 
 type User struct {
@@ -132,14 +133,45 @@ func (c *Catalog) SetUserBanned(ctx context.Context, id int64, banned bool) erro
 }
 
 func (c *Catalog) DeleteUser(ctx context.Context, id int64) error {
-	res, err := c.db.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, id)
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}
 	if rows, err := res.RowsAffected(); err == nil && rows == 0 {
 		return sql.ErrNoRows
 	}
-	return err
+	now := time.Now().UnixMilli()
+	if _, err := tx.ExecContext(ctx, `
+UPDATE videos
+   SET likes = MAX(likes - CASE WHEN r.reaction = 'like' THEN 1 ELSE 0 END, 0),
+       dislikes = MAX(dislikes - CASE WHEN r.reaction = 'dislike' THEN 1 ELSE 0 END, 0),
+       last_liked_at = CASE
+         WHEN r.reaction = 'like' AND likes - 1 <= 0 THEN 0
+         ELSE last_liked_at
+       END,
+       updated_at = ?
+  FROM user_video_reactions AS r
+ WHERE videos.id = r.video_id
+   AND r.user_id = ?
+   AND r.reaction != 'none'`, now, id); err != nil {
+		return err
+	}
+	for _, stmt := range []string{
+		`DELETE FROM admin_sessions WHERE user_id = ?`,
+		`DELETE FROM user_video_reactions WHERE user_id = ?`,
+		`DELETE FROM user_video_events WHERE user_id = ?`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (c *Catalog) UpdateUserPassword(ctx context.Context, id int64, hashedPassword string) error {

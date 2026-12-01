@@ -120,6 +120,44 @@ CREATE TABLE IF NOT EXISTS video_reaction_visits (
 CREATE INDEX IF NOT EXISTS idx_video_reaction_visits_video
     ON video_reaction_visits(video_id);
 
+-- 账号级视频互动（点赞 / 点踩 / 取消）：按登录账号持久化，支撑跨设备同步与推荐画像。
+CREATE TABLE IF NOT EXISTS user_video_reactions (
+    user_id    INTEGER NOT NULL,
+    video_id   TEXT NOT NULL,
+    reaction   TEXT NOT NULL DEFAULT 'none'
+                   CHECK (reaction IN ('none', 'like', 'dislike')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, video_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_video_reactions_video
+    ON user_video_reactions(video_id);
+DROP INDEX IF EXISTS idx_user_video_reactions_user_liked;
+DROP INDEX IF EXISTS idx_user_video_reactions_user_active;
+CREATE INDEX IF NOT EXISTS idx_user_video_reactions_user_reaction_time
+    ON user_video_reactions(user_id, reaction, updated_at DESC)
+    WHERE reaction != 'none';
+
+-- 短视频/播放观看事件（本部署遥测日志，按滚动窗口裁剪，仅正向信号驱动推荐画像）。
+CREATE TABLE IF NOT EXISTS user_video_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL,
+    video_id    TEXT NOT NULL,
+    source      TEXT NOT NULL DEFAULT 'shorts',
+    kind        TEXT NOT NULL CHECK (kind IN ('complete', 'partial', 'skip')),
+    watch_ms    INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    loop_count  INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL
+);
+
+DROP INDEX IF EXISTS idx_user_video_events_user_time;
+CREATE INDEX IF NOT EXISTS idx_user_video_events_user_time_id
+    ON user_video_events(user_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_user_video_events_video
+    ON user_video_events(video_id);
+
 -- 统一标签池
 CREATE TABLE IF NOT EXISTS tags (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,

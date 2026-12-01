@@ -100,6 +100,13 @@ var catalogTables = []catalogTable{
 	{name: "duplicate_records", kind: catalogRows, includedWhen: BackupSelection.AllResources, merge: mergeDuplicateRecords},
 	{name: "users", kind: catalogRows, includedWhen: selectsUserInfo, merge: mergeUsersByUsername},
 	{
+		name: "user_video_reactions", kind: videoRows, includedWhen: selectsUserInfo, merge: mergeUserVideoReactions,
+		invariants: []tableInvariant{{
+			description: "user video reactions",
+			violations:  `SELECT COUNT(*) FROM user_video_reactions WHERE user_id NOT IN (SELECT id FROM users)`,
+		}},
+	},
+	{
 		name: "remote_upload_jobs", kind: catalogRows, includedWhen: selectsUploadStorage,
 		videoRefs: []string{"completed_video_id"},
 		merge:     mergeRemoteUploadJobs,
@@ -157,6 +164,7 @@ var catalogTables = []catalogTable{
 	// about this deployment's rows.
 	{name: "duplicate_reviews", kind: localRows},
 	{name: "video_source_removals", kind: localRows},
+	{name: "user_video_events", kind: localRows},
 	{name: "video_dedup_representatives", kind: derivedRows},
 }
 

@@ -302,6 +302,9 @@ test("SDK runtime requests match OpenAPI operations in both directions", async (
       if (url.pathname === "/api/shorts/next") {
         return Response.json({ items: [], total: 0, feedToken: "", nextCursor: 0, roundComplete: true });
       }
+      if (url.pathname === "/api/shorts/events") {
+        return Response.json({ accepted: 1 });
+      }
       if (url.pathname === "/api/shorts/prewarm") {
         return Response.json({ scheduled: 1 });
       }
@@ -371,7 +374,13 @@ test("SDK runtime requests match OpenAPI operations in both directions", async (
   await videos.setLike("v1", false);
   await videos.setReaction("v1", "visit-1", "like");
   await videos.listTags();
-  await videos.getShorts("", 0, 5, "recommend", { visitId: "shorts-visit-id-0123456789abcdef" });
+  await videos.getShorts("", 0, 5, "recommend", {
+    visitId: "shorts-visit-id-0123456789abcdef",
+    after: "v1",
+  });
+  await videos.reportShortsEvents([
+    { videoId: "v1", kind: "complete", watchMs: 12000, durationMs: 12000, loopCount: 1 },
+  ]);
   await videos.prewarmShorts(["v1"]);
 
   // Playback (video + share, resolve + prepare)
