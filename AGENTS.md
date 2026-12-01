@@ -1,81 +1,58 @@
+# Project Overview
+
+`91` is a self-hosted private video site. It indexes videos stored on many cloud drives and plays them in the browser, deployed as a single service (native `install.sh` + `91` management command, or Docker Compose; default port `9191`).
+
+- **Sources**: cloud drives (Quark, 115, PikPak, 123, WoPan, 139, Guangya, OneDrive, Google Drive), WebDAV, local storage/uploads, Telegram, and user-imported crawler scripts (`crawler.v3` protocol).
+- **Library**: scheduled drive scanning and cleanup, tagging, deduplication, and generated cover/preview resources.
+- **Playback**: direct-link playback where a drive allows it to save server bandwidth, otherwise proxied/HLS relay; short-video (TikTok-style) browsing mode and one-time "burn after viewing" sharing.
+- **Frontends**: production UIs (`91-web`, `91-web-nostalgic`) live in separate repositories, are pinned by `frontend.lock.json`, and talk to the backend only through the HTTP API (`@91/client`).
+
+## Repository Layout
+
+- `backend/` — Go server (API, media proxy, cloud drives, scanning, dedupe, previews, Telegram, static frontend serving). Pure-Go SQLite (`CGO_ENABLED=0`) with vendored dependencies in `backend/vendor/`.
+- `sdk/` — `@91/client` framework-independent TypeScript SDK for the HTTP API.
+- `examples/custom-frontend/` — Minimal example frontend consuming `@91/client`.
+- `tests/` — Node/TypeScript tests covering SDK contracts, deployment/update/migration scripts, backup/restore, and CI/release workflows (some assertions also inspect Go source).
+- `scripts/`, `Dockerfile`, `docker-compose*.yml`, `*.sh` — Build, SDK sync, packaging, and native/Docker deployment scripts.
+- `docs/` — Architecture, protocol, and operations documentation. Before modifying a subsystem, check `docs/README.md` (and `backend/README.md` for local dev, configuration, and deployment details).
+
+# Key Project Invariants
+
+- **OpenAPI -> SDK contract**: `backend/internal/api/openapi.json` is the source of truth for HTTP routes and generated wire types. Go tests (`backend/internal/api/contract*_test.go`) enforce bidirectional route (except `/peer/*`) and DTO coverage, and `tests/clientContract.test.ts` checks SDK coverage and query schemas. When adding or changing API routes/DTOs, update `openapi.json`, regenerate `sdk/src/contract.ts` via `npm run generate:types` (never hand-edit it; `npm run lint` enforces `--check`), and update SDK wrappers/tests accordingly.
+- **Embedded config template**: `backend/config.example.yaml` is embedded via `backend/config_template.go` and drives startup config reconciliation (which strips keys absent from the template). Any config schema change must update `backend/config.example.yaml`.
+- **Vendored Go dependencies**: `backend/vendor/` is intentionally committed for offline `CGO_ENABLED=0` builds. Whenever `backend/go.mod` or `backend/go.sum` changes, run `cd backend && go mod vendor`.
+- **External frontends and SDK sync**: Production UI files do not live in this repo. Propagate `@91/client` updates to sibling frontend checkouts with `npm run sync:sdk -- <frontend-dir>...` (`scripts/sync-sdk.mjs`).
+- **Cross-cutting tests & CI**: Backend edits can break Node tests under `tests/` (CI runs Node checks on backend changes too). When adding or moving top-level or script paths, check `.github/scripts/ci-changes.mjs`.
+
+# Verification
+
+Toolchain versions are pinned in `backend/go.mod`, `.nvmrc`, and `package.json`. Run targeted tests while iterating, and verify affected suites before wrapping up:
+
+- **Backend**: `cd backend && go vet ./... && go test -count=1 ./...`
+  - Full tests expect `ffmpeg`/`ffprobe` and Python 3 crawler deps (`yaml`, `requests`, `bs4`, `lxml`, `socks`); tests needing live credentials or GPU hardware are opt-in.
+- **SDK, example, and contract/deployment tests**: `npm run verify`
+  - Runs `lint` (`generate-sdk-types --check` + `tsc`), `npm test` (`tests/*.test.ts`; Compose migration cases require Python `yaml` or are skipped), SDK build, and `examples/custom-frontend` build.
+- **Release/CI shell scripts** (when modified): `shellcheck .github/scripts/publish-images.sh scripts/build-release.sh scripts/prepare-frontend.sh`
+
+# Working Guidelines
+
+- **Root-cause fixes**: Keep changes focused on the task and fix underlying root causes rather than patching symptoms with workarounds.
+- **Single source of truth**: Before adding or modifying any state, type, constant, config, or business rule, locate its canonical definition and reuse or derive from it rather than duplicating it; where cross-language boundaries require mirroring, keep copies explicitly synced and covered by tests.
+- **Compatibility**: Backward compatibility is not required by default for internal code—prioritize correctness, maintainability, and architectural consistency. When changing external or persistent contracts (`openapi.json` / `@91/client`, `frontend.lock.json` package protocol, `crawler.v3`, config schema, backup/restore, or deployment migration), update generated files, migration logic, tests, and docs, and state any breaking impact explicitly.
+
 # Documentation Rules
 
-- Do not modify the `README.md` file in the project root directory unless explicitly requested.
-- Keep documentation concise, accurate, and easy to understand.
-- Use flowcharts when they help clarify complex workflows, processes, or relationships.
-- Avoid unnecessary verbosity, repetition, and overly complicated explanations.
-
-# Engineering Principles
-
-## Code Quality
-
-- Write clear, readable, and maintainable code.
-- Prefer simple, consistent, and well-structured solutions over unnecessary complexity.
-- Keep responsibilities focused and code intent explicit.
-- Avoid unnecessary abstractions, indirection, and hidden behavior.
-
-## Architecture and Dependencies
-
-- Favor high cohesion and low coupling, while recognizing that meaningful collaboration requires dependencies.
-- Keep module boundaries clear and dependencies intentional, explicit, and manageable.
-- Prefer well-defined interfaces and appropriate dependency direction.
-- Consider system-wide implications and address problems at the appropriate architectural level.
-- Avoid unnecessary complexity, special cases, and workarounds that compromise maintainability.
-
-# Frontend Design Principles
-
-- Create minimalist yet refined interfaces with thoughtful attention to detail.
-- Prioritize visual elegance, consistency, and a polished user experience.
-- Make interactions feel smooth, natural, and responsive.
-- Design animations and transitions with care, ensuring they are fluid, purposeful, and visually pleasing.
-- Pay attention to typography, spacing, alignment, and visual hierarchy.
-- Avoid stiff interactions, abrupt transitions, generic layouts, and hastily assembled designs.
-- Maintain a balance between visual sophistication, usability, and performance.
-
-# Bug Fixing Principles
-
-- Identify the root cause before implementing a fix.
-- Determine whether the issue is local or reflects a broader design problem.
-- Address the underlying cause rather than merely treating symptoms.
-- Avoid temporary workarounds unless justified by clear constraints.
-
-# Compatibility Principles
-
-- Backward compatibility is not required by default.
-- Prioritize correctness, maintainability, and architectural consistency over preserving legacy behavior.
-- Breaking changes are acceptable when they improve the overall system design or resolve fundamental issues.
-
-# Before Making Changes
-
-- Understand the relevant code, existing conventions, and intended behavior before making changes.
-- Keep changes focused on the requested task and avoid unrelated modifications.
-- Match the depth of analysis to the complexity and impact of the change:
-  - **Simple changes:** Inspect the relevant code and implement directly without unnecessary analysis.
-  - **Feature development:** Identify affected components, responsibilities, dependencies, and potential architectural implications.
-  - **Bug fixes:** Investigate the root cause and determine whether a local fix or broader design change is appropriate.
-  - **Significant architectural changes:** Evaluate alternatives, trade-offs, and long-term maintainability before implementation.
-- Prefer the simplest solution that fully addresses the requirements without compromising correctness or maintainability.
+- Do not modify the root `README.md` unless explicitly requested.
+- Place user/developer guides and mechanism docs under `docs/` (indexed in `docs/README.md`), backend runtime/config/deployment docs in `backend/README.md`, and code-adjacent maintenance records next to their package (e.g. `backend/internal/dedupe/RECORDS.md`).
+- Keep documentation concise and accurate; use flowcharts when they clarify complex workflows or relationships.
 
 # Git Commit Conventions
 
-When creating Git commits in this repository:
+Only create a Git commit when the user explicitly asks for one.
 
-- Write commit messages in English.
-- Use an imperative, sentence-case subject.
-- Describe the outcome of the change, not the development activity.
-- Do not use Conventional Commit prefixes such as `feat:`, `fix:`, or `chore:`.
-- Keep the subject at 75 characters or fewer and do not end it with a period.
-- Keep each commit focused on one conceptual change.
-- Use backticks around code identifiers when helpful.
-- For non-trivial commits, structure the body with:
-  - `## Why` to explain the problem or motivation.
-  - `## What changed` to summarize the implementation.
-  - `## Testing` to list actual tests and validation performed.
-- Omit `## Why` when the motivation is obvious.
-- If tests were not run, state that explicitly and explain why.
-- When a commit adopts a contributor's issue, diagnosis, or PR, credit them at the end of the message with `Refs #<number>` and a `Co-authored-by: <name> <email>` trailer, taking the email from their PR commits.
-- Only create a Git commit when the user explicitly asks for one.
+- Write messages in English; keep each commit focused on one conceptual change.
+- Subject: imperative, sentence-case, <= 75 chars, no trailing period, no Conventional Commit prefixes (`feat:`, `fix:`, `chore:`), describing the outcome rather than the activity; use backticks around code identifiers when helpful.
+- Non-trivial body: structure with `## Why` (omit when obvious), `## What changed`, and `## Testing` (if tests were not run, state why explicitly).
+- Contributor credit: when adopting a contributor's issue, diagnosis, or PR, end with `Refs #<number>` and a `Co-authored-by: <name> <email>` trailer (using the email from their PR commits).
 
-Example subject:
-
-`Expose thread originators through the app-server API`
+Example subject: `Invalidate tag cache on video tag changes and serve /api/tags no-store`
