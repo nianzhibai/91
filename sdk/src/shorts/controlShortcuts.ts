@@ -8,6 +8,7 @@ export const SHORTS_CONTROL_SHORTCUTS = {
 export const SHORTS_ACTION_SHORTCUTS = {
   source: "D",
   like: "L",
+  dislike: "U",
   share: "S",
   hide: "X",
 } as const;
