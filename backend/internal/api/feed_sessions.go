@@ -121,6 +121,19 @@ func (s *feedSessionStore[K, V]) peek(token string) (V, bool) {
 	return entry.value, true
 }
 
+func (s *feedSessionStore[K, V]) deleteWhere(match func(V) bool) {
+	if match == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for token, entry := range s.sessions {
+		if entry != nil && match(entry.value) {
+			s.deleteLocked(token)
+		}
+	}
+}
+
 func (s *feedSessionStore[K, V]) pruneLocked(now time.Time, ttl time.Duration) {
 	for token, entry := range s.sessions {
 		if now.Sub(entry.lastAccess) >= ttl {

@@ -145,7 +145,7 @@ func TestShortsEventsAndPersonalizedHybridRecommendation(t *testing.T) {
 	router.Put("/api/video/{id}/reaction", srv.handleSetVideoReaction)
 
 	// Warm the profile cache before posting events so we also verify incremental
-	// updates ignore unknown/deleted video IDs and never pollute RecentWatched.
+	// updates fold positive signals and ignore unknown/deleted video IDs.
 	if _, err := srv.loadUserProfile(ctx, userID); err != nil {
 		t.Fatalf("warm loadUserProfile: %v", err)
 	}
@@ -174,11 +174,18 @@ func TestShortsEventsAndPersonalizedHybridRecommendation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadUserProfile after events: %v", err)
 	}
-	if _, ok := warmedAfterEvents.RecentWatched["ep-1"]; !ok {
-		t.Fatal("expected accepted event video ep-1 to enter cached RecentWatched")
+	if warmedAfterEvents.TagWeights["anime"] <= 0 {
+		t.Fatalf("expected accepted event video ep-1 to contribute anime affinity: %+v", warmedAfterEvents.TagWeights)
 	}
-	if _, polluted := warmedAfterEvents.RecentWatched["deleted-video"]; polluted {
-		t.Fatal("unknown/deleted event video must not pollute cached RecentWatched")
+	seenAfterEvents, err := cat.UserSeenVideoIDs(ctx, userID, []string{"ep-1", "deleted-video"})
+	if err != nil {
+		t.Fatalf("UserSeenVideoIDs after events: %v", err)
+	}
+	if _, ok := seenAfterEvents["ep-1"]; !ok {
+		t.Fatal("expected accepted event video ep-1 to enter user_video_seen")
+	}
+	if _, polluted := seenAfterEvents["deleted-video"]; polluted {
+		t.Fatal("unknown/deleted event video must not pollute user_video_seen")
 	}
 
 	// Dislike disliked-anime; it should be suppressed without penalizing anime/StudioA.
@@ -438,11 +445,21 @@ func TestShortsRecommendExploreCursorPrecisionUnlikePreservesDislikeAndCacheBoun
 	if afterEv.TagWeights["anime"] <= baseAnimeWeight {
 		t.Fatalf("expected incremental watch event to raise anime weight: before=%f after=%f", baseAnimeWeight, afterEv.TagWeights["anime"])
 	}
-	if _, ok := afterEv.RecentWatched["explore-00"]; !ok {
-		t.Fatal("expected skipped video to enter RecentWatched incrementally")
-	}
 	if afterEv.TagWeights["misc"] != 0 {
 		t.Fatalf("skip must not add positive tag affinity: %v", afterEv.TagWeights)
+	}
+	// Pure-skip batches must not invalidate or mutate a warm cached profile.
+	skipVerBefore, skipWarmBefore := srv.recommendCache.userProfiles.snapshotVersion(userID, now)
+	if !skipWarmBefore {
+		t.Fatal("expected warm cache before pure-skip batch")
+	}
+	skipMutation := srv.beginUserProfileMutation(userID, now)
+	srv.applyUserProfileWatchEvents(ctx, userID, skipMutation, []catalog.UserVideoEventInput{
+		{VideoID: "explore-02", Kind: catalog.UserVideoEventSkip, WatchMS: 300, CreatedAt: now},
+	}, now)
+	skipVerAfter, skipWarmAfter := srv.recommendCache.userProfiles.snapshotVersion(userID, now)
+	if !skipWarmAfter || skipVerAfter != skipVerBefore {
+		t.Fatalf("pure-skip batch churned warm profile cache: before=(%d,%v) after=(%d,%v)", skipVerBefore, skipWarmBefore, skipVerAfter, skipWarmAfter)
 	}
 
 	dislikeMutation := srv.beginUserProfileMutation(userID, now)

@@ -16,4 +16,4 @@ export type SortKey = "relevance" | "latest" | "hot" | "recent";
 export type Theme = "dark" | "light";
 export type VideoReaction = Schema<"Reaction">["reaction"];
 export type VideoReactionCounts = Pick<Schema<"Reaction">, "likes" | "dislikes">;
-export type ShortsFeedMode = "recommend" | "latest" | "hot";
+export type ShortsFeedMode = "recommend" | "random" | "latest" | "hot" | "liked";

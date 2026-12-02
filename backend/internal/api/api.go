@@ -122,6 +122,16 @@ func (s *Server) InvalidateUserProfile(userID int64) {
 	s.recommendCache.userProfiles.invalidateKey(userID)
 }
 
+// InvalidateUserState drops both the cached recommendation profile and any
+// in-memory shorts feed snapshots owned by userID (called on account deletion).
+func (s *Server) InvalidateUserState(userID int64) {
+	if s == nil || userID <= 0 {
+		return
+	}
+	s.InvalidateUserProfile(userID)
+	s.evictUserShortsFeeds(userID, false)
+}
+
 type subtitleCacheEntry struct {
 	videoID string
 	subs    []subtitles.Subtitle
@@ -307,6 +317,8 @@ func (s *Server) RegisterRoutes(r chi.Router, a *auth.Authenticator) {
 		r.Get("/api/shorts/next", s.handleShortsNext)
 		r.Post("/api/shorts/events", s.handleShortsEvents)
 		r.Post("/api/shorts/prewarm", s.handleShortsPrewarm)
+		r.Get("/api/shorts/seen/stats", s.handleShortsSeenStats)
+		r.Post("/api/shorts/seen/reset", s.handleShortsSeenReset)
 
 		// 代理路由同样需要鉴权，防止绕过
 		r.Get("/p/stream/{driveID}/*", s.handleStream)

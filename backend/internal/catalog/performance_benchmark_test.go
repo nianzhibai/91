@@ -80,6 +80,7 @@ func BenchmarkCatalogPublicReads20K(b *testing.B) {
 				24,
 				24,
 				rng,
+				RecallUserFilter{},
 			); err != nil {
 				b.Fatal(err)
 			}
@@ -323,7 +324,7 @@ func BenchmarkCatalogRecommendationBroadTag100K(b *testing.B) {
 		rng := rand.New(rand.NewPCG(11, 12))
 		for i := 0; i < b.N; i++ {
 			items, err := cat.RecallRecommendationsByTags(
-				ctx, []string{"broad"}, ids[:4], true, 24, 24, rng,
+				ctx, []string{"broad"}, ids[:4], true, 24, 24, rng, RecallUserFilter{},
 			)
 			if err != nil {
 				b.Fatal(err)
@@ -339,7 +340,7 @@ func BenchmarkCatalogRecommendationBroadTag100K(b *testing.B) {
 		rng := rand.New(rand.NewPCG(13, 14))
 		for i := 0; i < b.N; i++ {
 			items, err := cat.RecallRecommendationsByTags(
-				ctx, []string{"niche"}, ids[:4], true, 24, 24, rng,
+				ctx, []string{"niche"}, ids[:4], true, 24, 24, rng, RecallUserFilter{},
 			)
 			if err != nil {
 				b.Fatal(err)

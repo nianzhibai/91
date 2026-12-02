@@ -215,10 +215,11 @@ SELECT video_id, updated_at
 	}
 
 	eventPlan := explain(`
-SELECT video_id, kind, watch_ms, duration_ms, loop_count, created_at
+SELECT video_id, source, kind, watch_ms, duration_ms, loop_count, created_at
   FROM user_video_events
  WHERE user_id = ?
    AND created_at >= ?
+   AND kind != 'skip'
  ORDER BY created_at DESC, id DESC
  LIMIT ?`, 1, 0, 1000)
 	if !strings.Contains(eventPlan, "idx_user_video_events_user_time_id") || strings.Contains(eventPlan, "TEMP B-TREE") {
@@ -462,7 +463,7 @@ INSERT INTO videos (
 		t.Fatalf("commit videos: %v", err)
 	}
 
-	gotLatest, err := cat.RecallRecommendationsHotAndLatest(ctx, excludeIDs, 0, survivingCount)
+	gotLatest, err := cat.RecallRecommendationsHotAndLatest(ctx, excludeIDs, 0, survivingCount, RecallUserFilter{})
 	if err != nil {
 		t.Fatalf("RecallRecommendationsHotAndLatest: %v", err)
 	}
@@ -473,7 +474,7 @@ INSERT INTO videos (
 		t.Fatalf("first surviving latest item = %q, want v-%04d", gotLatest[0].Summary.ID, excludedCount)
 	}
 
-	gotAuthor, err := cat.RecallRecommendationsByAuthor(ctx, "AuthorX", excludeIDs, false, survivingCount, nil)
+	gotAuthor, err := cat.RecallRecommendationsByAuthor(ctx, "AuthorX", excludeIDs, false, survivingCount, nil, RecallUserFilter{})
 	if err != nil {
 		t.Fatalf("RecallRecommendationsByAuthor: %v", err)
 	}

@@ -11,6 +11,58 @@ import (
 	"time"
 )
 
+// RecallUserFilter pushes account-scoped exclusions (current-cycle seen videos,
+// explicit dislikes, and self-liked hot suppression) directly into SQL recall
+// queries via indexed NOT EXISTS predicates so large seen sets never starve
+// bounded recall channels or inflate SQL NOT IN lists.
+type RecallUserFilter struct {
+	UserID              int64
+	ExcludeSeen         bool
+	ExcludeDisliked     bool
+	ExcludeSelfLikedHot bool
+}
+
+func appendRecallUserFilter(
+	where []string,
+	args []any,
+	filter RecallUserFilter,
+	applySelfLikedHot bool,
+) ([]string, []any) {
+	if filter.UserID <= 0 {
+		return where, args
+	}
+	if filter.ExcludeSeen {
+		where = append(where, `NOT EXISTS (
+			SELECT 1
+			  FROM user_video_seen AS s
+			 WHERE s.user_id = ?
+			   AND s.video_id = videos.id
+		)`)
+		args = append(args, filter.UserID)
+	}
+	if filter.ExcludeDisliked {
+		where = append(where, `NOT EXISTS (
+			SELECT 1
+			  FROM user_video_reactions AS r
+			 WHERE r.user_id = ?
+			   AND r.video_id = videos.id
+			   AND r.reaction = 'dislike'
+		)`)
+		args = append(args, filter.UserID)
+	}
+	if applySelfLikedHot && filter.ExcludeSelfLikedHot {
+		where = append(where, `NOT EXISTS (
+			SELECT 1
+			  FROM user_video_reactions AS r
+			 WHERE r.user_id = ?
+			   AND r.video_id = videos.id
+			   AND r.reaction = 'like'
+		)`)
+		args = append(args, filter.UserID)
+	}
+	return where, args
+}
+
 // RecommendationItem pairs a card-ready VideoSummary with the lightweight
 // metadata needed for multi-signal recommendation scoring and diversity control.
 type RecommendationItem struct {
@@ -84,6 +136,7 @@ func (c *Catalog) RecallRecommendationsByTags(
 	recentLimit int,
 	sampleLimit int,
 	rng *rand.Rand,
+	filter RecallUserFilter,
 ) ([]*RecommendationItem, error) {
 	cleanedTags := uniqueStrings(cleanLabels(tags))
 	if len(cleanedTags) == 0 || (recentLimit <= 0 && sampleLimit <= 0) {
@@ -179,14 +232,14 @@ func (c *Catalog) RecallRecommendationsByTags(
 	}
 
 	if len(exactTagIDs) > 0 {
-		querySQL, args := tagRecallExactByIDsSQL(exactTagIDs, readyOnly)
+		querySQL, args := tagRecallExactByIDsSQL(exactTagIDs, readyOnly, filter)
 		if _, err := consumeRows(querySQL, args...); err != nil {
 			return nil, err
 		}
 	}
 
 	for _, tagID := range broadTagIDs {
-		if err := c.scanBroadTagWindows(ctx, tagID, readyOnly, recentLimit, sampleLimit, rng, consumeRows); err != nil {
+		if err := c.scanBroadTagWindows(ctx, tagID, readyOnly, recentLimit, sampleLimit, rng, filter, consumeRows); err != nil {
 			return nil, err
 		}
 	}
@@ -268,6 +321,7 @@ func (c *Catalog) scanBroadTagWindows(
 	recentLimit int,
 	sampleLimit int,
 	rng *rand.Rand,
+	filter RecallUserFilter,
 	consume func(querySQL string, args ...any) (int, error),
 ) error {
 	var minRowID, maxRowID sql.NullInt64
@@ -280,15 +334,25 @@ func (c *Catalog) scanBroadTagWindows(
 
 	// 1) Tail window over idx_video_tags_tag captures recently tagged/inserted items.
 	tailLimit := max(recentLimit*4, 96)
-	if _, err := consume(broadTagRecallTailSQL(readyOnly), tagID, tailLimit); err != nil {
+	tailSQL, tailFilterArgs := broadTagRecallTailSQL(readyOnly, filter)
+	tailArgs := append([]any{tagID}, tailFilterArgs...)
+	tailArgs = append(tailArgs, tailLimit)
+	tailGot, err := consume(tailSQL, tailArgs...)
+	if err != nil {
 		return err
+	}
+	if tailGot < tailLimit {
+		// The tail query scanned the entire tag down to minRowID without
+		// hitting LIMIT, so every remaining eligible row has already been
+		// visited; random pivot windows would only re-scan the same rows.
+		return nil
 	}
 
 	// 2) Random rowid pivot windows reach older back-catalog entries in O(1) per window.
 	span := maxRowID.Int64 - minRowID.Int64 + 1
 	perWindow := max(sampleLimit*2, 48)
-	windowSQL := broadTagRecallWindowSQL(readyOnly, false)
-	wrapSQL := broadTagRecallWindowSQL(readyOnly, true)
+	windowSQL, windowFilterArgs := broadTagRecallWindowSQL(readyOnly, false, filter)
+	wrapSQL, wrapFilterArgs := broadTagRecallWindowSQL(readyOnly, true, filter)
 	for w := 0; w < tagRecallBroadWindows; w++ {
 		var offset int64
 		if rng != nil {
@@ -297,12 +361,16 @@ func (c *Catalog) scanBroadTagWindows(
 			offset = rand.Int64N(span)
 		}
 		pivot := minRowID.Int64 + offset
-		got, err := consume(windowSQL, tagID, pivot, perWindow)
+		windowArgs := append([]any{tagID, pivot}, windowFilterArgs...)
+		windowArgs = append(windowArgs, perWindow)
+		got, err := consume(windowSQL, windowArgs...)
 		if err != nil {
 			return err
 		}
 		if got < perWindow {
-			if _, err := consume(wrapSQL, tagID, pivot, perWindow-got); err != nil {
+			wrapArgs := append([]any{tagID, pivot}, wrapFilterArgs...)
+			wrapArgs = append(wrapArgs, perWindow-got)
+			if _, err := consume(wrapSQL, wrapArgs...); err != nil {
 				return err
 			}
 		}
@@ -310,7 +378,7 @@ func (c *Catalog) scanBroadTagWindows(
 	return nil
 }
 
-func tagRecallVisibleWhere(readyOnly bool) string {
+func tagRecallVisibleWhere(readyOnly bool, filter RecallUserFilter) (string, []any) {
 	where := []string{
 		"COALESCE(videos.hidden, 0) = 0",
 		activeDriveWhereSQL,
@@ -319,15 +387,18 @@ func tagRecallVisibleWhere(readyOnly bool) string {
 	if readyOnly {
 		where = append(where, "COALESCE(videos.thumbnail_url, '') != ''")
 	}
-	return strings.Join(where, " AND ")
+	where, args := appendRecallUserFilter(where, nil, filter, false)
+	return strings.Join(where, " AND "), args
 }
 
-func tagRecallExactByIDsSQL(tagIDs []int64, readyOnly bool) (string, []any) {
+func tagRecallExactByIDsSQL(tagIDs []int64, readyOnly bool, filter RecallUserFilter) (string, []any) {
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(tagIDs)), ",")
 	args := make([]any, len(tagIDs))
 	for i, id := range tagIDs {
 		args[i] = id
 	}
+	visibleWhere, filterArgs := tagRecallVisibleWhere(readyOnly, filter)
+	args = append(args, filterArgs...)
 	querySQL := `
 SELECT videos.id, videos.published_at
   FROM video_tags vt
@@ -337,11 +408,12 @@ SELECT videos.id, videos.published_at
     ON representative.video_id = tagged.id
   JOIN videos ON videos.id = representative.representative_id
  WHERE vt.tag_id IN (` + placeholders + `)
-   AND ` + tagRecallVisibleWhere(readyOnly)
+   AND ` + visibleWhere
 	return querySQL, args
 }
 
-func broadTagRecallTailSQL(readyOnly bool) string {
+func broadTagRecallTailSQL(readyOnly bool, filter RecallUserFilter) (string, []any) {
+	visibleWhere, filterArgs := tagRecallVisibleWhere(readyOnly, filter)
 	return `
 SELECT videos.id, videos.published_at
   FROM video_tags vt
@@ -351,16 +423,17 @@ SELECT videos.id, videos.published_at
     ON representative.video_id = tagged.id
   CROSS JOIN videos ON videos.id = representative.representative_id
  WHERE vt.tag_id = ?
-   AND ` + tagRecallVisibleWhere(readyOnly) + `
+   AND ` + visibleWhere + `
  ORDER BY vt.rowid DESC
- LIMIT ?`
+ LIMIT ?`, filterArgs
 }
 
-func broadTagRecallWindowSQL(readyOnly bool, wrap bool) string {
+func broadTagRecallWindowSQL(readyOnly bool, wrap bool, filter RecallUserFilter) (string, []any) {
 	op := ">="
 	if wrap {
 		op = "<"
 	}
+	visibleWhere, filterArgs := tagRecallVisibleWhere(readyOnly, filter)
 	return `
 SELECT videos.id, videos.published_at
   FROM video_tags vt
@@ -371,9 +444,9 @@ SELECT videos.id, videos.published_at
   CROSS JOIN videos ON videos.id = representative.representative_id
  WHERE vt.tag_id = ?
    AND vt.rowid ` + op + ` ?
-   AND ` + tagRecallVisibleWhere(readyOnly) + `
+   AND ` + visibleWhere + `
  ORDER BY vt.rowid ASC
- LIMIT ?`
+ LIMIT ?`, filterArgs
 }
 
 type taggedRow struct {
@@ -479,6 +552,7 @@ func (c *Catalog) RecallRecommendationsByAuthor(
 	readyOnly bool,
 	limit int,
 	rng *rand.Rand,
+	filter RecallUserFilter,
 ) ([]*RecommendationItem, error) {
 	author = strings.TrimSpace(author)
 	if author == "" || limit <= 0 {
@@ -486,6 +560,7 @@ func (c *Catalog) RecallRecommendationsByAuthor(
 	}
 	excludeSet := makeExcludeSet(excludeIDs)
 	baseWhere, baseArgs := authorRecallFilter(author, readyOnly)
+	baseWhere, baseArgs = appendRecallUserFilter(baseWhere, baseArgs, filter, false)
 	whereSQL := strings.Join(baseWhere, " AND ")
 
 	recentLimit := limit

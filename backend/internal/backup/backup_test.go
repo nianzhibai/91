@@ -874,6 +874,13 @@ func TestRestoreMapsUserVideoReactionsByUsernameAndExcludesEvents(t *testing.T) 
 	if err != nil || gotReaction != catalog.VideoReactionLike {
 		t.Fatalf("restored reaction for remapped bob(%d) = %q err=%v, want like", targetBobID, gotReaction, err)
 	}
+	gotSeen, err := restored.UserSeenVideoIDs(ctx, targetBobID, []string{"user-reaction-video"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := gotSeen["user-reaction-video"]; !ok {
+		t.Fatalf("restored user_video_seen for remapped bob(%d) missing user-reaction-video", targetBobID)
+	}
 	replayed, err := restored.SetUserReaction(ctx, targetBobID, "user-reaction-video", catalog.VideoReactionLike)
 	if err != nil || replayed.Likes != 1 {
 		t.Fatalf("idempotent re-like after restore = %+v err=%v, want likes=1", replayed, err)

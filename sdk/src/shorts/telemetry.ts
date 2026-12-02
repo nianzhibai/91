@@ -16,9 +16,10 @@ const LOOP_MIN_END_RATIO = 0.8;
 export type ShortsWatchEventKind = ShortsWatchEventInput["kind"];
 
 /**
- * Classifies one completed shorts viewing session into complete / partial / skip.
+ * Classifies one completed watch session into complete / partial / skip.
  * Used by the backend's positive-only recommender: complete and partial contribute
- * positive affinity while skip only records short-term cooldown.
+ * positive affinity while skip only marks the current cycle seen without penalizing
+ * topic affinity.
  */
 export function classifyShortsWatch(input: {
   watchMs: number;
@@ -49,6 +50,8 @@ export type ShortsTelemetrySender = (
 
 export type ShortsTelemetryOptions = {
   send: ShortsTelemetrySender;
+  /** Optional event origin ("shorts" by default on the server, or "detail" for the video detail page). */
+  source?: ShortsWatchEventInput["source"];
   batchSize?: number;
   flushIntervalMs?: number;
 };
@@ -113,6 +116,7 @@ export function createShortsTelemetry(options: ShortsTelemetryOptions) {
       kind: classifyShortsWatch({ watchMs, durationMs, loopCount }),
       watchMs,
     };
+    if (options.source) event.source = options.source;
     if (durationMs > 0) event.durationMs = durationMs;
     if (loopCount > 0) event.loopCount = loopCount;
     queue.push(event);

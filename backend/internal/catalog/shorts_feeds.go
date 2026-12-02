@@ -21,6 +21,7 @@ const (
 	shortsModeCodeRecommend byte = 1
 	shortsModeCodeLatest    byte = 2
 	shortsModeCodeHot       byte = 3
+	shortsModeCodeRandom    byte = 4
 )
 
 // ShortsRowIDSnapshot stores a Fisher-Yates shuffled sequence of SQLite rowids
@@ -61,14 +62,15 @@ func (r *ShortsRowIDSnapshot) SliceRowIDs(start, end int) []int64 {
 }
 
 // ShortsFeedSnapshot represents a persisted shorts feed session.
-// Ordered modes (latest/hot) store bounded ID slices; recommend stores a true
-// Fisher-Yates shuffled compact binary rowid blob. Legacy v1 JSON string arrays
-// decode with Mode == "".
+// Ordered modes (latest/hot/liked) store bounded ID slices; recommend and
+// random store true Fisher-Yates shuffled compact binary rowid blobs. Legacy v1
+// JSON string arrays decode with Mode == "".
 type ShortsFeedSnapshot struct {
-	Version  int                  `json:"v,omitempty"`
-	Mode     string               `json:"mode,omitempty"`
-	VideoIDs []string             `json:"ids,omitempty"`
-	RowIDs   *ShortsRowIDSnapshot `json:"-"`
+	Version     int                  `json:"v,omitempty"`
+	Mode        string               `json:"mode,omitempty"`
+	OwnerUserID int64                `json:"-"`
+	VideoIDs    []string             `json:"ids,omitempty"`
+	RowIDs      *ShortsRowIDSnapshot `json:"-"`
 }
 
 // Total returns the snapshot's logical item count.
@@ -90,6 +92,8 @@ func modeToCode(mode string) byte {
 		return shortsModeCodeLatest
 	case "hot":
 		return shortsModeCodeHot
+	case "random":
+		return shortsModeCodeRandom
 	default:
 		return 0
 	}
@@ -103,6 +107,8 @@ func codeToMode(code byte) string {
 		return "latest"
 	case shortsModeCodeHot:
 		return "hot"
+	case shortsModeCodeRandom:
+		return "random"
 	default:
 		return ""
 	}
@@ -171,6 +177,10 @@ func decodeRowIDSnapshot(raw []byte) (*ShortsFeedSnapshot, error) {
 // CreateShortsRecommendSnapshot queries all visible video rowids, applies a
 // true Fisher-Yates shuffle, and packs them into a compact binary blob.
 func (c *Catalog) CreateShortsRecommendSnapshot(ctx context.Context) (*ShortsFeedSnapshot, error) {
+	return c.createAllVisibleRowIDSnapshot(ctx, "recommend")
+}
+
+func (c *Catalog) createAllVisibleRowIDSnapshot(ctx context.Context, mode string) (*ShortsFeedSnapshot, error) {
 	rows, err := c.db.QueryContext(ctx,
 		`SELECT videos.rowid
 		   FROM videos
@@ -201,8 +211,8 @@ func (c *Catalog) CreateShortsRecommendSnapshot(ctx context.Context) (*ShortsFee
 	})
 	return &ShortsFeedSnapshot{
 		Version: 2,
-		Mode:    "recommend",
-		RowIDs:  encodeRowIDSnapshot("recommend", rowIDs),
+		Mode:    mode,
+		RowIDs:  encodeRowIDSnapshot(mode, rowIDs),
 	}, nil
 }
 
@@ -260,7 +270,9 @@ func (p prefixRowScanner) Scan(dest ...any) error {
 
 // SaveShortsFeedSnapshot persists a structured shorts feed snapshot (upsert by token).
 // RowID snapshots are written directly as compact binary BLOBs; ID-list snapshots
-// are written as compact JSON.
+// are written as compact JSON. The mode column is a denormalized index copy of
+// snapshot.Mode used only for SQL-side session invalidation; LoadShortsFeedSnapshot
+// continues to decode the authoritative mode from the video_ids payload.
 func (c *Catalog) SaveShortsFeedSnapshot(
 	ctx context.Context,
 	token string,
@@ -286,12 +298,14 @@ func (c *Catalog) SaveShortsFeedSnapshot(
 		stored = string(encoded)
 	}
 	_, err := c.db.ExecContext(ctx,
-		`INSERT INTO shorts_feed_sessions (token, video_ids, last_access)
-		 VALUES (?, ?, ?)
+		`INSERT INTO shorts_feed_sessions (token, video_ids, owner_user_id, mode, last_access)
+		 VALUES (?, ?, ?, ?, ?)
 		 ON CONFLICT(token) DO UPDATE SET
 		   video_ids = excluded.video_ids,
+		   owner_user_id = excluded.owner_user_id,
+		   mode = excluded.mode,
 		   last_access = excluded.last_access`,
-		token, stored, lastAccess.UnixMilli(),
+		token, stored, snapshot.OwnerUserID, snapshot.Mode, lastAccess.UnixMilli(),
 	)
 	return err
 }
@@ -304,11 +318,12 @@ func (c *Catalog) LoadShortsFeedSnapshot(
 	token string,
 ) (*ShortsFeedSnapshot, time.Time, error) {
 	var raw []byte
+	var ownerUserID int64
 	var lastAccess int64
 	err := c.db.QueryRowContext(ctx,
-		`SELECT video_ids, last_access FROM shorts_feed_sessions WHERE token = ?`,
+		`SELECT video_ids, owner_user_id, last_access FROM shorts_feed_sessions WHERE token = ?`,
 		token,
-	).Scan(&raw, &lastAccess)
+	).Scan(&raw, &ownerUserID, &lastAccess)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, time.Time{}, nil
 	}
@@ -323,6 +338,7 @@ func (c *Catalog) LoadShortsFeedSnapshot(
 		if err != nil {
 			return nil, time.Time{}, err
 		}
+		snapshot.OwnerUserID = ownerUserID
 		return snapshot, time.UnixMilli(lastAccess), nil
 	}
 
@@ -335,13 +351,14 @@ func (c *Catalog) LoadShortsFeedSnapshot(
 		if err := json.Unmarshal(trimmed, &videoIDs); err != nil {
 			return nil, time.Time{}, err
 		}
-		return &ShortsFeedSnapshot{VideoIDs: videoIDs}, time.UnixMilli(lastAccess), nil
+		return &ShortsFeedSnapshot{OwnerUserID: ownerUserID, VideoIDs: videoIDs}, time.UnixMilli(lastAccess), nil
 	}
 
 	var snapshot ShortsFeedSnapshot
 	if err := json.Unmarshal(trimmed, &snapshot); err != nil {
 		return nil, time.Time{}, err
 	}
+	snapshot.OwnerUserID = ownerUserID
 	return &snapshot, time.UnixMilli(lastAccess), nil
 }
 

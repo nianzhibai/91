@@ -112,6 +112,7 @@ func (s *Server) recallRelatedTier(
 				relatedTagRecentLimit,
 				relatedTagSampleLimit,
 				rng,
+				catalog.RecallUserFilter{},
 			)
 			if err != nil {
 				return nil, nil, nil, err
@@ -127,6 +128,7 @@ func (s *Server) recallRelatedTier(
 				relatedTagRecentLimit,
 				relatedTagSampleLimit,
 				rng,
+				catalog.RecallUserFilter{},
 			)
 			if err != nil {
 				return nil, nil, nil, err
@@ -144,6 +146,7 @@ func (s *Server) recallRelatedTier(
 			readyOnly,
 			relatedAuthorLimit,
 			rng,
+			catalog.RecallUserFilter{},
 		)
 		if err != nil {
 			return nil, nil, nil, err

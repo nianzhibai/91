@@ -107,6 +107,13 @@ var catalogTables = []catalogTable{
 		}},
 	},
 	{
+		name: "user_video_seen", kind: videoRows, includedWhen: selectsUserInfo, merge: mergeUserVideoSeen,
+		invariants: []tableInvariant{{
+			description: "user video seen history",
+			violations:  `SELECT COUNT(*) FROM user_video_seen WHERE user_id NOT IN (SELECT id FROM users)`,
+		}},
+	},
+	{
 		name: "remote_upload_jobs", kind: catalogRows, includedWhen: selectsUploadStorage,
 		videoRefs: []string{"completed_video_id"},
 		merge:     mergeRemoteUploadJobs,

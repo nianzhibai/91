@@ -67,6 +67,7 @@ func TestRecallRecommendationsByTagsBoundsAndCombinesTagFilters(t *testing.T) {
 		10,
 		0,
 		nil,
+		RecallUserFilter{},
 	)
 	if err != nil {
 		t.Fatalf("recall ready tag candidates: %v", err)
@@ -83,6 +84,7 @@ func TestRecallRecommendationsByTagsBoundsAndCombinesTagFilters(t *testing.T) {
 		2,
 		0,
 		nil,
+		RecallUserFilter{},
 	)
 	if err != nil {
 		t.Fatalf("recall bounded tag candidates: %v", err)
@@ -91,7 +93,7 @@ func TestRecallRecommendationsByTagsBoundsAndCombinesTagFilters(t *testing.T) {
 		t.Fatalf("bounded tag candidates = %#v", recommendationItemIDs(allTagged))
 	}
 
-	none, err := cat.RecallRecommendationsByTags(ctx, []string{"shared"}, nil, false, 0, 0, nil)
+	none, err := cat.RecallRecommendationsByTags(ctx, []string{"shared"}, nil, false, 0, 0, nil, RecallUserFilter{})
 	if err != nil {
 		t.Fatalf("recall zero candidates: %v", err)
 	}
@@ -200,17 +202,22 @@ func TestRecommendationRecallQueriesUsePartialIndexes(t *testing.T) {
 	}
 
 	// Exact and broad tag recall lookups must drive from idx_video_tags_tag with no TEMP B-TREE sort.
-	tagSQL, tagArgs := tagRecallExactByIDsSQL([]int64{1, 2}, true)
+	userFilter := RecallUserFilter{UserID: 1, ExcludeSeen: true, ExcludeDisliked: true}
+	tagSQL, tagArgs := tagRecallExactByIDsSQL([]int64{1, 2}, true, userFilter)
 	if plan := explainSQL(tagSQL, tagArgs...); !strings.Contains(plan, "USING INDEX idx_video_tags_tag") || strings.Contains(plan, "TEMP B-TREE") {
 		t.Fatalf("exact tag recall IDs plan = %s", plan)
 	}
 	if plan := explainSQL(broadTagRowIDBoundsSQL, int64(1), int64(1)); !strings.Contains(plan, "USING COVERING INDEX idx_video_tags_tag") {
 		t.Fatalf("broad tag rowid bounds plan = %s", plan)
 	}
-	if plan := explainSQL(broadTagRecallTailSQL(true), int64(1), 96); !strings.Contains(plan, "USING INDEX idx_video_tags_tag (tag_id=?)") || strings.Contains(plan, "TEMP B-TREE") {
+	tailSQL, tailFilterArgs := broadTagRecallTailSQL(true, userFilter)
+	tailArgs := append(append([]any{int64(1)}, tailFilterArgs...), 96)
+	if plan := explainSQL(tailSQL, tailArgs...); !strings.Contains(plan, "USING INDEX idx_video_tags_tag (tag_id=?)") || strings.Contains(plan, "TEMP B-TREE") {
 		t.Fatalf("broad tag tail plan = %s", plan)
 	}
-	if plan := explainSQL(broadTagRecallWindowSQL(true, false), int64(1), int64(100), 48); !strings.Contains(plan, "USING INDEX idx_video_tags_tag (tag_id=? AND rowid>?)") || strings.Contains(plan, "TEMP B-TREE") {
+	windowSQL, windowFilterArgs := broadTagRecallWindowSQL(true, false, userFilter)
+	windowArgs := append(append([]any{int64(1), int64(100)}, windowFilterArgs...), 48)
+	if plan := explainSQL(windowSQL, windowArgs...); !strings.Contains(plan, "USING INDEX idx_video_tags_tag (tag_id=? AND rowid>?)") || strings.Contains(plan, "TEMP B-TREE") {
 		t.Fatalf("broad tag window plan = %s", plan)
 	}
 
@@ -275,7 +282,7 @@ func TestRecallAuthorAndHotLatestHandleLargeExcludeListsInGo(t *testing.T) {
 	}
 
 	rng := rand.New(rand.NewPCG(7, 8))
-	authorItems, err := cat.RecallRecommendationsByAuthor(ctx, "Alice", excludeIDs, true, 10, rng)
+	authorItems, err := cat.RecallRecommendationsByAuthor(ctx, "Alice", excludeIDs, true, 10, rng, RecallUserFilter{})
 	if err != nil {
 		t.Fatalf("RecallRecommendationsByAuthor with 1525 excludes: %v", err)
 	}
@@ -283,7 +290,7 @@ func TestRecallAuthorAndHotLatestHandleLargeExcludeListsInGo(t *testing.T) {
 		t.Fatalf("author items = %v (len=%d), want 5 remaining unexcluded videos", recommendationItemIDs(authorItems), len(authorItems))
 	}
 
-	hotLatest, err := cat.RecallRecommendationsHotAndLatest(ctx, excludeIDs, 5, 5)
+	hotLatest, err := cat.RecallRecommendationsHotAndLatest(ctx, excludeIDs, 5, 5, RecallUserFilter{})
 	if err != nil {
 		t.Fatalf("RecallRecommendationsHotAndLatest with 1525 excludes: %v", err)
 	}
@@ -445,7 +452,7 @@ func TestRecallRecommendationsMultiChannelAndOldCatalogReach(t *testing.T) {
 	rng := rand.New(rand.NewPCG(7, 11))
 
 	// 1) Rare tag recall finds the 2-year-old video immediately.
-	rareItems, err := cat.RecallRecommendationsByTags(ctx, []string{"rare"}, nil, true, 12, 12, rng)
+	rareItems, err := cat.RecallRecommendationsByTags(ctx, []string{"rare"}, nil, true, 12, 12, rng, RecallUserFilter{})
 	if err != nil {
 		t.Fatalf("RecallRecommendationsByTags(rare): %v", err)
 	}
@@ -454,7 +461,7 @@ func TestRecallRecommendationsMultiChannelAndOldCatalogReach(t *testing.T) {
 	}
 
 	// 2) Author recall finds Alice's old and new videos (case-insensitive).
-	authorItems, err := cat.RecallRecommendationsByAuthor(ctx, "alice", []string{"same-dir-season1"}, true, 10, rng)
+	authorItems, err := cat.RecallRecommendationsByAuthor(ctx, "alice", []string{"same-dir-season1"}, true, 10, rng, RecallUserFilter{})
 	if err != nil {
 		t.Fatalf("RecallRecommendationsByAuthor: %v", err)
 	}

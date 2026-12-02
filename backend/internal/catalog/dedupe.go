@@ -247,6 +247,18 @@ ON CONFLICT(user_id, video_id) DO UPDATE SET
 	if _, err := tx.ExecContext(ctx, `UPDATE user_video_events SET video_id = ? WHERE video_id = ?`, canonicalID, duplicate.ID); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO user_video_seen (user_id, video_id, seen_at)
+SELECT user_id, ?, seen_at
+  FROM user_video_seen
+ WHERE video_id = ?
+ON CONFLICT(user_id, video_id) DO UPDATE SET
+  seen_at = MAX(user_video_seen.seen_at, excluded.seen_at)`, canonicalID, duplicate.ID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM user_video_seen WHERE video_id = ?`, duplicate.ID); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE video_shares SET video_id = ? WHERE video_id = ?`, canonicalID, duplicate.ID); err != nil {
 		return err
 	}

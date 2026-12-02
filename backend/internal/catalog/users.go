@@ -166,6 +166,8 @@ UPDATE videos
 		`DELETE FROM admin_sessions WHERE user_id = ?`,
 		`DELETE FROM user_video_reactions WHERE user_id = ?`,
 		`DELETE FROM user_video_events WHERE user_id = ?`,
+		`DELETE FROM user_video_seen WHERE user_id = ?`,
+		`DELETE FROM shorts_feed_sessions WHERE owner_user_id = ?`,
 	} {
 		if _, err := tx.ExecContext(ctx, stmt, id); err != nil {
 			return err

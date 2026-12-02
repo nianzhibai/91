@@ -1767,8 +1767,10 @@
               "type": "string",
               "enum": [
                 "recommend",
+                "random",
                 "latest",
-                "hot"
+                "hot",
+                "liked"
               ]
             }
           },
@@ -1809,7 +1811,7 @@
             "$ref": "#/components/responses/Unauthorized"
           }
         },
-        "description": "Start with an empty feedToken and cursor=0. Continue with the returned token and nextCursor. A 410 means the snapshot expired or belonged to another mode: discard the token and restart. Authenticated callers receive account-scoped reactions automatically; pass after in recommend mode to continue from the current video."
+        "description": "Start with an empty feedToken and cursor=0. Continue with the returned token and nextCursor. A 410 means the snapshot expired or belonged to another mode or account: discard the token and restart. Modes recommend and random exclude videos seen in the current account cycle and automatically start a new cycle once all eligible videos have been seen (cycleReset=true). Authenticated callers receive account-scoped reactions automatically; pass after in recommend mode to continue from the current video (and optionally in random mode when starting a new round to avoid repeating the currently playing video before its watch event flushes)."
       }
     },
     "/api/shorts/events": {
@@ -1848,7 +1850,7 @@
             "$ref": "#/components/responses/Unauthorized"
           }
         },
-        "description": "Records a batch of shorts playback watch events (up to 32 per request) for the authenticated account's recommendation profile. Unknown or deleted video IDs are ignored."
+        "description": "Records a batch of playback watch events (up to 32 per request, source shorts or detail) for the authenticated account's recommendation profile and marks those videos seen in the current shorts cycle. Unknown or deleted video IDs are ignored."
       }
     },
     "/api/shorts/prewarm": {
@@ -1888,6 +1890,64 @@
           }
         },
         "description": "Triggers rolling-window background stream link resolution for up to three upcoming shorts video IDs."
+      }
+    },
+    "/api/shorts/seen/stats": {
+      "get": {
+        "operationId": "get_api_shorts_seen_stats",
+        "summary": "Get Shorts Seen Cycle Stats",
+        "tags": [
+          "Library"
+        ],
+        "x-role": "user",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShortsSeenStats"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "description": "Returns the authenticated account's progress through the current shorts seen cycle across visible, non-disliked videos."
+      }
+    },
+    "/api/shorts/seen/reset": {
+      "post": {
+        "operationId": "post_api_shorts_seen_reset",
+        "summary": "Reset Shorts Seen Cycle",
+        "tags": [
+          "Library"
+        ],
+        "x-role": "user",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/shortsSeenResetResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "description": "Clears the authenticated account's current-cycle seen videos and invalidates active recommend/random snapshots while preserving interest profiles and reactions."
       }
     },
     "/p/stream/{driveID}/{filePath}": {
@@ -11610,6 +11670,25 @@
           "password"
         ]
       },
+      "ShortsSeenStats": {
+        "properties": {
+          "eligible": {
+            "type": "integer"
+          },
+          "remaining": {
+            "type": "integer"
+          },
+          "seen": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seen",
+          "eligible",
+          "remaining"
+        ],
+        "type": "object"
+      },
       "shortsEventInput": {
         "properties": {
           "durationMs": {
@@ -11625,6 +11704,13 @@
           },
           "loopCount": {
             "type": "integer"
+          },
+          "source": {
+            "enum": [
+              "shorts",
+              "detail"
+            ],
+            "type": "string"
           },
           "videoId": {
             "type": "string"
@@ -11667,6 +11753,9 @@
       },
       "shortsFeedResponse": {
         "properties": {
+          "cycleReset": {
+            "type": "boolean"
+          },
           "feedToken": {
             "type": "string"
           },
@@ -11717,6 +11806,17 @@
         },
         "required": [
           "scheduled"
+        ],
+        "type": "object"
+      },
+      "shortsSeenResetResponse": {
+        "properties": {
+          "cleared": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cleared"
         ],
         "type": "object"
       },

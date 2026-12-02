@@ -1,6 +1,7 @@
 package recommend
 
 import (
+	"math"
 	"math/rand/v2"
 	"testing"
 	"time"
@@ -38,9 +39,6 @@ func TestBuildUserProfileIsPositiveOnlyAndNeverPenalizesTopicsOnSkipOrDislike(t 
 	if profile.TagWeights["anime"] <= 0 || profile.AuthorWeights["alice"] <= 0 {
 		t.Fatalf("expected positive tag and author affinity: tags=%v authors=%v", profile.TagWeights, profile.AuthorWeights)
 	}
-	if _, ok := profile.RecentWatched["skipped"]; !ok {
-		t.Fatal("skipped video should still enter recent cooldown set")
-	}
 	if _, ok := profile.DislikedIDs["disliked"]; !ok {
 		t.Fatal("disliked video should enter individual suppression set")
 	}
@@ -57,6 +55,57 @@ func TestBuildUserProfileIsPositiveOnlyAndNeverPenalizesTopicsOnSkipOrDislike(t 
 	}, now)
 	if skipOnly.HasPositiveSignals() {
 		t.Fatalf("skip/dislike-only snapshot should have no topic weights: %+v", skipOnly)
+	}
+}
+
+func TestBuildUserProfileWeightsDetailEventsSeparatelyFromShortsBoost(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	videos := map[string]Candidate{
+		"detail-v": {ID: "detail-v", Tags: []string{"longform"}},
+		"shorts-v": {ID: "shorts-v", Tags: []string{"shortform"}},
+	}
+	// Put 12 detail complete events (with loopCount) ahead of 1 shorts complete
+	// event: detail events must get detailCompleteWeight (2.0, no loop bonus, no
+	// 1.6x boost) and must NOT consume the 10-event shorts short-term boost budget.
+	events := make([]WatchEvent, 0, 13)
+	for i := 0; i < 12; i++ {
+		events = append(events, WatchEvent{
+			VideoID: "detail-v", Source: WatchEventSourceDetail,
+			Kind: WatchEventComplete, LoopCount: 3, CreatedAt: now,
+		})
+	}
+	events = append(events, WatchEvent{
+		VideoID: "shorts-v", Source: WatchEventSourceShorts,
+		Kind: WatchEventComplete, LoopCount: 0, CreatedAt: now,
+	})
+
+	profile := BuildUserProfile(UserSignalSnapshot{Events: events, Videos: videos}, now)
+	wantDetail := 12 * detailCompleteWeight
+	if got := profile.TagWeights["longform"]; math.Abs(got-wantDetail) > 1e-9 {
+		t.Fatalf("detail tag weight = %v, want %v (no loop bonus or shorts boost)", got, wantDetail)
+	}
+	wantShorts := shortsCompleteWeight * shortsShortTermBoost
+	if got := profile.TagWeights["shortform"]; math.Abs(got-wantShorts) > 1e-9 {
+		t.Fatalf("shorts tag weight = %v, want %v (detail events must not consume shorts short-term boost)", got, wantShorts)
+	}
+}
+
+func TestPickShortsBatchSoftCooldownPostponesAndRelaxesOnSmallCatalog(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	explore := []Candidate{
+		{ID: "tail-1", PublishedAt: now},
+		{ID: "fresh-1", PublishedAt: now},
+		{ID: "fresh-2", PublishedAt: now},
+	}
+	got := PickShortsBatch(ShortsBatchRequest{
+		Explore:      explore,
+		SoftCooldown: map[string]struct{}{"tail-1": {}},
+		Now:          now,
+		Limit:        3,
+	}, rand.New(rand.NewPCG(1, 2)))
+	ids := scoredIDs(got)
+	if len(ids) != 3 || ids[0] != "fresh-1" || ids[1] != "fresh-2" || ids[2] != "tail-1" {
+		t.Fatalf("soft cooldown order = %v, want [fresh-1 fresh-2 tail-1]", ids)
 	}
 }
 

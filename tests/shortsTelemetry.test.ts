@@ -63,3 +63,25 @@ test("createShortsTelemetry tracks real playback time, loops, rapid post-frame s
     { videoId: "unknown-duration", kind: "skip", watchMs: 2000 },
   ]);
 });
+
+test("createShortsTelemetry tags events with configured source when provided", () => {
+  const sent: ShortsWatchEventInput[] = [];
+  const telemetry = createShortsTelemetry({
+    source: "detail",
+    batchSize: 8,
+    flushIntervalMs: 0,
+    send: (events) => {
+      sent.push(...events);
+    },
+  });
+
+  telemetry.activate("detail-v1", 20);
+  telemetry.onTimeUpdate(0, 20, true);
+  telemetry.onTimeUpdate(2, 20, true);
+  telemetry.onTimeUpdate(4, 20, true);
+  telemetry.dispose();
+
+  assert.deepEqual(sent, [
+    { videoId: "detail-v1", source: "detail", kind: "partial", watchMs: 4000, durationMs: 20000 },
+  ]);
+});

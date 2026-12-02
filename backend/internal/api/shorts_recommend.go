@@ -75,6 +75,22 @@ func (e *shortsFeedEntry) hasPersonalizedSession(userID int64) bool {
 	return active
 }
 
+func (e *shortsFeedEntry) setRecentTailCooldown(userID int64, videoIDs []string) {
+	if e == nil || len(videoIDs) == 0 {
+		return
+	}
+	session := e.session(userID, true)
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	set := make(map[string]struct{}, len(videoIDs))
+	for _, id := range videoIDs {
+		if id != "" {
+			set[id] = struct{}{}
+		}
+	}
+	session.recentTailCooldown = set
+}
+
 // recordColdStartBatch tracks videos already delivered during the cold-start
 // SFB1 pass so that transitioning mid-session into personalized mode (e.g.
 // after liking the first clip) does not immediately serve them again.
@@ -102,13 +118,32 @@ func (e *shortsFeedEntry) recordColdStartBatch(userID int64, videos []*catalog.V
 type shortsRecommendSession struct {
 	mu sync.Mutex
 	// userID is the account the session was built for (0 when anonymous).
-	userID        int64
-	personalized  bool
-	exploreCursor int
-	servedOrder   []string
-	servedSet     map[string]struct{}
-	batches       map[int]shortsRecommendBatch
-	batchOrder    []int
+	userID             int64
+	personalized       bool
+	exploreCursor      int
+	recentTailCooldown map[string]struct{}
+	servedOrder        []string
+	servedSet          map[string]struct{}
+	batches            map[int]shortsRecommendBatch
+	batchOrder         []int
+}
+
+func (s *Server) evictUserShortsFeeds(userID int64, unseenModesOnly bool) {
+	if s == nil || userID <= 0 {
+		return
+	}
+	s.shortsFeeds.deleteWhere(func(entry *shortsFeedEntry) bool {
+		if entry == nil || entry.ShortsFeedSnapshot == nil {
+			return false
+		}
+		if entry.OwnerUserID != userID {
+			return false
+		}
+		if !unseenModesOnly {
+			return true
+		}
+		return catalog.IsShortsSeenFilteredMode(entry.Mode)
+	})
 }
 
 func (s *Server) shortsRecommendSession(token string, userID int64, create bool) *shortsRecommendSession {
@@ -164,23 +199,29 @@ func (s *Server) applyUserProfileWatchEvents(
 	if now.IsZero() {
 		now = s.shortsNow()
 	}
-	if !mutation.warm {
-		s.InvalidateUserProfile(userID)
-		return
-	}
-
 	positiveIDs := make([]string, 0, len(inputs))
 	events := make([]recommend.WatchEvent, 0, len(inputs))
 	for _, ev := range inputs {
+		if ev.Kind == catalog.UserVideoEventSkip {
+			continue
+		}
 		events = append(events, recommend.WatchEvent{
 			VideoID:   ev.VideoID,
+			Source:    ev.Source,
 			Kind:      recommend.WatchEventKind(ev.Kind),
 			LoopCount: ev.LoopCount,
 			CreatedAt: ev.CreatedAt,
 		})
-		if ev.Kind != catalog.UserVideoEventSkip {
-			positiveIDs = append(positiveIDs, ev.VideoID)
-		}
+		positiveIDs = append(positiveIDs, ev.VideoID)
+	}
+	if len(events) == 0 {
+		// Pure-skip batches mark user_video_seen in SQL without affecting the
+		// positive-only interest profile, so avoid needless cache churn.
+		return
+	}
+	if !mutation.warm {
+		s.InvalidateUserProfile(userID)
+		return
 	}
 
 	var videos map[string]recommend.Candidate
@@ -288,6 +329,7 @@ func (s *Server) loadUserProfile(ctx context.Context, userID int64) (recommend.U
 	for _, ev := range signals.Events {
 		events = append(events, recommend.WatchEvent{
 			VideoID:   ev.VideoID,
+			Source:    ev.Source,
 			Kind:      recommend.WatchEventKind(ev.Kind),
 			LoopCount: ev.LoopCount,
 			CreatedAt: ev.CreatedAt,
@@ -392,6 +434,13 @@ func (s *Server) nextShortsRecommendBatch(
 		return nil, nil, cursor, err
 	}
 
+	userFilter := catalog.RecallUserFilter{
+		UserID:              userID,
+		ExcludeSeen:         userID > 0,
+		ExcludeDisliked:     userID > 0,
+		ExcludeSelfLikedHot: userID > 0,
+	}
+
 	exclude := make(map[string]struct{}, len(session.servedSet)+len(profile.DislikedIDs)+1)
 	for id := range session.servedSet {
 		exclude[id] = struct{}{}
@@ -402,9 +451,25 @@ func (s *Server) nextShortsRecommendBatch(
 	if afterID != "" {
 		exclude[afterID] = struct{}{}
 	}
-	excludeIDs := make([]string, 0, len(exclude))
-	for id := range exclude {
-		excludeIDs = append(excludeIDs, id)
+	// Channels A/B/C already filter dislikes in SQL via userFilter.ExcludeDisliked,
+	// so keep their Go-side exclude slice limited to transient session/anchor IDs
+	// instead of inflating recommendationScanLimit with historical dislikes.
+	var recallExcludeIDs []string
+	if userFilter.ExcludeDisliked {
+		recallExcludeIDs = make([]string, 0, len(session.servedSet)+1)
+		for id := range session.servedSet {
+			recallExcludeIDs = append(recallExcludeIDs, id)
+		}
+		if afterID != "" {
+			if _, dup := session.servedSet[afterID]; !dup {
+				recallExcludeIDs = append(recallExcludeIDs, afterID)
+			}
+		}
+	} else {
+		recallExcludeIDs = make([]string, 0, len(exclude))
+		for id := range exclude {
+			recallExcludeIDs = append(recallExcludeIDs, id)
+		}
 	}
 
 	// 2) Resolve optional After video and its semantic directory peers.
@@ -424,6 +489,21 @@ func (s *Server) nextShortsRecommendBatch(
 							ctx, v.DriveID, v.ParentID, shortsRecommendDirPeersLimit,
 						); peerErr == nil {
 							afterDirPeerItems = peers
+							// Keep full peers for IsSeries/NextInSeries order detection,
+							// while excluding already-seen episodes from selection.
+							if userID > 0 && len(peers) > 0 {
+								peerIDs := make([]string, 0, len(peers))
+								for _, peer := range peers {
+									if peer != nil && peer.Summary != nil && peer.Summary.ID != "" {
+										peerIDs = append(peerIDs, peer.Summary.ID)
+									}
+								}
+								if seenPeers, seenErr := s.Catalog.UserSeenVideoIDs(ctx, userID, peerIDs); seenErr == nil {
+									for id := range seenPeers {
+										exclude[id] = struct{}{}
+									}
+								}
+							}
 						}
 					}
 				}
@@ -458,7 +538,7 @@ func (s *Server) nextShortsRecommendBatch(
 	recallTags = filterBroadRecallTags(sortTagsByRarity(recallTags, tagStats), tagStats)
 	if len(recallTags) > 0 {
 		tagItems, err := s.Catalog.RecallRecommendationsByTags(
-			ctx, recallTags, excludeIDs, false, shortsRecommendTagRecent, shortsRecommendTagSample, rng,
+			ctx, recallTags, recallExcludeIDs, false, shortsRecommendTagRecent, shortsRecommendTagSample, rng, userFilter,
 		)
 		if err != nil {
 			return nil, nil, cursor, err
@@ -486,7 +566,7 @@ func (s *Server) nextShortsRecommendBatch(
 		}
 		seenAuthors[key] = struct{}{}
 		authorItems, err := s.Catalog.RecallRecommendationsByAuthor(
-			ctx, author, excludeIDs, false, shortsRecommendAuthorLimit, rng,
+			ctx, author, recallExcludeIDs, false, shortsRecommendAuthorLimit, rng, userFilter,
 		)
 		if err != nil {
 			return nil, nil, cursor, err
@@ -496,7 +576,7 @@ func (s *Server) nextShortsRecommendBatch(
 
 	// Channel C: Small hot + latest pool for quality & freshness coverage.
 	hotLatest, err := s.Catalog.RecallRecommendationsHotAndLatest(
-		ctx, excludeIDs, shortsRecommendHotLimit, shortsRecommendLatestLimit,
+		ctx, recallExcludeIDs, shortsRecommendHotLimit, shortsRecommendLatestLimit, userFilter,
 	)
 	if err != nil {
 		return nil, nil, cursor, err
@@ -506,7 +586,7 @@ func (s *Server) nextShortsRecommendBatch(
 	// Channel D: SFB1 full-catalog shuffled slice for exploration & fallback.
 	exploreWant := max(count*3, 15)
 	exploreEntries, scannedExploreCursor, err := s.pullSFB1ExploreSlice(
-		ctx, rowIDs, session.exploreCursor, exploreWant, exclude,
+		ctx, rowIDs, session.exploreCursor, exploreWant, exclude, userFilter,
 	)
 	if err != nil {
 		return nil, nil, cursor, err
@@ -546,6 +626,7 @@ func (s *Server) nextShortsRecommendBatch(
 		Candidates:      candidates,
 		Explore:         explore,
 		Exclude:         exclude,
+		SoftCooldown:    session.recentTailCooldown,
 		TagStats:        tagStats,
 		Now:             s.shortsNow(),
 		Limit:           count,
@@ -587,9 +668,7 @@ func (s *Server) nextShortsRecommendBatch(
 	}
 
 	nextCursor := cursor + len(videos)
-	if len(videos) == 0 {
-		nextCursor = rowIDs.Count
-	} else if nextCursor > rowIDs.Count {
+	if len(videos) < count || nextCursor > rowIDs.Count {
 		nextCursor = rowIDs.Count
 	}
 
@@ -612,6 +691,7 @@ func (s *Server) pullSFB1ExploreSlice(
 	startCursor int,
 	want int,
 	exclude map[string]struct{},
+	filter catalog.RecallUserFilter,
 ) ([]sfb1ExploreEntry, int, error) {
 	if rowIDs == nil || rowIDs.Count == 0 || want <= 0 {
 		return nil, startCursor, nil
@@ -631,7 +711,7 @@ func (s *Server) pullSFB1ExploreSlice(
 			break
 		}
 		chunk := rowIDs.SliceRowIDs(cursor, cursor+chunkSize)
-		byRowID, err := s.Catalog.RecommendationItemsByRowIDs(ctx, chunk)
+		byRowID, err := s.Catalog.RecommendationItemsByRowIDs(ctx, chunk, filter)
 		if err != nil {
 			return nil, cursor, err
 		}

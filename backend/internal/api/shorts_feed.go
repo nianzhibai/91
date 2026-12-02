@@ -58,6 +58,7 @@ type shortsFeedResponse struct {
 	FeedToken     string          `json:"feedToken"`
 	NextCursor    int             `json:"nextCursor"`
 	RoundComplete bool            `json:"roundComplete"`
+	CycleReset    bool            `json:"cycleReset,omitempty"`
 }
 
 type shortsPrewarmRequest struct {
@@ -68,18 +69,20 @@ type shortsPrewarmResponse struct {
 	Scheduled int `json:"scheduled"`
 }
 
-// handleShortsNext serves an idempotent, body-free feed endpoint. Ordered modes
-// (latest/hot) snapshot bounded visible ID slices; recommend persists the full
-// Fisher-Yates shuffled rowid sequence as a packed binary blob (4 or 8 bytes per
-// video, O(N) per session) instead of a JSON array of string IDs. Later
-// requests send only the opaque token and numeric cursor.
+// handleShortsNext serves a body-free feed endpoint. Ordered modes
+// (latest/hot/liked) snapshot bounded visible ID slices; recommend and random
+// persist Fisher-Yates shuffled unseen rowid sequences as packed binary blobs
+// (4 or 8 bytes per video, O(N) per session). Starting a new recommend/random
+// round (empty feedToken) may atomically reset the user's seen cycle when zero
+// unseen eligible videos remain; later requests send only the opaque token and
+// numeric cursor.
 func (s *Server) handleShortsNext(w http.ResponseWriter, r *http.Request) {
 	mode := strings.TrimSpace(r.URL.Query().Get("mode"))
 	if mode == "" {
 		mode = "recommend"
 	}
 	switch mode {
-	case "recommend", "latest", "hot":
+	case "recommend", "random", "latest", "hot", "liked":
 	default:
 		writeErr(w, r, http.StatusBadRequest, errors.New("invalid shorts mode"))
 		return
@@ -111,17 +114,28 @@ func (s *Server) handleShortsNext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	userID, hasUserID := auth.UserIDFromContext(r.Context())
+
 	var feedEntry *shortsFeedEntry
 	var snapshot *catalog.ShortsFeedSnapshot
+	var cycleReset bool
 	if feedToken == "" {
 		if cursor != 0 {
 			writeErr(w, r, http.StatusBadRequest, errors.New("shorts cursor requires a feed token"))
 			return
 		}
-		snapshot, err = s.createShortsSnapshot(r.Context(), mode)
+		var recentTailIDs []string
+		snapshot, recentTailIDs, cycleReset, err = s.createShortsSnapshot(r.Context(), mode, userID, afterID)
 		if err != nil {
 			writeErr(w, r, http.StatusInternalServerError, err)
 			return
+		}
+		if cycleReset {
+			// Invalidate other in-memory recommend/random snapshots owned by
+			// this account before storing the new cycle's snapshot so another
+			// tab/device cannot replay stale Round 1 order after user_video_seen
+			// was cleared.
+			s.evictUserShortsFeeds(userID, true)
 		}
 		if snapshot.Total() > 0 {
 			feedToken, err = newFeedToken()
@@ -130,6 +144,9 @@ func (s *Server) handleShortsNext(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			feedEntry = s.storeShortsFeedSnapshot(feedToken, snapshot)
+			if len(recentTailIDs) > 0 {
+				feedEntry.setRecentTailCooldown(userID, recentTailIDs)
+			}
 		}
 	} else {
 		feedEntry, err = s.loadShortsFeedSnapshot(feedToken)
@@ -138,9 +155,20 @@ func (s *Server) handleShortsNext(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		snapshot = feedEntry.ShortsFeedSnapshot
-		// Reject tokens created for a different mode so switching tabs or
-		// misrouted tokens cannot mix feed pools.
+		// Reject tokens created for a different mode or account so switching
+		// tabs or accounts cannot mix feed pools or leak private likes/cycles.
 		if snapshot.Mode != "" && snapshot.Mode != mode {
+			writeErr(w, r, http.StatusGone, errShortsFeedExpired)
+			return
+		}
+		if snapshot.OwnerUserID > 0 && snapshot.OwnerUserID != userID {
+			writeErr(w, r, http.StatusGone, errShortsFeedExpired)
+			return
+		}
+		// Force legacy unowned (owner_user_id=0) snapshots for account-scoped
+		// modes to rebuild under the authenticated user so cycle resets can
+		// reliably invalidate them.
+		if userID > 0 && snapshot.OwnerUserID == 0 && (catalog.IsShortsSeenFilteredMode(mode) || mode == "liked") {
 			writeErr(w, r, http.StatusGone, errShortsFeedExpired)
 			return
 		}
@@ -157,11 +185,10 @@ func (s *Server) handleShortsNext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	userID, hasUserID := auth.UserIDFromContext(r.Context())
-
 	var videos []*catalog.Video
 	var itemCursors []int
 	var nextCursor int
+	var reactions map[string]catalog.VideoReaction
 	if snapshot.RowIDs != nil {
 		usePersonalized := false
 		var profile recommend.UserProfile
@@ -193,17 +220,30 @@ func (s *Server) handleShortsNext(w http.ResponseWriter, r *http.Request) {
 				count,
 			)
 		} else {
+			filterUserID := int64(0)
+			if catalog.IsShortsSeenFilteredMode(mode) {
+				filterUserID = userID
+			}
 			videos, itemCursors, nextCursor, err = s.loadShortsRowIDBatch(
 				r.Context(),
 				snapshot.RowIDs,
 				cursor,
 				count,
 				mode == "hot",
+				filterUserID,
 			)
 			if err == nil && mode == "recommend" && feedEntry != nil && len(videos) > 0 {
 				feedEntry.recordColdStartBatch(userID, videos, nextCursor)
 			}
 		}
+	} else if mode == "liked" {
+		videos, itemCursors, nextCursor, reactions, err = s.loadShortsLikedFeedBatch(
+			r.Context(),
+			userID,
+			snapshot.VideoIDs,
+			cursor,
+			count,
+		)
 	} else {
 		videos, itemCursors, nextCursor, err = s.loadShortsFeedBatch(
 			r.Context(),
@@ -219,8 +259,7 @@ func (s *Server) handleShortsNext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var reactions map[string]catalog.VideoReaction
-	if hasUserID && len(videos) > 0 && s.Catalog != nil {
+	if reactions == nil && hasUserID && len(videos) > 0 && s.Catalog != nil {
 		ids := make([]string, len(videos))
 		for i, video := range videos {
 			ids[i] = video.ID
@@ -239,6 +278,7 @@ func (s *Server) handleShortsNext(w http.ResponseWriter, r *http.Request) {
 		FeedToken:     feedToken,
 		NextCursor:    nextCursor,
 		RoundComplete: roundComplete,
+		CycleReset:    cycleReset,
 	})
 }
 
@@ -274,9 +314,30 @@ func (s *Server) handleShortsPrewarm(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, shortsPrewarmResponse{Scheduled: scheduled})
 }
 
-func (s *Server) createShortsSnapshot(ctx context.Context, mode string) (*catalog.ShortsFeedSnapshot, error) {
-	if mode == "recommend" {
-		return s.Catalog.CreateShortsRecommendSnapshot(ctx)
+func (s *Server) createShortsSnapshot(
+	ctx context.Context,
+	mode string,
+	userID int64,
+	afterID string,
+) (*catalog.ShortsFeedSnapshot, []string, bool, error) {
+	if catalog.IsShortsSeenFilteredMode(mode) {
+		res, err := s.Catalog.CreateShortsUnseenSnapshot(ctx, userID, mode, afterID)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return res.Snapshot, res.RecentTailIDs, res.CycleReset, nil
+	}
+	if mode == "liked" {
+		videoIDs, err := s.Catalog.ListUserLikedVideoIDs(ctx, userID)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return &catalog.ShortsFeedSnapshot{
+			Version:     2,
+			Mode:        "liked",
+			OwnerUserID: userID,
+			VideoIDs:    videoIDs,
+		}, nil, false, nil
 	}
 	limit := 0
 	if mode == "latest" {
@@ -286,13 +347,13 @@ func (s *Server) createShortsSnapshot(ctx context.Context, mode string) (*catalo
 		Sort: mode, LikedOnly: mode == "hot",
 	}, limit)
 	if err != nil {
-		return nil, err
+		return nil, nil, false, err
 	}
 	return &catalog.ShortsFeedSnapshot{
 		Version:  2,
 		Mode:     mode,
 		VideoIDs: videoIDs,
-	}, nil
+	}, nil, false, nil
 }
 
 // Resolve only the first couple of browser-facing stream links in the background.
@@ -462,14 +523,16 @@ func (s *Server) touchPersistedShortsFeed(token string, now time.Time) {
 }
 
 // loadShortsRowIDBatch serves a Fisher-Yates shuffled rowid snapshot using
-// primary-key rowid IN lookups (zero full-table scan, zero OFFSET). Hidden or
-// deleted entries are skipped in place without shifting any later slot.
+// primary-key rowid IN lookups (zero full-table scan, zero OFFSET). Hidden,
+// deleted, or (when filterUserID > 0) newly seen/disliked entries are skipped
+// in place without shifting any later slot.
 func (s *Server) loadShortsRowIDBatch(
 	ctx context.Context,
 	rowIDs *catalog.ShortsRowIDSnapshot,
 	cursor int,
 	count int,
 	likedOnly bool,
+	filterUserID int64,
 ) ([]*catalog.Video, []int, int, error) {
 	videos := make([]*catalog.Video, 0, count)
 	itemCursors := make([]int, 0, count)
@@ -480,7 +543,15 @@ func (s *Server) loadShortsRowIDBatch(
 			end = rowIDs.Count
 		}
 		chunk := rowIDs.SliceRowIDs(cursor, end)
-		visibleByRowID, err := s.Catalog.VisibleVideosByRowIDs(ctx, chunk)
+		var (
+			visibleByRowID map[int64]*catalog.Video
+			err            error
+		)
+		if filterUserID > 0 {
+			visibleByRowID, err = s.Catalog.VisibleVideosByRowIDsUnseen(ctx, filterUserID, chunk)
+		} else {
+			visibleByRowID, err = s.Catalog.VisibleVideosByRowIDs(ctx, chunk)
+		}
 		if err != nil {
 			return nil, nil, cursor, err
 		}
@@ -499,6 +570,56 @@ func (s *Server) loadShortsRowIDBatch(
 	}
 
 	return videos, itemCursors, cursor, nil
+}
+
+// loadShortsLikedFeedBatch advances over a user's liked snapshot while
+// filtering out entries that were hidden, deleted, or unliked since snapshot
+// creation.
+func (s *Server) loadShortsLikedFeedBatch(
+	ctx context.Context,
+	userID int64,
+	videoIDs []string,
+	cursor int,
+	count int,
+) ([]*catalog.Video, []int, int, map[string]catalog.VideoReaction, error) {
+	videos := make([]*catalog.Video, 0, count)
+	itemCursors := make([]int, 0, count)
+	reactions := make(map[string]catalog.VideoReaction, count)
+
+	for cursor < len(videoIDs) && len(videos) < count {
+		end := cursor + shortsFeedLookupChunk
+		if end > len(videoIDs) {
+			end = len(videoIDs)
+		}
+		chunk := videoIDs[cursor:end]
+		visible, err := s.Catalog.VisibleVideosByIDs(ctx, chunk)
+		if err != nil {
+			return nil, nil, cursor, nil, err
+		}
+		chunkReactions, err := s.Catalog.UserReactionsByVideoIDs(ctx, userID, chunk)
+		if err != nil {
+			return nil, nil, cursor, nil, err
+		}
+		visibleByID := make(map[string]*catalog.Video, len(visible))
+		for _, video := range visible {
+			if chunkReactions[video.ID] != catalog.VideoReactionLike {
+				continue
+			}
+			visibleByID[video.ID] = video
+		}
+
+		for cursor < end && len(videos) < count {
+			videoID := videoIDs[cursor]
+			cursor++
+			if video := visibleByID[videoID]; video != nil {
+				videos = append(videos, video)
+				itemCursors = append(itemCursors, cursor)
+				reactions[video.ID] = catalog.VideoReactionLike
+			}
+		}
+	}
+
+	return videos, itemCursors, cursor, reactions, nil
 }
 
 // loadShortsFeedBatch advances over snapshot entries that are no longer

@@ -125,6 +125,16 @@ UPDATE user_video_reactions
 			reaction, now, userID, videoID); err != nil {
 			return VideoReactionResult{}, err
 		}
+		if reaction == VideoReactionLike {
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO user_video_seen (user_id, video_id, seen_at)
+VALUES (?, ?, ?)
+ON CONFLICT(user_id, video_id) DO UPDATE SET
+  seen_at = MAX(user_video_seen.seen_at, excluded.seen_at)`,
+				userID, videoID, now); err != nil {
+				return VideoReactionResult{}, err
+			}
+		}
 	}
 
 	result := VideoReactionResult{Reaction: reaction, Previous: previous}

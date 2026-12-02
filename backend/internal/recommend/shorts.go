@@ -9,16 +9,17 @@ import (
 )
 
 const (
-	shortsEventHalfLifeDays  = 30.0
-	shortsShortTermCount     = 10
-	shortsShortTermBoost     = 1.6
-	shortsRecentCooldownDays = 7
+	shortsEventHalfLifeDays = 30.0
+	shortsShortTermCount    = 10
+	shortsShortTermBoost    = 1.6
 
 	shortsLikeWeight     = 5.0
 	shortsCompleteWeight = 3.0
 	shortsLoopBonus      = 1.5
 	shortsMaxLoopBonus   = 3
 	shortsPartialWeight  = 1.0
+	detailCompleteWeight = 2.0
+	detailPartialWeight  = 1.0
 
 	shortsWeightTag       = 0.40
 	shortsWeightAuthor    = 0.20
@@ -27,6 +28,11 @@ const (
 	shortsWeightFreshness = 0.10
 	shortsWeightAfterRel  = 0.20
 	shortsJitter          = 0.05
+)
+
+const (
+	WatchEventSourceShorts = "shorts"
+	WatchEventSourceDetail = "detail"
 )
 
 // WatchEventKind classifies one playback session for recommendation profiling.
@@ -41,6 +47,7 @@ const (
 // WatchEvent is a single pure watch signal for one video.
 type WatchEvent struct {
 	VideoID   string
+	Source    string
 	Kind      WatchEventKind
 	LoopCount int
 	CreatedAt time.Time
@@ -62,14 +69,14 @@ type UserSignalSnapshot struct {
 	Videos    map[string]Candidate
 }
 
-// UserProfile stores positive-only interest weights plus per-video cooldown
-// sets. Skips and dislikes never penalize tags, authors, or directories so
-// quick browsing in a personal library cannot accidentally suppress topics.
+// UserProfile stores positive-only interest weights plus per-video dislike
+// suppressions. Skips and dislikes never penalize tags, authors, or
+// directories so quick browsing in a personal library cannot accidentally
+// suppress topics.
 type UserProfile struct {
 	TagWeights    map[string]float64
 	AuthorWeights map[string]float64
 	DirWeights    map[string]float64
-	RecentWatched map[string]struct{}
 	DislikedIDs   map[string]struct{}
 }
 
@@ -121,7 +128,6 @@ func (p UserProfile) Clone() UserProfile {
 		TagWeights:    cloneFloat(p.TagWeights),
 		AuthorWeights: cloneFloat(p.AuthorWeights),
 		DirWeights:    cloneFloat(p.DirWeights),
-		RecentWatched: cloneSet(p.RecentWatched),
 		DislikedIDs:   cloneSet(p.DislikedIDs),
 	}
 }
@@ -151,6 +157,16 @@ func (p *UserProfile) addPositiveCandidate(cand Candidate, weight float64) {
 }
 
 func watchEventBaseWeight(ev WatchEvent) float64 {
+	if ev.Source == WatchEventSourceDetail {
+		switch ev.Kind {
+		case WatchEventComplete:
+			return detailCompleteWeight
+		case WatchEventPartial:
+			return detailPartialWeight
+		default:
+			return 0
+		}
+	}
 	switch ev.Kind {
 	case WatchEventComplete:
 		loops := min(max(0, ev.LoopCount), shortsMaxLoopBonus)
@@ -158,38 +174,25 @@ func watchEventBaseWeight(ev WatchEvent) float64 {
 	case WatchEventPartial:
 		return shortsPartialWeight
 	case WatchEventSkip:
-		// Skips only inform recent cooldown; never subtract topic affinity.
+		// Skips never enter the interest profile or subtract topic affinity.
 		return 0
 	default:
 		return 0
 	}
 }
 
-func recentWatchCutoff(now time.Time) time.Time {
-	if now.IsZero() {
-		return time.Time{}
-	}
-	return now.AddDate(0, 0, -shortsRecentCooldownDays)
-}
-
-// applyWatchEvent folds one watch event into p. It returns true when the event
-// contributed positive affinity (used by BuildUserProfile to count short-term
-// boosted events).
+// applyWatchEvent folds one watch event into p. It returns true when a shorts
+// event contributed positive affinity (used by BuildUserProfile to count
+// short-term boosted shorts events; detail events enrich long-term affinity
+// without consuming or receiving the shorts session boost).
 func (p *UserProfile) applyWatchEvent(
 	ev WatchEvent,
 	videos map[string]Candidate,
-	recentCutoff time.Time,
 	now time.Time,
 	shortTermBoost bool,
 ) bool {
 	if ev.VideoID == "" {
 		return false
-	}
-	if p.RecentWatched == nil {
-		p.RecentWatched = make(map[string]struct{})
-	}
-	if recentCutoff.IsZero() || !ev.CreatedAt.Before(recentCutoff) {
-		p.RecentWatched[ev.VideoID] = struct{}{}
 	}
 	base := watchEventBaseWeight(ev)
 	if base <= 0 {
@@ -200,24 +203,25 @@ func (p *UserProfile) applyWatchEvent(
 		return false
 	}
 	weight := base * profileTimeDecay(ev.CreatedAt, now)
-	if shortTermBoost {
+	isDetail := ev.Source == WatchEventSourceDetail
+	if shortTermBoost && !isDetail {
 		weight *= shortsShortTermBoost
 	}
 	p.addPositiveCandidate(cand, weight)
-	return true
+	return !isDetail
 }
 
 // ApplyWatchEvents incrementally folds newly reported watch events into p so
 // high-frequency telemetry batches do not force full historical profile rebuilds.
 //
-// It approximates BuildUserProfile: every new event gets the short-term boost
-// because it is the newest, but events it pushes out of the newest
-// shortsShortTermCount keep theirs. Weights therefore run slightly high until
-// the cached profile expires and is rebuilt from history.
+// It approximates BuildUserProfile: every new shorts event gets the short-term
+// boost because it is the newest, while events it pushes out of the newest
+// shortsShortTermCount keep theirs. Detail events fold in without the shorts
+// short-term boost. Weights therefore run slightly high until the cached
+// profile expires and is rebuilt from history.
 func (p *UserProfile) ApplyWatchEvents(events []WatchEvent, videos map[string]Candidate, now time.Time) {
-	recentCutoff := recentWatchCutoff(now)
 	for _, ev := range events {
-		p.applyWatchEvent(ev, videos, recentCutoff, now, true)
+		p.applyWatchEvent(ev, videos, now, ev.Source != WatchEventSourceDetail)
 	}
 }
 
@@ -248,17 +252,14 @@ func BuildUserProfile(snapshot UserSignalSnapshot, now time.Time) UserProfile {
 		TagWeights:    make(map[string]float64),
 		AuthorWeights: make(map[string]float64),
 		DirWeights:    make(map[string]float64),
-		RecentWatched: make(map[string]struct{}),
 		DislikedIDs:   make(map[string]struct{}),
 	}
 
-	recentCutoff := recentWatchCutoff(now)
-
 	// Process watch events (assumed newest-first, though decay uses CreatedAt).
-	positiveSeen := 0
+	positiveShortsSeen := 0
 	for _, ev := range snapshot.Events {
-		if profile.applyWatchEvent(ev, snapshot.Videos, recentCutoff, now, positiveSeen < shortsShortTermCount) {
-			positiveSeen++
+		if profile.applyWatchEvent(ev, snapshot.Videos, now, positiveShortsSeen < shortsShortTermCount) {
+			positiveShortsSeen++
 		}
 	}
 
@@ -296,6 +297,7 @@ type ShortsBatchRequest struct {
 	Candidates      []Candidate
 	Explore         []Candidate
 	Exclude         map[string]struct{}
+	SoftCooldown    map[string]struct{}
 	TagStats        TagStats
 	Now             time.Time
 	Limit           int
@@ -331,14 +333,15 @@ func PickShortsBatch(req ShortsBatchRequest, rng *rand.Rand) []ScoredCandidate {
 
 	// Cold-start fast path: no positive signals and no anchor -> preserve pure SFB1 order.
 	if !req.Profile.HasPositiveSignals() && req.After == nil && len(req.Explore) > 0 {
-		return pickColdStartExplore(req.Explore, hardExclude, req.Profile.RecentWatched, req.Limit)
+		return pickColdStartExplore(req.Explore, hardExclude, req.SoftCooldown, req.Limit)
 	}
 
-	// Primary pass respects recent-watch cooldown; if the catalog is small and
-	// cooldown drains everything, a fallback pass relaxes RecentWatched while
-	// still respecting hardExclude (session served + disliked + after).
-	picked, pinnedSeriesPrefix := assembleShortsBatch(req, stats, hardExclude, req.Profile.RecentWatched, rng)
-	if len(picked) < req.Limit && len(req.Profile.RecentWatched) > 0 {
+	// Primary pass respects soft cooldown (e.g. post-cycle-reset boundary tail);
+	// if the catalog is small and cooldown drains everything, a fallback pass
+	// relaxes SoftCooldown while still respecting hardExclude (session served +
+	// disliked + after).
+	picked, pinnedSeriesPrefix := assembleShortsBatch(req, stats, hardExclude, req.SoftCooldown, rng)
+	if len(picked) < req.Limit && len(req.SoftCooldown) > 0 {
 		used := make(map[string]struct{}, len(hardExclude)+len(picked))
 		for id := range hardExclude {
 			used[id] = struct{}{}

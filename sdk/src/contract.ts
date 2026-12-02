@@ -868,6 +868,7 @@ export type Schemas = {
     durationMs?: number;
     kind: "complete" | "partial" | "skip";
     loopCount?: number;
+    source?: "shorts" | "detail";
     videoId: string;
     watchMs: number;
   };
@@ -878,6 +879,7 @@ export type Schemas = {
     accepted: number;
   };
   shortsFeedResponse: {
+    cycleReset?: boolean;
     feedToken: string;
     items: Schemas["ShortsItemDTO"][];
     nextCursor: number;
@@ -918,6 +920,14 @@ export type Schemas = {
   };
   shortsPrewarmResponse: {
     scheduled: number;
+  };
+  shortsSeenResetResponse: {
+    cleared: number;
+  };
+  ShortsSeenStats: {
+    eligible: number;
+    remaining: number;
+    seen: number;
   };
   skipDirsReq: {
     dirIds?: string[] | null;

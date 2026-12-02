@@ -32,7 +32,7 @@ func TestOpenAPIMatchesClientDTOs(t *testing.T) {
 		"VideoDeletionPreview": catalog.VideoDeletionPreview{}, "deleteVideoReq": catalog.VideoDeletionOptions{},
 		"VideoList": VideoListDTO{}, "VideoDTO": VideoDTO{}, "VideoCardDTO": VideoCardDTO{},
 		"VideoDetailDTO": VideoDetailDTO{}, "videoFeedResponse": videoFeedResponse{},
-		"shortsFeedResponse": shortsFeedResponse{}, "shortsEventsRequest": shortsEventsRequest{}, "shortsEventsResponse": shortsEventsResponse{}, "VideoCollectionDTO": VideoCollectionDTO{},
+		"shortsFeedResponse": shortsFeedResponse{}, "shortsEventsRequest": shortsEventsRequest{}, "shortsEventsResponse": shortsEventsResponse{}, "ShortsSeenStats": catalog.ShortsSeenStats{}, "shortsSeenResetResponse": shortsSeenResetResponse{}, "VideoCollectionDTO": VideoCollectionDTO{},
 		"PlaybackManifestDTO": PlaybackManifestDTO{}, "createVideoShareResponse": createVideoShareResponse{},
 		"Frontend": frontend.Frontend{}, "FrontendList": FrontendList{},
 		"FrontendUpdate": frontend.Update{}, "FrontendUpdates": FrontendUpdates{},

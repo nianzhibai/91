@@ -89,6 +89,10 @@ func Open(path string) (*Catalog, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate user video reactions: %w", err)
 	}
+	if err := c.migrateUserVideoSeen(context.Background()); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate user video seen: %w", err)
+	}
 	return c, nil
 }
 
@@ -1518,6 +1522,9 @@ func deleteVideoRowTx(ctx context.Context, tx *sql.Tx, id string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM user_video_events WHERE video_id = ?`, id); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM user_video_seen WHERE video_id = ?`, id); err != nil {
+		return err
+	}
 	if err := deleteDriveScanMissForVideoTx(ctx, tx, id); err != nil {
 		return err
 	}
@@ -2019,6 +2026,7 @@ func (c *Catalog) restoreDeletedVideoDirect(
 		`DELETE FROM video_reaction_visits WHERE video_id = ?`,
 		`DELETE FROM user_video_reactions WHERE video_id = ?`,
 		`DELETE FROM user_video_events WHERE video_id = ?`,
+		`DELETE FROM user_video_seen WHERE video_id = ?`,
 	} {
 		if _, err := tx.ExecContext(ctx, statement, id); err != nil {
 			return DeletedVideoRestoreResult{}, err

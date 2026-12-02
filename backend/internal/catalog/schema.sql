@@ -158,6 +158,19 @@ CREATE INDEX IF NOT EXISTS idx_user_video_events_user_time_id
 CREATE INDEX IF NOT EXISTS idx_user_video_events_video
     ON user_video_events(video_id);
 
+-- 账号级本轮已看视频集合（推荐与随机栏目共享；无条数/时间裁剪，轮次结束后清空但不影响兴趣画像）。
+CREATE TABLE IF NOT EXISTS user_video_seen (
+    user_id  INTEGER NOT NULL,
+    video_id TEXT NOT NULL,
+    seen_at  INTEGER NOT NULL,
+    PRIMARY KEY (user_id, video_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_video_seen_user_time
+    ON user_video_seen(user_id, seen_at DESC, video_id);
+CREATE INDEX IF NOT EXISTS idx_user_video_seen_video
+    ON user_video_seen(video_id);
+
 -- 统一标签池
 CREATE TABLE IF NOT EXISTS tags (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -429,13 +442,17 @@ CREATE TABLE IF NOT EXISTS users (
     created_at INTEGER NOT NULL
 );
 
--- 短视频随机 feed 会话快照：token → 洗牌后的可见视频 id 列表（JSON 数组）。
+-- 短视频 feed 会话快照：token → 压缩二进制 SFB1 或有序 ID JSON。
+-- owner_user_id 与 mode 为辅助索引列，供按账号/模式批量作废会话使用；
+-- 读取时仍以 video_ids 载荷内编码的 mode 为权威来源。
 -- 持久化让后端重启/更新不再使旧 token 失效，前端可从上次游标续播同一轮。
 -- 过期与数量上限由 API 层在写入时清理。
 CREATE TABLE IF NOT EXISTS shorts_feed_sessions (
-    token       TEXT PRIMARY KEY,
-    video_ids   TEXT NOT NULL,
-    last_access INTEGER NOT NULL
+    token         TEXT PRIMARY KEY,
+    video_ids     TEXT NOT NULL,
+    owner_user_id INTEGER NOT NULL DEFAULT 0,
+    mode          TEXT NOT NULL DEFAULT '',
+    last_access   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_shorts_feed_sessions_last_access
     ON shorts_feed_sessions(last_access);

@@ -25,9 +25,24 @@ const (
 	userProfileReactionLimit    = 500
 )
 
-var (
-	ErrInvalidUserVideoEventKind = errors.New("invalid user video event kind")
+const (
+	UserVideoEventSourceShorts = "shorts"
+	UserVideoEventSourceDetail = "detail"
 )
+
+var (
+	ErrInvalidUserVideoEventKind   = errors.New("invalid user video event kind")
+	ErrInvalidUserVideoEventSource = errors.New("invalid user video event source")
+)
+
+func ValidUserVideoEventSource(source string) bool {
+	switch strings.TrimSpace(source) {
+	case "", UserVideoEventSourceShorts, UserVideoEventSourceDetail:
+		return true
+	default:
+		return false
+	}
+}
 
 func (k UserVideoEventKind) Valid() bool {
 	switch k {
@@ -53,6 +68,7 @@ type UserVideoEventInput struct {
 // lightweight recommendation metadata.
 type UserWatchEvent struct {
 	VideoID    string
+	Source     string
 	Kind       UserVideoEventKind
 	WatchMS    int64
 	DurationMS int64
@@ -109,6 +125,9 @@ func (c *Catalog) RecordUserVideoEvents(
 	for _, ev := range events {
 		if !ev.Kind.Valid() {
 			return nil, ErrInvalidUserVideoEventKind
+		}
+		if !ValidUserVideoEventSource(ev.Source) {
+			return nil, ErrInvalidUserVideoEventSource
 		}
 		if id := strings.TrimSpace(ev.VideoID); id != "" {
 			videoIDSet = append(videoIDSet, id)
@@ -167,6 +186,16 @@ INSERT INTO user_video_events (
 	}
 	defer stmt.Close()
 
+	seenStmt, err := tx.PrepareContext(ctx, `
+INSERT INTO user_video_seen (user_id, video_id, seen_at)
+VALUES (?, ?, ?)
+ON CONFLICT(user_id, video_id) DO UPDATE SET
+  seen_at = MAX(user_video_seen.seen_at, excluded.seen_at)`)
+	if err != nil {
+		return nil, err
+	}
+	defer seenStmt.Close()
+
 	persisted := make([]UserVideoEventInput, 0, len(events))
 	for _, ev := range events {
 		videoID := strings.TrimSpace(ev.VideoID)
@@ -175,7 +204,7 @@ INSERT INTO user_video_events (
 		}
 		source := strings.TrimSpace(ev.Source)
 		if source == "" {
-			source = "shorts"
+			source = UserVideoEventSourceShorts
 		}
 		watchMS := max(int64(0), ev.WatchMS)
 		durationMS := max(int64(0), ev.DurationMS)
@@ -184,6 +213,7 @@ INSERT INTO user_video_events (
 		if createdAt.IsZero() {
 			createdAt = now
 		}
+		createdMS := createdAt.UnixMilli()
 		if _, err := stmt.ExecContext(
 			ctx,
 			userID,
@@ -193,8 +223,11 @@ INSERT INTO user_video_events (
 			watchMS,
 			durationMS,
 			loopCount,
-			createdAt.UnixMilli(),
+			createdMS,
 		); err != nil {
+			return nil, err
+		}
+		if _, err := seenStmt.ExecContext(ctx, userID, videoID, createdMS); err != nil {
 			return nil, err
 		}
 		persisted = append(persisted, UserVideoEventInput{
@@ -277,11 +310,14 @@ func (c *Catalog) LoadUserWatchSignals(
 	}
 	sinceMS := now.AddDate(0, 0, -userProfileEventWindowDays).UnixMilli()
 
+	// Exclude skip events in SQL so rapid swiping cannot crowd out positive
+	// complete/partial watch signals within the 1,000-row profile budget.
 	eventRows, err := c.db.QueryContext(ctx, `
-SELECT video_id, kind, watch_ms, duration_ms, loop_count, created_at
+SELECT video_id, source, kind, watch_ms, duration_ms, loop_count, created_at
   FROM user_video_events
  WHERE user_id = ?
    AND created_at >= ?
+   AND kind != 'skip'
  ORDER BY created_at DESC, id DESC
  LIMIT ?`, userID, sinceMS, userProfileEventLimit)
 	if err != nil {
@@ -293,16 +329,14 @@ SELECT video_id, kind, watch_ms, duration_ms, loop_count, created_at
 		var ev UserWatchEvent
 		var kind string
 		var createdMS int64
-		if err := eventRows.Scan(&ev.VideoID, &kind, &ev.WatchMS, &ev.DurationMS, &ev.LoopCount, &createdMS); err != nil {
+		if err := eventRows.Scan(&ev.VideoID, &ev.Source, &kind, &ev.WatchMS, &ev.DurationMS, &ev.LoopCount, &createdMS); err != nil {
 			eventRows.Close()
 			return nil, err
 		}
 		ev.Kind = UserVideoEventKind(kind)
 		ev.CreatedAt = time.UnixMilli(createdMS)
 		events = append(events, ev)
-		if ev.Kind != UserVideoEventSkip {
-			videoIDs = append(videoIDs, ev.VideoID)
-		}
+		videoIDs = append(videoIDs, ev.VideoID)
 	}
 	if err := eventRows.Err(); err != nil {
 		eventRows.Close()
@@ -313,7 +347,9 @@ SELECT video_id, kind, watch_ms, duration_ms, loop_count, created_at
 	// Likes are bounded by userProfileReactionLimit (older likes decay toward 0
 	// in the positive profile), whereas dislikes are loaded separately without
 	// competing for the like budget so explicit video suppressions never expire
-	// when a user accumulates many likes.
+	// when a user accumulates many likes. Keep "reaction != 'none'" explicitly
+	// on both queries so SQLite matches partial index
+	// idx_user_video_reactions_user_reaction_time.
 	likeRows, err := c.db.QueryContext(ctx, `
 SELECT video_id, updated_at
   FROM user_video_reactions
@@ -414,35 +450,43 @@ func (c *Catalog) ListVisibleDirectoryRecommendationItems(
 }
 
 // RecallRecommendationsHotAndLatest fetches a small pool of high-like and
-// newly published visible videos for shorts discovery. Excluded IDs are
-// filtered in Go memory using bounded SQL limits so large dislike sets never
-// expand SQL NOT IN lists.
+// newly published visible videos for shorts discovery. User-scoped seen,
+// dislike, and self-liked hot exclusions are pushed down to SQL via indexed
+// NOT EXISTS predicates, while short session-scoped excludeIDs are filtered in
+// Go memory.
 func (c *Catalog) RecallRecommendationsHotAndLatest(
 	ctx context.Context,
 	excludeIDs []string,
 	hotLimit int,
 	latestLimit int,
+	filter RecallUserFilter,
 ) ([]*RecommendationItem, error) {
 	if hotLimit <= 0 && latestLimit <= 0 {
 		return nil, nil
 	}
 	excludeSet := makeExcludeSet(excludeIDs)
-	whereSQL := strings.Join(recommendationBaseFilter(false), " AND ")
 
 	out := make([]*RecommendationItem, 0, max(0, hotLimit)+max(0, latestLimit))
 	seen := make(map[string]struct{}, max(0, hotLimit)+max(0, latestLimit))
 
 	if hotLimit > 0 {
+		hotWhere, hotArgs := appendRecallUserFilter(
+			append(recommendationBaseFilter(false), "videos.likes > 0"),
+			nil,
+			filter,
+			true,
+		)
+		hotArgs = append(hotArgs, recommendationScanLimit(hotLimit, len(excludeSet), maxRecommendationSortScanCap))
 		hot, err := c.queryRecommendationItemsFiltered(
 			ctx,
 			`SELECT `+recommendationItemCols+` FROM videos
-			  WHERE `+whereSQL+` AND videos.likes > 0
+			  WHERE `+strings.Join(hotWhere, " AND ")+`
 			  ORDER BY videos.likes DESC, COALESCE(videos.last_liked_at, 0) DESC, videos.published_at DESC, videos.id ASC
 			  LIMIT ?`,
 			hotLimit,
 			excludeSet,
 			seen,
-			recommendationScanLimit(hotLimit, len(excludeSet), maxRecommendationSortScanCap),
+			hotArgs...,
 		)
 		if err != nil {
 			return nil, err
@@ -451,13 +495,20 @@ func (c *Catalog) RecallRecommendationsHotAndLatest(
 	}
 
 	if latestLimit > 0 {
+		latestWhere, latestArgs := appendRecallUserFilter(
+			recommendationBaseFilter(false),
+			nil,
+			filter,
+			false,
+		)
+		latestArgs = append(latestArgs, recommendationScanLimit(latestLimit, len(excludeSet)+len(seen), maxRecommendationStreamScanCap))
 		latest, err := c.queryRecommendationItemsFiltered(
 			ctx,
-			latestRecommendationItemsSQL(whereSQL),
+			latestRecommendationItemsSQL(strings.Join(latestWhere, " AND ")),
 			latestLimit,
 			excludeSet,
 			seen,
-			recommendationScanLimit(latestLimit, len(excludeSet)+len(seen), maxRecommendationStreamScanCap),
+			latestArgs...,
 		)
 		if err != nil {
 			return nil, err
@@ -470,25 +521,26 @@ func (c *Catalog) RecallRecommendationsHotAndLatest(
 
 // RecommendationItemsByRowIDs fetches lightweight recommendation items matching
 // a slice of SQLite rowids (used by shorts recommend exploration over SFB1).
+// When filter.UserID > 0, seen and disliked entries are excluded in SQL.
 func (c *Catalog) RecommendationItemsByRowIDs(
 	ctx context.Context,
 	rowIDs []int64,
+	filter RecallUserFilter,
 ) (map[int64]*RecommendationItem, error) {
 	if len(rowIDs) == 0 {
 		return nil, nil
 	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(rowIDs)), ",")
-	args := make([]any, len(rowIDs))
-	for i, id := range rowIDs {
-		args[i] = id
+	args := make([]any, 0, len(rowIDs)+2)
+	for _, id := range rowIDs {
+		args = append(args, id)
 	}
+	where := append([]string{"videos.rowid IN (" + placeholders + ")"}, recommendationBaseFilter(false)...)
+	where, args = appendRecallUserFilter(where, args, filter, false)
 	rows, err := c.db.QueryContext(ctx,
 		`SELECT videos.rowid, `+recommendationItemCols+`
 		   FROM videos
-		  WHERE videos.rowid IN (`+placeholders+`)
-		    AND COALESCE(videos.hidden, 0) = 0
-		    AND `+activeDriveWhereSQL+`
-		    AND `+uniqueVideoWhereSQL,
+		  WHERE `+strings.Join(where, " AND "),
 		args...,
 	)
 	if err != nil {

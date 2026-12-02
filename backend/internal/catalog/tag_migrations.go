@@ -245,6 +245,15 @@ CREATE TABLE IF NOT EXISTS deleted_videos (
 	if _, err := c.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_deleted_videos_asset_cleanup ON deleted_videos(asset_cleanup_after) WHERE asset_cleanup_after > 0`); err != nil {
 		return err
 	}
+	if err := c.addColumnIfMissing(ctx, "shorts_feed_sessions", "owner_user_id", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := c.addColumnIfMissing(ctx, "shorts_feed_sessions", "mode", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if _, err := c.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_shorts_feed_sessions_owner_mode ON shorts_feed_sessions(owner_user_id, mode)`); err != nil {
+		return err
+	}
 	if err := MigrateMergedVideos(ctx, c.db); err != nil {
 		return err
 	}

@@ -1,20 +1,24 @@
 import type { ShortsFeedItem, ShortsNextResponse } from "../videos.js";
+import type { ShortsFeedMode } from "../types.js";
+
+export type { ShortsFeedMode };
 
 // 只保存固定大小的服务端 feed 令牌和已实际看到的游标。
 export const SHORTS_FEED_STORAGE_KEY = "shorts_feed_v2";
 export const SHORTS_VISIT_ID_STORAGE_KEY = "shorts_reaction_visit_v1";
 
+// 默认的旧版 Tab 列表（保持外部前端兼容）；完整后端模式以 ShortsFeedMode 为准。
 export const SHORTS_FEED_TABS = [
   { key: "latest", label: "最新" },
   { key: "hot", label: "最热" },
   { key: "recommend", label: "推荐" },
 ] as const;
 
-export type ShortsFeedMode = (typeof SHORTS_FEED_TABS)[number]["key"];
-
 export function readShortsFeedMode(params: URLSearchParams): ShortsFeedMode {
   const mode = params.get("feed");
-  return mode === "latest" || mode === "hot" ? mode : "recommend";
+  return mode === "latest" || mode === "hot" || mode === "random" || mode === "liked"
+    ? mode
+    : "recommend";
 }
 
 export function withShortsFeedMode(

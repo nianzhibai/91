@@ -18,6 +18,7 @@ const (
 
 type shortsEventInput struct {
 	VideoID    string                     `json:"videoId"`
+	Source     string                     `json:"source,omitempty"`
 	Kind       catalog.UserVideoEventKind `json:"kind"`
 	WatchMS    int64                      `json:"watchMs"`
 	DurationMS int64                      `json:"durationMs,omitempty"`
@@ -30,6 +31,10 @@ type shortsEventsRequest struct {
 
 type shortsEventsResponse struct {
 	Accepted int `json:"accepted"`
+}
+
+type shortsSeenResetResponse struct {
+	Cleared int `json:"cleared"`
 }
 
 // handleShortsEvents accepts batched playback telemetry from the shorts player
@@ -63,13 +68,21 @@ func (s *Server) handleShortsEvents(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, r, http.StatusBadRequest, errors.New("invalid shorts event kind"))
 			return
 		}
+		source := strings.TrimSpace(ev.Source)
+		if !catalog.ValidUserVideoEventSource(source) {
+			writeErr(w, r, http.StatusBadRequest, errors.New("invalid shorts event source"))
+			return
+		}
+		if source == "" {
+			source = catalog.UserVideoEventSourceShorts
+		}
 		if ev.WatchMS < 0 || ev.DurationMS < 0 || ev.LoopCount < 0 {
 			writeErr(w, r, http.StatusBadRequest, errors.New("invalid shorts event metrics"))
 			return
 		}
 		inputs = append(inputs, catalog.UserVideoEventInput{
 			VideoID:    videoID,
-			Source:     "shorts",
+			Source:     source,
 			Kind:       ev.Kind,
 			WatchMS:    ev.WatchMS,
 			DurationMS: ev.DurationMS,
@@ -94,4 +107,49 @@ func (s *Server) handleShortsEvents(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, shortsEventsResponse{Accepted: accepted})
+}
+
+// handleShortsSeenStats returns the authenticated account's progress through
+// the current shorts seen cycle (eligible non-disliked videos vs. seen count).
+func (s *Server) handleShortsSeenStats(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		writeErr(w, r, http.StatusUnauthorized, errors.New("unauthorized"))
+		return
+	}
+	if s.Catalog == nil {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, catalog.ShortsSeenStats{})
+		return
+	}
+	stats, err := s.Catalog.GetShortsSeenStats(r.Context(), userID)
+	if err != nil {
+		writeErr(w, r, http.StatusInternalServerError, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, stats)
+}
+
+// handleShortsSeenReset clears the authenticated account's current-cycle seen
+// videos while preserving watch-event interest profiles and reactions, and
+// invalidates active recommend/random snapshots owned by that account.
+func (s *Server) handleShortsSeenReset(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		writeErr(w, r, http.StatusUnauthorized, errors.New("unauthorized"))
+		return
+	}
+	cleared := 0
+	if s.Catalog != nil {
+		var err error
+		cleared, err = s.Catalog.ResetUserVideoSeen(r.Context(), userID)
+		if err != nil {
+			writeErr(w, r, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	s.evictUserShortsFeeds(userID, true)
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, shortsSeenResetResponse{Cleared: cleared})
 }

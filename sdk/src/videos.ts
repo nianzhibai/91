@@ -46,6 +46,8 @@ export type ShortsNextResponse = Omit<Schema<"shortsFeedResponse">, "items"> & {
 
 export type ShortsWatchEventInput = Schema<"shortsEventInput">;
 export type ShortsEventsResponse = Schema<"shortsEventsResponse">;
+export type ShortsSeenStats = Schema<"ShortsSeenStats">;
+export type ShortsSeenResetResponse = Schema<"shortsSeenResetResponse">;
 
 export class ShortsFeedExpiredError extends Error {
   constructor() {
@@ -448,6 +450,21 @@ export function createVideoClient(http: Transport) {
     });
   }
 
+  function getShortsSeenStats(
+    options: { signal?: AbortSignal } = {}
+  ): Promise<ShortsSeenStats> {
+    return read<ShortsSeenStats>("/api/shorts/seen/stats", options);
+  }
+
+  function resetShortsSeen(
+    options: { signal?: AbortSignal } = {}
+  ): Promise<ShortsSeenResetResponse> {
+    return http.request<ShortsSeenResetResponse>("/api/shorts/seen/reset", {
+      method: "POST",
+      signal: options.signal,
+    });
+  }
+
   // Reads are idempotent: retry once on transient failures and bound their wait.
   function read<T>(path: string, options: { signal?: AbortSignal } = {}): Promise<T> {
     return http.request<T>(path, { signal: options.signal, retry: true, timeoutMs: 10_000 });
@@ -477,6 +494,8 @@ export function createVideoClient(http: Transport) {
     listTags,
     getShorts,
     reportShortsEvents,
-    prewarmShorts
+    prewarmShorts,
+    getShortsSeenStats,
+    resetShortsSeen
   };
 }
