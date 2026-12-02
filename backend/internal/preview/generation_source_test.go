@@ -22,11 +22,16 @@ import (
 
 type hlsTestDrive struct {
 	*previewFakeDrive
-	resolve func(bool) (*drives.GenerationSource, error)
+	resolve        func(bool) (*drives.GenerationSource, error)
+	preferOriginal bool
 }
 
 func (d *hlsTestDrive) GenerationSource(ctx context.Context, id string, refresh bool) (*drives.GenerationSource, error) {
 	return d.resolve(refresh)
+}
+
+func (d *hlsTestDrive) PreferOriginalForGeneration() bool {
+	return d.preferOriginal
 }
 
 func TestGenerationInputSharesProbeRefreshBudgetWithGeneration(t *testing.T) {
@@ -244,5 +249,265 @@ func TestGenerationInputKeepsRefreshedSourceWhenDurationIsUnknown(t *testing.T) 
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestOriginalFirstSkipsCloudGenerationSourceOnSuccess(t *testing.T) {
+	resolutions := 0
+	drive := &hlsTestDrive{
+		previewFakeDrive: &previewFakeDrive{kind: "p115"},
+		preferOriginal:   true,
+		resolve: func(bool) (*drives.GenerationSource, error) {
+			resolutions++
+			return nil, errors.New("unexpected cloud lookup")
+		},
+	}
+	input, err := resolveGenerationInput(context.Background(), drive, "file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	if resolutions != 0 || drive.streamCalls != 1 || input.source != nil {
+		t.Fatalf("resolve: resolutions=%d streamCalls=%d source=%v", resolutions, drive.streamCalls, input.source)
+	}
+	if _, err := input.probe(context.Background(), func(_ context.Context, link *drives.StreamLink) (float64, error) {
+		if link.URL != "https://video.example/clip.mp4" {
+			t.Fatalf("probe url=%q", link.URL)
+		}
+		return 12, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := input.run(context.Background(), func(_ context.Context, link *drives.StreamLink) error {
+		if link.URL != "https://video.example/clip.mp4" {
+			t.Fatalf("generate url=%q", link.URL)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if resolutions != 0 || drive.streamCalls != 1 {
+		t.Fatalf("after success: resolutions=%d streamCalls=%d", resolutions, drive.streamCalls)
+	}
+}
+
+func TestOriginalFirstFallsBackToHLSAndReusesAcrossStages(t *testing.T) {
+	t.Run("probe-fallback-reused-by-generate", func(t *testing.T) {
+		var hlsRequests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hlsRequests.Add(1)
+			io.WriteString(w, "#EXTM3U\n")
+		}))
+		defer server.Close()
+		resolutions := 0
+		drive := &hlsTestDrive{
+			previewFakeDrive: &previewFakeDrive{kind: "p115"},
+			preferOriginal:   true,
+			resolve: func(refresh bool) (*drives.GenerationSource, error) {
+				resolutions++
+				if refresh {
+					t.Error("unexpected refresh on first fallback")
+				}
+				return &drives.GenerationSource{Protocol: "hls", Link: &drives.StreamLink{URL: server.URL + "/index.m3u8"}, RefreshStatuses: []int{403}}, nil
+			},
+		}
+		input, err := resolveGenerationInput(context.Background(), drive, "file")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer input.Close()
+		var seenProtocols []string
+		_, err = input.probe(context.Background(), func(_ context.Context, link *drives.StreamLink) (float64, error) {
+			seenProtocols = append(seenProtocols, link.Protocol)
+			if link.Protocol == "" {
+				return 0, errors.New("moov atom not found")
+			}
+			resp, err := server.Client().Get(link.URL)
+			if err != nil {
+				return 0, err
+			}
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			return 42, nil
+		})
+		if err != nil {
+			t.Fatalf("probe err=%v", err)
+		}
+		if err := input.run(context.Background(), func(_ context.Context, link *drives.StreamLink) error {
+			seenProtocols = append(seenProtocols, link.Protocol)
+			if link.Protocol != "hls" {
+				t.Fatalf("generate should reuse HLS fallback, got protocol=%q url=%q", link.Protocol, link.URL)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("generate err=%v", err)
+		}
+		if drive.streamCalls != 1 || resolutions != 1 || hlsRequests.Load() != 1 || strings.Join(seenProtocols, ",") != ",hls,hls" {
+			t.Fatalf("streamCalls=%d resolutions=%d hlsRequests=%d protocols=%v", drive.streamCalls, resolutions, hlsRequests.Load(), seenProtocols)
+		}
+	})
+
+	t.Run("generate-fallback-refreshes-rejected-hls-once", func(t *testing.T) {
+		var requests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if requests.Add(1) == 1 {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			io.WriteString(w, "#EXTM3U\n")
+		}))
+		defer server.Close()
+		var refreshes []bool
+		drive := &hlsTestDrive{
+			previewFakeDrive: &previewFakeDrive{kind: "p115"},
+			preferOriginal:   true,
+			resolve: func(refresh bool) (*drives.GenerationSource, error) {
+				refreshes = append(refreshes, refresh)
+				return &drives.GenerationSource{Protocol: "hls", Link: &drives.StreamLink{URL: server.URL + "/index.m3u8"}, RefreshStatuses: []int{403}}, nil
+			},
+		}
+		input, err := resolveGenerationInput(context.Background(), drive, "file")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer input.Close()
+		if _, err := input.probe(context.Background(), func(_ context.Context, link *drives.StreamLink) (float64, error) {
+			return 120, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(refreshes) != 0 {
+			t.Fatalf("probe unexpectedly resolved HLS: %v", refreshes)
+		}
+		err = input.run(context.Background(), func(_ context.Context, link *drives.StreamLink) error {
+			if link.Protocol == "" {
+				return fmt.Errorf("only generated 0/4 teaser segments: teaser segment budget exhausted: %w", context.DeadlineExceeded)
+			}
+			resp, err := server.Client().Get(link.URL)
+			if err != nil {
+				return err
+			}
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("generate fallback err=%v", err)
+		}
+		if drive.streamCalls != 1 || len(refreshes) != 2 || refreshes[0] || !refreshes[1] || requests.Load() != 2 {
+			t.Fatalf("streamCalls=%d refreshes=%v requests=%d", drive.streamCalls, refreshes, requests.Load())
+		}
+	})
+
+	t.Run("rejected-fallback-hls-never-loops-back-to-original", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		defer server.Close()
+		resolutions := 0
+		drive := &hlsTestDrive{
+			previewFakeDrive: &previewFakeDrive{kind: "p115"},
+			preferOriginal:   true,
+			resolve: func(refresh bool) (*drives.GenerationSource, error) {
+				resolutions++
+				return &drives.GenerationSource{Protocol: "hls", Link: &drives.StreamLink{URL: server.URL + "/index.m3u8"}, RefreshStatuses: []int{403}}, nil
+			},
+		}
+		input, err := resolveGenerationInput(context.Background(), drive, "file")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer input.Close()
+		originalAttempts := 0
+		err = input.run(context.Background(), func(_ context.Context, link *drives.StreamLink) error {
+			if link.Protocol == "" {
+				originalAttempts++
+				return errors.New("decode failed")
+			}
+			resp, err := server.Client().Get(link.URL)
+			if err != nil {
+				return err
+			}
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			return nil
+		})
+		if err == nil || originalAttempts != 1 || drive.streamCalls != 1 || resolutions != 2 {
+			t.Fatalf("err=%v originalAttempts=%d streamCalls=%d resolutions=%d", err, originalAttempts, drive.streamCalls, resolutions)
+		}
+	})
+
+	t.Run("unavailable-hls-preserves-original-error-and-does-not-retry", func(t *testing.T) {
+		resolutions := 0
+		drive := &hlsTestDrive{
+			previewFakeDrive: &previewFakeDrive{kind: "p115"},
+			preferOriginal:   true,
+			resolve: func(bool) (*drives.GenerationSource, error) {
+				resolutions++
+				return nil, fmt.Errorf("115 hls: %w: status=403", drives.ErrGenerationStreamUnavailable)
+			},
+		}
+		input, err := resolveGenerationInput(context.Background(), drive, "file")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer input.Close()
+		origErr := errors.New("teaser segment budget exhausted")
+		if err := input.run(context.Background(), func(context.Context, *drives.StreamLink) error { return origErr }); !errors.Is(err, origErr) {
+			t.Fatalf("first err=%v, want %v", err, origErr)
+		}
+		if err := input.run(context.Background(), func(context.Context, *drives.StreamLink) error { return origErr }); !errors.Is(err, origErr) {
+			t.Fatalf("second err=%v, want %v", err, origErr)
+		}
+		if resolutions != 1 || drive.streamCalls != 1 {
+			t.Fatalf("resolutions=%d streamCalls=%d", resolutions, drive.streamCalls)
+		}
+	})
+}
+
+func TestOriginalFirstNeverFallsBackToHLSOnTerminalOrThrottlingErrors(t *testing.T) {
+	cases := []struct {
+		name      string
+		err       error
+		cancelCtx bool
+	}{
+		{name: "rate-limit-error", err: &drives.RateLimitError{Provider: "p115", Err: errors.New("HTTP status=429")}},
+		{name: "cooldown-405", err: errors.New("ffmpeg: Server returned 405 Method Not Allowed")},
+		{name: "cooldown-429", err: errors.New("ffmpeg: Server returned 429 Too Many Requests")},
+		{name: "auth-error", err: &drives.ProviderError{Kind: drives.ProviderErrorAuth, Err: errors.New("user not login")}},
+		{name: "canceled", err: context.Canceled, cancelCtx: true},
+		{name: "duration-unavailable", err: errDurationUnavailable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resolutions := 0
+			drive := &hlsTestDrive{
+				previewFakeDrive: &previewFakeDrive{kind: "p115"},
+				preferOriginal:   true,
+				resolve: func(bool) (*drives.GenerationSource, error) {
+					resolutions++
+					return nil, errors.New("unexpected HLS fallback")
+				},
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			input, err := resolveGenerationInput(ctx, drive, "file")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer input.Close()
+			err = input.run(ctx, func(context.Context, *drives.StreamLink) error {
+				if tc.cancelCtx {
+					cancel()
+				}
+				return tc.err
+			})
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("err=%v, want %v", err, tc.err)
+			}
+			if resolutions != 0 {
+				t.Fatalf("resolutions=%d, want 0", resolutions)
+			}
+		})
 	}
 }

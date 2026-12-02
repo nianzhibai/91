@@ -13,13 +13,20 @@ import (
 // generationInput owns one task's source, relay and refresh budget. Probing and
 // generating reuse it, so a rejected source is not retried by each stage.
 type generationInput struct {
-	drive     drives.Drive
-	fileID    string
-	source    *drives.GenerationSource
-	link      *drives.StreamLink
-	relay     *hlsrelay.Loopback
-	refreshed bool
-	failure   error
+	drive         drives.Drive
+	fileID        string
+	source        *drives.GenerationSource
+	link          *drives.StreamLink
+	relay         *hlsrelay.Loopback
+	refreshed     bool
+	originalTried bool
+	cloudTried    bool
+	failure       error
+}
+
+func prefersOriginalForGeneration(drive drives.Drive) bool {
+	pref, ok := drive.(drives.GenerationStreamOrderProvider)
+	return ok && pref.PreferOriginalForGeneration()
 }
 
 func resolveGenerationInput(ctx context.Context, drive drives.Drive, fileID string) (*generationInput, error) {
@@ -30,10 +37,11 @@ func resolveGenerationInput(ctx context.Context, drive drives.Drive, fileID stri
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if provider, ok := drive.(drives.GenerationStreamProvider); ok {
+	if provider, ok := drive.(drives.GenerationStreamProvider); ok && !prefersOriginalForGeneration(drive) {
+		input.cloudTried = true
 		source, err := provider.GenerationSource(ctx, fileID, false)
 		if err == nil && validGenerationSource(source) {
-			input.source, input.link = source, source.Link
+			input.setCloudSource(source)
 			return input, nil
 		}
 		if err != nil && !errors.Is(err, drives.ErrGenerationStreamUnavailable) {
@@ -55,11 +63,16 @@ func (in *generationInput) Close() {
 		in.relay = nil
 	}
 }
+func (in *generationInput) setCloudSource(source *drives.GenerationSource) {
+	in.Close()
+	in.source, in.link = source, source.Link
+}
 func (in *generationInput) original(ctx context.Context) error {
 	in.Close()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	in.originalTried = true
 	link, err := in.drive.StreamURL(ctx, in.fileID)
 	if err != nil {
 		return err
@@ -79,6 +92,9 @@ func (in *generationInput) terminal(ctx context.Context, err error) bool {
 	}
 	var providerErr *drives.ProviderError
 	if errors.As(err, &providerErr) && providerErr.Kind == drives.ProviderErrorAuth {
+		return true
+	}
+	if in.source == nil && driveErrorShouldCooldown(in.drive, err) {
 		return true
 	}
 	// Existing 115 decoders may classify a signed-media 403 as a rate limit.
@@ -122,6 +138,33 @@ func (in *generationInput) attempt(ctx context.Context, operation func(context.C
 	return mediaInputError(inputCtx, err)
 }
 
+// retryRejectedCloud refreshes a rejected cloud generation source once.
+// stop is true when the caller should return nextErr immediately rather than
+// falling back to another source.
+func (in *generationInput) retryRejectedCloud(ctx context.Context, operation func(context.Context, *drives.StreamLink) error, cause error) (error, bool) {
+	if !in.rejected(cause) || in.refreshed {
+		return cause, false
+	}
+	in.refreshed = true
+	provider := in.drive.(drives.GenerationStreamProvider)
+	source, refreshErr := provider.GenerationSource(ctx, in.fileID, true)
+	if refreshErr == nil && !validGenerationSource(source) {
+		refreshErr = drives.ErrGenerationStreamUnavailable
+	}
+	if refreshErr != nil {
+		if errors.Is(refreshErr, drives.ErrGenerationStreamUnavailable) {
+			return cause, false
+		}
+		return refreshErr, true
+	}
+	in.setCloudSource(source)
+	err := in.attempt(ctx, operation)
+	if err == nil || errors.Is(err, errDurationUnavailable) || in.terminal(ctx, err) {
+		return err, true
+	}
+	return err, false
+}
+
 func (in *generationInput) run(ctx context.Context, operation func(context.Context, *drives.StreamLink) error) (err error) {
 	if in.failure != nil {
 		return in.failure
@@ -132,31 +175,48 @@ func (in *generationInput) run(ctx context.Context, operation func(context.Conte
 		}
 	}()
 	err = in.attempt(ctx, operation)
-	if err == nil || errors.Is(err, errDurationUnavailable) || in.source == nil || in.terminal(ctx, err) {
+	if err == nil || errors.Is(err, errDurationUnavailable) || in.terminal(ctx, err) {
 		return err
 	}
-	if in.rejected(err) && !in.refreshed {
-		in.refreshed = true
-		provider := in.drive.(drives.GenerationStreamProvider)
-		source, refreshErr := provider.GenerationSource(ctx, in.fileID, true)
-		if refreshErr == nil && !validGenerationSource(source) {
-			refreshErr = drives.ErrGenerationStreamUnavailable
+	if in.source != nil {
+		if nextErr, stop := in.retryRejectedCloud(ctx, operation, err); stop {
+			return nextErr
+		} else {
+			err = nextErr
 		}
-		if refreshErr == nil {
-			in.Close()
-			in.source, in.link = source, source.Link
-			err = in.attempt(ctx, operation)
-			if err == nil || errors.Is(err, errDurationUnavailable) || in.terminal(ctx, err) {
-				return err
-			}
-		} else if !errors.Is(refreshErr, drives.ErrGenerationStreamUnavailable) {
-			return refreshErr
+		if in.originalTried {
+			return err
 		}
+		if origErr := in.original(ctx); origErr != nil {
+			return origErr
+		}
+		return in.attempt(ctx, operation)
 	}
-	if err := in.original(ctx); err != nil {
+	if in.cloudTried {
 		return err
 	}
-	return in.attempt(ctx, operation)
+	provider, ok := in.drive.(drives.GenerationStreamProvider)
+	if !ok {
+		return err
+	}
+	in.cloudTried = true
+	source, cloudErr := provider.GenerationSource(ctx, in.fileID, false)
+	if cloudErr == nil && !validGenerationSource(source) {
+		cloudErr = drives.ErrGenerationStreamUnavailable
+	}
+	if cloudErr != nil {
+		if errors.Is(cloudErr, drives.ErrGenerationStreamUnavailable) {
+			return err
+		}
+		return cloudErr
+	}
+	in.setCloudSource(source)
+	cloudAttemptErr := in.attempt(ctx, operation)
+	if cloudAttemptErr == nil || errors.Is(cloudAttemptErr, errDurationUnavailable) || in.terminal(ctx, cloudAttemptErr) {
+		return cloudAttemptErr
+	}
+	nextErr, _ := in.retryRejectedCloud(ctx, operation, cloudAttemptErr)
+	return nextErr
 }
 
 func (in *generationInput) probe(ctx context.Context, operation func(context.Context, *drives.StreamLink) (float64, error)) (float64, error) {

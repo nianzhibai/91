@@ -73,6 +73,13 @@ type GenerationStreamScanResetter interface {
 	ResetGenerationStreamForScan()
 }
 
+// GenerationStreamOrderProvider lets a drive opt into starting background
+// media generation with the original StreamURL and calling GenerationSource
+// only as a fallback when probing or decoding the original file fails.
+type GenerationStreamOrderProvider interface {
+	PreferOriginalForGeneration() bool
+}
+
 // PlaybackSourceProvider supplies optional cloud playback sources. The common
 // playback layer always supplies the original through StreamURL independently.
 // Direct links must authorize browser requests without account headers and

@@ -292,6 +292,9 @@ func TestGenerationStreamURLKeepsCookieOutOfReturnedLinkAndCaches(t *testing.T) 
 	if err != nil || source.Protocol != "hls" || source.Link.URL != first.URL || source.Relay == nil || source.Relay.Authorize != nil {
 		t.Fatalf("generation descriptor = %+v, %v", source, err)
 	}
+	if !driver.PreferOriginalForGeneration() {
+		t.Fatal("p115 driver should prefer original StreamURL before falling back to HLS")
+	}
 
 }
 

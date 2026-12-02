@@ -23,4 +23,11 @@ func (d *Driver) GenerationSource(ctx context.Context, fileID string, refresh bo
 	}, nil
 }
 
+// PreferOriginalForGeneration keeps routine 115 background generation on the
+// download link to avoid unnecessary online-playback HLS requests and account
+// verification challenges, reserving HLS as a fallback for files that fail to
+// probe or decode directly.
+func (d *Driver) PreferOriginalForGeneration() bool { return true }
+
 var _ drives.GenerationStreamProvider = (*Driver)(nil)
+var _ drives.GenerationStreamOrderProvider = (*Driver)(nil)

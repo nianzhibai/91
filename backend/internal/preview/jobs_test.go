@@ -3,6 +3,7 @@ package preview
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -1247,6 +1248,11 @@ type generationPreviewDrive struct {
 	*previewFakeDrive
 	generationErrs      []error
 	generationRefreshes []bool
+	preferOriginal      bool
+}
+
+func (d *generationPreviewDrive) PreferOriginalForGeneration() bool {
+	return d.preferOriginal
 }
 
 func (d *generationPreviewDrive) GenerationSource(_ context.Context, _ string, forceRefresh bool) (*drives.GenerationSource, error) {
@@ -1341,6 +1347,70 @@ func TestHLS429DoesNotFallBackAndMultiplyRequests(t *testing.T) {
 	if got := worker.Run(ctx, v); got != generation.StepPaused || drv.streamCalls != 0 {
 		t.Fatalf("explicit limit should pause instead of requesting original: outcome=%v streamCalls=%d", got, drv.streamCalls)
 	}
+}
+
+func TestOriginalFirstJobsSkipHLSOnSuccessAndFallbackOnFailure(t *testing.T) {
+	t.Run("media-direct-success-never-calls-hls", func(t *testing.T) {
+		ctx := context.Background()
+		cat, v := seedPreviewTestVideo(t, "orig-first-media-ok")
+		drv := &generationPreviewDrive{previewFakeDrive: &previewFakeDrive{kind: "p115"}, preferOriginal: true}
+		gen := &fakeTeaserGenerator{}
+		worker := NewMediaJob(gen, cat, drv)
+		if got := worker.Run(ctx, v); got != generation.StepSettled {
+			t.Fatalf("outcome=%v, want settled", got)
+		}
+		if drv.streamCalls != 1 || len(drv.generationRefreshes) != 0 || len(gen.generatedURLs) != 1 || gen.generatedURLs[0] != "https://video.example/clip.mp4" {
+			t.Fatalf("streamCalls=%d hls=%v urls=%v", drv.streamCalls, drv.generationRefreshes, gen.generatedURLs)
+		}
+	})
+
+	t.Run("media-direct-timeout-falls-back-to-hls", func(t *testing.T) {
+		ctx := context.Background()
+		cat, v := seedPreviewTestVideo(t, "orig-first-media-fallback")
+		drv := &generationPreviewDrive{previewFakeDrive: &previewFakeDrive{kind: "p115"}, preferOriginal: true}
+		budgetErr := fmt.Errorf("only generated 0/4 teaser segments: teaser segment budget exhausted: %w", context.DeadlineExceeded)
+		gen := &fakeTeaserGenerator{generateErrs: []error{budgetErr, nil}}
+		worker := NewMediaJob(gen, cat, drv)
+		if got := worker.Run(ctx, v); got != generation.StepSettled {
+			t.Fatalf("outcome=%v, want settled", got)
+		}
+		if !cooldownUntil(worker.Cooldown).IsZero() {
+			t.Fatal("HLS rescue should not trigger cooldown")
+		}
+		if drv.streamCalls != 1 || len(drv.generationRefreshes) != 1 || len(gen.generatedURLs) != 2 ||
+			gen.generatedURLs[0] != "https://video.example/clip.mp4" || gen.generatedURLs[1] != "https://hls.example/initial.m3u8" {
+			t.Fatalf("streamCalls=%d hls=%v urls=%v", drv.streamCalls, drv.generationRefreshes, gen.generatedURLs)
+		}
+	})
+
+	t.Run("thumbnail-direct-failure-falls-back-to-hls", func(t *testing.T) {
+		ctx := context.Background()
+		cat, v := seedPreviewTestVideo(t, "orig-first-thumb-fallback")
+		drv := &generationPreviewDrive{previewFakeDrive: &previewFakeDrive{kind: "p115"}, preferOriginal: true}
+		gen := &fakeThumbGenerator{probeDuration: 42, generateErrs: []error{errors.New("decode failed"), nil}}
+		worker := NewThumbnailJob(gen, cat, drv)
+		if got := worker.Run(ctx, v); got != generation.StepSettled {
+			t.Fatalf("outcome=%v, want settled", got)
+		}
+		if drv.streamCalls != 1 || len(drv.generationRefreshes) != 1 || len(gen.thumbnailURLs) != 2 ||
+			gen.thumbnailURLs[0] != "https://video.example/clip.mp4" || gen.thumbnailURLs[1] != "https://hls.example/initial.m3u8" {
+			t.Fatalf("streamCalls=%d hls=%v urls=%v", drv.streamCalls, drv.generationRefreshes, gen.thumbnailURLs)
+		}
+	})
+
+	t.Run("media-direct-405-pauses-without-hls", func(t *testing.T) {
+		ctx := context.Background()
+		cat, v := seedPreviewTestVideo(t, "orig-first-media-405")
+		drv := &generationPreviewDrive{previewFakeDrive: &previewFakeDrive{kind: "p115"}, preferOriginal: true}
+		gen := &fakeTeaserGenerator{generateErr: errors.New("Server returned 405 Method Not Allowed")}
+		worker := NewMediaJob(gen, cat, drv)
+		if got := worker.Run(ctx, v); got != generation.StepPaused {
+			t.Fatalf("outcome=%v, want paused", got)
+		}
+		if len(drv.generationRefreshes) != 0 || cooldownUntil(worker.Cooldown).IsZero() {
+			t.Fatalf("hls=%v cooldown=%v", drv.generationRefreshes, cooldownUntil(worker.Cooldown))
+		}
+	})
 }
 
 func cooldownUntil(cooldown *tasklimit.Cooldown) time.Time {
