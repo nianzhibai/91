@@ -360,12 +360,10 @@ func main() {
 		OnRegenAllPreviews: func() {
 			go app.regenAllPreviews(ctx)
 		},
-		OnDriveGenerationRequested: func(reqCtx context.Context, driveID string, kind api.DriveGenerationKind) (api.DriveGenerationResult, error) {
-			return app.requestDriveGeneration(reqCtx, driveID, kind)
-		},
-		OnDeleteVideo:          app.deleteVideo,
-		OnDeleteMergedSource:   app.deleteMergedSource,
-		OnMergeDuplicateReview: app.mergeDuplicateReview,
+		OnDriveGenerationRequested: app.requestDriveGeneration,
+		OnDeleteVideo:              app.deleteVideo,
+		OnDeleteMergedSource:       app.deleteMergedSource,
+		OnMergeDuplicateReview:     app.mergeDuplicateReview,
 		OnStartBlacklistSourceDelete: func(req api.BlacklistSourceDeleteRequest) bool {
 			return app.startBlacklistSourceDelete(ctx, req)
 		},

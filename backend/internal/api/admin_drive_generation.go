@@ -10,40 +10,17 @@ import (
 	"github.com/nianzhibai/91/backend/internal/httpapi"
 )
 
-type DriveGenerationKind string
-
-const (
-	DriveGenerationThumbnails   DriveGenerationKind = "thumbnails"
-	DriveGenerationPreviews     DriveGenerationKind = "previews"
-	DriveGenerationFingerprints DriveGenerationKind = "fingerprints"
-)
-
 type DriveGenerationResult struct {
 	State   string `json:"state"` // started, busy, ready
 	Message string `json:"message"`
 }
 
-func (a *AdminServer) handleGenerateDrivePreviews(w http.ResponseWriter, r *http.Request) {
-	if !a.requirePreviewEnabled(w) {
-		return
-	}
-	a.handleDriveGeneration(w, r, DriveGenerationPreviews)
-}
-
-func (a *AdminServer) handleGenerateDriveThumbnails(w http.ResponseWriter, r *http.Request) {
-	a.handleDriveGeneration(w, r, DriveGenerationThumbnails)
-}
-
-func (a *AdminServer) handleGenerateDriveFingerprints(w http.ResponseWriter, r *http.Request) {
-	a.handleDriveGeneration(w, r, DriveGenerationFingerprints)
-}
-
-func (a *AdminServer) handleDriveGeneration(w http.ResponseWriter, r *http.Request, kind DriveGenerationKind) {
+func (a *AdminServer) handleGenerateDrive(w http.ResponseWriter, r *http.Request) {
 	if a.OnDriveGenerationRequested == nil {
 		httpapi.Error(w, "生成服务不可用", http.StatusServiceUnavailable)
 		return
 	}
-	result, err := a.OnDriveGenerationRequested(r.Context(), chi.URLParam(r, "id"), kind)
+	result, err := a.OnDriveGenerationRequested(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, sql.ErrNoRows) {

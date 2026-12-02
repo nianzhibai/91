@@ -234,7 +234,7 @@ func TestDeferGenerationUntilRetryOrSourceChange(t *testing.T) {
 	if _, steps, err := cat.GenerationWork(ctx, "video", true); err != nil || !steps.Duration {
 		t.Fatalf("taken video steps = %+v, %v", steps, err)
 	}
-	if _, err := cat.ResetFailedGeneration(ctx, "drive", GenerationKinds{Previews: true}); err != nil {
+	if _, err := cat.ResetFailedGeneration(ctx, "drive"); err != nil {
 		t.Fatal(err)
 	}
 	if !due(now) {

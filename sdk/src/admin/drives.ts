@@ -457,24 +457,14 @@ export function createAdminDrivesClient({ http, request }: AdminContext) {
     );
   }
 
-  function generateDrivePreviews(id: string) {
-    return request<DriveGenerationResult>(`/drives/${encodeURIComponent(id)}/previews/generate`, {
+  /**
+   * 唤醒当前网盘的资源生成并重试失败项（指纹、封面、感知签名，以及开启预览时的预览视频），
+   * 同时解除推迟；全局预览关闭时不会生成预览视频，其余步骤照常运行。
+   */
+  function generateDrive(id: string) {
+    return request<DriveGenerationResult>(`/drives/${encodeURIComponent(id)}/generate`, {
       method: "POST",
     });
-  }
-
-  function generateDriveThumbnails(id: string) {
-    return request<DriveGenerationResult>(
-      `/drives/${encodeURIComponent(id)}/thumbnails/generate`,
-      { method: "POST" }
-    );
-  }
-
-  function generateDriveFingerprints(id: string) {
-    return request<DriveGenerationResult>(
-      `/drives/${encodeURIComponent(id)}/fingerprints/generate`,
-      { method: "POST" }
-    );
   }
 
   return {
@@ -506,8 +496,6 @@ export function createAdminDrivesClient({ http, request }: AdminContext) {
     listDriveDirChildren,
     setDriveSkipDirIds,
     setDriveGenerationParallelism,
-    generateDrivePreviews,
-    generateDriveThumbnails,
-    generateDriveFingerprints,
+    generateDrive,
   };
 }

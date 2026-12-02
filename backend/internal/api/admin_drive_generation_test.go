@@ -12,32 +12,47 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-func TestDriveGenerationRoutesReportActualOutcomes(t *testing.T) {
-	for _, kind := range []DriveGenerationKind{DriveGenerationThumbnails, DriveGenerationPreviews, DriveGenerationFingerprints} {
-		for _, state := range []string{"started", "busy", "ready"} {
-			t.Run(string(kind)+"/"+state, func(t *testing.T) {
-				server, router := newDriveSnapshotServer(t)
-				want := DriveGenerationResult{State: state, Message: "generation result"}
-				server.OnDriveGenerationRequested = func(ctx context.Context, driveID string, gotKind DriveGenerationKind) (DriveGenerationResult, error) {
-					if ctx == nil || driveID != "a" || gotKind != kind {
-						t.Fatalf("request = %q/%q", driveID, gotKind)
-					}
-					return want, nil
+func TestDriveGenerationRouteReportsActualOutcomes(t *testing.T) {
+	for _, state := range []string{"started", "busy", "ready"} {
+		t.Run(state, func(t *testing.T) {
+			server, router := newDriveSnapshotServer(t)
+			want := DriveGenerationResult{State: state, Message: "generation result"}
+			server.OnDriveGenerationRequested = func(ctx context.Context, driveID string) (DriveGenerationResult, error) {
+				if ctx == nil || driveID != "a" {
+					t.Fatalf("request = %q", driveID)
 				}
-				req := httptest.NewRequest(http.MethodPost, "/admin/api/drives/a/"+string(kind)+"/generate", nil)
-				req.AddCookie(&http.Cookie{Name: "vs_admin", Value: "admin-token"})
-				response := httptest.NewRecorder()
-				router.ServeHTTP(response, req)
-				status := http.StatusOK
-				if state == "started" {
-					status = http.StatusAccepted
-				}
-				var got DriveGenerationResult
-				if err := json.Unmarshal(response.Body.Bytes(), &got); err != nil || response.Code != status || got != want {
-					t.Fatalf("response = %d %s, err=%v", response.Code, response.Body.String(), err)
-				}
-			})
-		}
+				return want, nil
+			}
+			req := httptest.NewRequest(http.MethodPost, "/admin/api/drives/a/generate", nil)
+			req.AddCookie(&http.Cookie{Name: "vs_admin", Value: "admin-token"})
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, req)
+			status := http.StatusOK
+			if state == "started" {
+				status = http.StatusAccepted
+			}
+			var got DriveGenerationResult
+			if err := json.Unmarshal(response.Body.Bytes(), &got); err != nil || response.Code != status || got != want {
+				t.Fatalf("response = %d %s, err=%v", response.Code, response.Body.String(), err)
+			}
+		})
+	}
+}
+
+func TestDriveGenerationRouteIgnoresDisabledPreviewSwitch(t *testing.T) {
+	server, router := newDriveSnapshotServer(t)
+	server.PreviewEnabled = func() bool { return false }
+	called := ""
+	server.OnDriveGenerationRequested = func(_ context.Context, driveID string) (DriveGenerationResult, error) {
+		called = driveID
+		return DriveGenerationResult{State: "started", Message: "已触发资源生成"}, nil
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/drives/a/generate", nil)
+	req.AddCookie(&http.Cookie{Name: "vs_admin", Value: "admin-token"})
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, req)
+	if response.Code != http.StatusAccepted || called != "a" {
+		t.Fatalf("response = %d %s, called = %q", response.Code, response.Body.String(), called)
 	}
 }
 
@@ -55,14 +70,14 @@ func TestDriveGenerationDoesNotAcknowledgeUnavailableOrFailedRequests(t *testing
 		t.Run(tc.name, func(t *testing.T) {
 			server := &AdminServer{}
 			if tc.hook {
-				server.OnDriveGenerationRequested = func(context.Context, string, DriveGenerationKind) (DriveGenerationResult, error) {
+				server.OnDriveGenerationRequested = func(context.Context, string) (DriveGenerationResult, error) {
 					return DriveGenerationResult{}, tc.err
 				}
 			}
 			router := chi.NewRouter()
-			router.Post("/drives/{id}/thumbnails/generate", server.handleGenerateDriveThumbnails)
+			router.Post("/drives/{id}/generate", server.handleGenerateDrive)
 			response := httptest.NewRecorder()
-			router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/drives/a/thumbnails/generate", nil))
+			router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/drives/a/generate", nil))
 			if response.Code != tc.status {
 				t.Fatalf("response = %d %s", response.Code, response.Body.String())
 			}

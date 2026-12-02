@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nianzhibai/91/backend/internal/api"
 	"github.com/nianzhibai/91/backend/internal/catalog"
 	"github.com/nianzhibai/91/backend/internal/config"
 	"github.com/nianzhibai/91/backend/internal/drives/localupload"
@@ -68,8 +67,10 @@ func TestGlobalPreviewHotReloadBackfillsEverySource(t *testing.T) {
 		startTestGeneration(t, ctx, app, &serverFakeKindDrive{id: driveID, kind: "fake"}, gen, gen)
 		app.wakeDriveGeneration(driveID)
 		app.regenPreview(ctx, video.ID)
-		if _, err := app.requestDriveGeneration(ctx, driveID, api.DriveGenerationPreviews); err == nil && driveID != localupload.DriveID {
-			t.Fatalf("disabled source %s accepted a preview request", driveID)
+		if driveID != localupload.DriveID {
+			if result, err := app.requestDriveGeneration(ctx, driveID); err != nil || result.State != "ready" {
+				t.Fatalf("disabled source %s generation request = %+v, %v; want ready", driveID, result, err)
+			}
 		}
 		waitGenerationIdle(t, app, driveID)
 		if teaserCount(gen) != 0 {

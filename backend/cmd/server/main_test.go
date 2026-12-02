@@ -1580,7 +1580,7 @@ func TestDriveGenerationRequestResumesStoppedDrive(t *testing.T) {
 		t.Fatalf("seed video: %v", err)
 	}
 	markMediaDone(t, cat, "pending-thumb")
-	result, err := app.requestDriveGeneration(ctx, "drive-id", api.DriveGenerationThumbnails)
+	result, err := app.requestDriveGeneration(ctx, "drive-id")
 	if err != nil || result.State != "started" {
 		t.Fatalf("request = %+v, %v; want started", result, err)
 	}
@@ -1892,7 +1892,7 @@ func TestFailedThumbnailsDoNotBlockPreviewGeneration(t *testing.T) {
 	t.Fatalf("preview status = %q, want ready; events=%#v", got.PreviewStatus, gen.Events())
 }
 
-func TestPreviewRequestRetriesOnlyFailedVideosOfItsDrive(t *testing.T) {
+func TestDriveGenerationRequestRetriesOnlyFailedVideosOfItsDrive(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -1927,7 +1927,7 @@ func TestPreviewRequestRetriesOnlyFailedVideosOfItsDrive(t *testing.T) {
 	startTestGeneration(t, ctx, app, &serverFakeDrive{}, &serverFakeTeaserGenerator{}, nil)
 	waitGenerationIdle(t, app, "drive-id")
 
-	if result, err := app.requestDriveGeneration(ctx, "drive-id", api.DriveGenerationPreviews); err != nil || result.State != "started" {
+	if result, err := app.requestDriveGeneration(ctx, "drive-id"); err != nil || result.State != "started" {
 		t.Fatalf("request = %+v, %v; want started", result, err)
 	}
 

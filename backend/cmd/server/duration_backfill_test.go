@@ -90,7 +90,7 @@ func TestDriveDurationProbeFailureWaitsForTheNextScan(t *testing.T) {
 	}
 
 	// A scan retries failed work, which lifts the deferral.
-	if _, err := app.resetFailedGeneration(ctx, "drive-id", catalog.GenerationKinds{Thumbnails: true, Previews: true, Fingerprints: true}); err != nil {
+	if _, err := app.resetFailedGeneration(ctx, "drive-id"); err != nil {
 		t.Fatal(err)
 	}
 	app.wakeDriveGeneration("drive-id")

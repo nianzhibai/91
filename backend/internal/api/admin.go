@@ -109,7 +109,7 @@ type AdminServer struct {
 	OnStopAllTasks             func() int
 	OnRegenPreview             func(videoID string)
 	OnRegenAllPreviews         func()
-	OnDriveGenerationRequested func(context.Context, string, DriveGenerationKind) (DriveGenerationResult, error)
+	OnDriveGenerationRequested func(context.Context, string) (DriveGenerationResult, error)
 	OnDeleteMergedSource       func(context.Context, string, string) error
 	// OnMergeDuplicateReview merges a confirmed review pair (keep, merge) and
 	// cleans up the merged video's generated assets.
@@ -322,9 +322,7 @@ func (a *AdminServer) Register(r chi.Router, adminRoutes ...func(chi.Router)) {
 			r.Post("/drives/{id}/tasks/stop", a.handleStopDriveTasks)
 			r.Post("/drives/{id}/skip-dirs", a.handleSetDriveSkipDirs)
 			r.Post("/drives/{id}/generation-parallelism", a.handleSetDriveGenerationParallelism)
-			r.Post("/drives/{id}/previews/generate", a.handleGenerateDrivePreviews)
-			r.Post("/drives/{id}/thumbnails/generate", a.handleGenerateDriveThumbnails)
-			r.Post("/drives/{id}/fingerprints/generate", a.handleGenerateDriveFingerprints)
+			r.Post("/drives/{id}/generate", a.handleGenerateDrive)
 
 			// 爬虫变更
 			r.Post("/crawlers", a.handleUpsertCrawler)

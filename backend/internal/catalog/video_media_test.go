@@ -105,7 +105,7 @@ func TestMediaJobLifecycle(t *testing.T) {
 		t.Fatalf("stale write err = %v, want sql.ErrNoRows", err)
 	}
 
-	counts, err := cat.ResetFailedGeneration(ctx, "drive", GenerationKinds{Previews: true})
+	counts, err := cat.ResetFailedGeneration(ctx, "drive")
 	if err != nil || counts.Previews != 1 {
 		t.Fatalf("retry counts = %+v err = %v, want the failed job admitted", counts, err)
 	}

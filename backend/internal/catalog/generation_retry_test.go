@@ -50,7 +50,7 @@ func TestResetFailedGenerationSelectsEligibleWork(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	counts, err := cat.ResetFailedGeneration(ctx, "drive", GenerationKinds{Thumbnails: true, Previews: true, Fingerprints: true})
+	counts, err := cat.ResetFailedGeneration(ctx, "drive")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,34 +98,6 @@ func TestResetFailedGenerationSelectsEligibleWork(t *testing.T) {
 	}
 }
 
-func TestResetFailedGenerationHonorsSelectedKinds(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		kinds GenerationKinds
-	}{
-		{"none", GenerationKinds{}},
-		{"thumbnails", GenerationKinds{Thumbnails: true}},
-		{"previews", GenerationKinds{Previews: true}},
-		{"fingerprints", GenerationKinds{Fingerprints: true}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cat, err := Open(t.TempDir() + "/catalog.db")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = cat.Close() })
-			seedFailedGeneration(t, cat, "failed", "drive")
-			counts, err := cat.ResetFailedGeneration(context.Background(), "drive", tc.kinds)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if (counts.Thumbnails == 1) != tc.kinds.Thumbnails || (counts.Previews == 1) != tc.kinds.Previews || (counts.Fingerprints == 1) != tc.kinds.Fingerprints {
-				t.Fatalf("counts = %+v for %+v", counts, tc.kinds)
-			}
-		})
-	}
-}
-
 func TestResetFailedGenerationRollsBackOnErrorOrCancellation(t *testing.T) {
 	for _, canceled := range []bool{false, true} {
 		t.Run(map[bool]string{false: "database error", true: "cancellation"}[canceled], func(t *testing.T) {
@@ -143,7 +115,7 @@ func TestResetFailedGenerationRollsBackOnErrorOrCancellation(t *testing.T) {
 			 BEGIN SELECT RAISE(ABORT, 'test write failure'); END`); err != nil {
 				t.Fatal(err)
 			}
-			counts, err := cat.ResetFailedGeneration(ctx, "drive", GenerationKinds{Thumbnails: true, Previews: true, Fingerprints: true})
+			counts, err := cat.ResetFailedGeneration(ctx, "drive")
 			if err == nil || counts != (GenerationRetryCounts{}) || (canceled && !errors.Is(err, context.Canceled)) {
 				t.Fatalf("retry counts = %+v, err = %v", counts, err)
 			}

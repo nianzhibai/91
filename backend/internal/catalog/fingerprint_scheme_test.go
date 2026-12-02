@@ -161,7 +161,7 @@ func TestUpgradeKeepsProvenDifferentFilesApart(t *testing.T) {
 		t.Fatalf("failed fingerprint = %+v err=%v, want the old value kept", first, err)
 	}
 	check("after a failed attempt")
-	if counts, err := cat.ResetFailedGeneration(ctx, "one", GenerationKinds{Fingerprints: true}); err != nil || counts.Fingerprints != 1 {
+	if counts, err := cat.ResetFailedGeneration(ctx, "one"); err != nil || counts.Fingerprints != 1 {
 		t.Fatalf("retry counts = %+v err=%v", counts, err)
 	}
 

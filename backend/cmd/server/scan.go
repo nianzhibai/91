@@ -221,12 +221,7 @@ func (a *App) runScanWithTaskContext(ctx context.Context, driveID string) (repor
 	// Reset failures once, after stale-source cleanup and before the drive
 	// takes its work. A retry that fails again remains failed until the next
 	// scan or manual retry.
-	if _, err := a.resetFailedGeneration(ctx, driveID, catalog.GenerationKinds{
-		Thumbnails: true,
-		// Media jobs also sample signatures while previews are disabled.
-		Previews:     true,
-		Fingerprints: true,
-	}); err != nil {
+	if _, err := a.resetFailedGeneration(ctx, driveID); err != nil {
 		report.AddIssue("generation_retry", err)
 		applog.Error(ctx, "reset failed generation after scan failed", err, "stage", "generation_retry")
 		if ctx.Err() != nil {

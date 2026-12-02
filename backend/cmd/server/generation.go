@@ -232,12 +232,12 @@ func (a *App) regenAllPreviews(ctx context.Context) {
 	a.wakeAllDriveGeneration()
 }
 
-func (a *App) resetFailedGeneration(ctx context.Context, driveID string, kinds catalog.GenerationKinds) (catalog.GenerationRetryCounts, error) {
+func (a *App) resetFailedGeneration(ctx context.Context, driveID string) (catalog.GenerationRetryCounts, error) {
 	if err := persistence.RLockContext(ctx); err != nil {
 		return catalog.GenerationRetryCounts{}, err
 	}
 	defer persistence.RUnlock()
-	counts, err := a.cat.ResetFailedGeneration(ctx, driveID, kinds)
+	counts, err := a.cat.ResetFailedGeneration(ctx, driveID)
 	if err == nil && (counts.Thumbnails > 0 || counts.Previews > 0 || counts.Fingerprints > 0) {
 		applog.Info(ctx, "reset failed generation items",
 			"component", "generation-retry",

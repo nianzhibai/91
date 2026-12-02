@@ -475,9 +475,7 @@ test("SDK runtime requests match OpenAPI operations in both directions", async (
   await admin.listDriveDirChildren("d1");
   await admin.setDriveSkipDirIds("d1", ["dir-1"]);
   await admin.setDriveGenerationParallelism("d1", 2);
-  await admin.generateDrivePreviews("d1");
-  await admin.generateDriveThumbnails("d1");
-  await admin.generateDriveFingerprints("d1");
+  await admin.generateDrive("d1");
 
   // Admin: videos, blacklist, merged videos, duplicate reviews & uploads
   await admin.listVideos();

@@ -8,30 +8,20 @@ import (
 	"github.com/nianzhibai/91/backend/internal/driveevents"
 )
 
-// GenerationKinds selects the kinds of failed work to retry.
-type GenerationKinds struct {
-	Thumbnails   bool
-	Previews     bool
-	Fingerprints bool
-}
-
 type GenerationRetryCounts struct {
 	Thumbnails   int64
 	Previews     int64
 	Fingerprints int64
 }
 
-// ResetFailedGeneration admits one retry batch by moving eligible failed work
-// back to pending and lifting the drive's deferrals. Callers invoke it once
-// per scan or explicit request, never from a recurring poll. Conditional
-// updates preserve work that has already completed; the transaction resets
-// all selected kinds before any of them can fail again.
-func (c *Catalog) ResetFailedGeneration(ctx context.Context, driveID string, kinds GenerationKinds) (resultValue GenerationRetryCounts, resultErr error) {
+// ResetFailedGeneration admits one retry batch by moving every eligible failed
+// generation step back to pending and lifting the drive's deferrals. Callers
+// invoke it once per scan or explicit request, never from a recurring poll.
+// Conditional updates preserve work that has already completed; the transaction
+// resets all kinds before any of them can fail again.
+func (c *Catalog) ResetFailedGeneration(ctx context.Context, driveID string) (resultValue GenerationRetryCounts, resultErr error) {
 	defer c.notifyDriveWrite(&resultErr, driveID, driveevents.GenerationChanged)
 	counts := GenerationRetryCounts{}
-	if !kinds.Thumbnails && !kinds.Previews && !kinds.Fingerprints {
-		return counts, ctx.Err()
-	}
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return counts, err
@@ -39,13 +29,12 @@ func (c *Catalog) ResetFailedGeneration(ctx context.Context, driveID string, kin
 	defer tx.Rollback()
 
 	updates := []struct {
-		name    string
-		enabled bool
-		query   string
-		count   *int64
+		name  string
+		query string
+		count *int64
 	}{
 		{
-			name: "thumbnails", enabled: kinds.Thumbnails, count: &counts.Thumbnails,
+			name: "thumbnails", count: &counts.Thumbnails,
 			query: `UPDATE videos
 			   SET thumbnail_status = 'pending', thumbnail_failures = 0, updated_at = ?
 			 WHERE drive_id = ? AND thumbnail_status = 'failed'
@@ -53,7 +42,7 @@ func (c *Catalog) ResetFailedGeneration(ctx context.Context, driveID string, kin
 			   AND COALESCE(hidden, 0) = 0 AND ` + uniqueVideoWhereSQL,
 		},
 		{
-			name: "previews", enabled: kinds.Previews, count: &counts.Previews,
+			name: "previews", count: &counts.Previews,
 			// Previews and signatures come from one media job; a retry
 			// admits the failed teaser or the failed job.
 			query: `UPDATE videos
@@ -67,7 +56,7 @@ func (c *Catalog) ResetFailedGeneration(ctx context.Context, driveID string, kin
 			   AND COALESCE(hidden, 0) = 0 AND ` + uniqueVideoWhereSQL,
 		},
 		{
-			name: "fingerprints", enabled: kinds.Fingerprints, count: &counts.Fingerprints,
+			name: "fingerprints", count: &counts.Fingerprints,
 			query: `UPDATE videos
 			   SET fingerprint_status = 'pending', fingerprint_error = '', updated_at = ?
 			 WHERE drive_id = ? AND fingerprint_status = 'failed'
@@ -77,9 +66,6 @@ func (c *Catalog) ResetFailedGeneration(ctx context.Context, driveID string, kin
 	}
 	now := time.Now().UnixMilli()
 	for _, update := range updates {
-		if !update.enabled {
-			continue
-		}
 		result, err := tx.ExecContext(ctx, update.query, now, driveID)
 		if err != nil {
 			return GenerationRetryCounts{}, fmt.Errorf("reset failed %s: %w", update.name, err)

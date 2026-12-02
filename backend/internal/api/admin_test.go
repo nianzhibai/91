@@ -3445,32 +3445,6 @@ func TestHandleListDrivesIncludesTeaserCounts(t *testing.T) {
 	}
 }
 
-func TestHandleGenerateDriveFingerprintsInvokesHook(t *testing.T) {
-	called := ""
-	req := httptest.NewRequest(http.MethodPost, "/admin/api/drives/drive-one/fingerprints/generate", nil)
-	rctx := chi.NewRouteContext()
-	rctx.URLParams.Add("id", "drive-one")
-	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
-	rr := httptest.NewRecorder()
-
-	(&AdminServer{
-		OnDriveGenerationRequested: func(_ context.Context, driveID string, kind DriveGenerationKind) (DriveGenerationResult, error) {
-			if kind != DriveGenerationFingerprints {
-				t.Fatalf("kind = %q", kind)
-			}
-			called = driveID
-			return DriveGenerationResult{State: "started", Message: "started"}, nil
-		},
-	}).handleGenerateDriveFingerprints(rr, req)
-
-	if rr.Code != http.StatusAccepted {
-		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
-	}
-	if called != "drive-one" {
-		t.Fatalf("called drive = %q, want drive-one", called)
-	}
-}
-
 func TestHandleDriveStorageReportsLocalMediaUsage(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -4270,33 +4244,6 @@ func TestHandleRegenAllPreviewsInvokesHook(t *testing.T) {
 	}
 	if !called {
 		t.Fatal("regen all previews hook was not called")
-	}
-}
-
-func TestHandleGenerateDrivePreviewsInvokesHookWithDriveID(t *testing.T) {
-	calledWith := ""
-	server := &AdminServer{
-		OnDriveGenerationRequested: func(_ context.Context, driveID string, kind DriveGenerationKind) (DriveGenerationResult, error) {
-			if kind != DriveGenerationPreviews {
-				t.Fatalf("kind = %q", kind)
-			}
-			calledWith = driveID
-			return DriveGenerationResult{State: "started", Message: "started"}, nil
-		},
-	}
-
-	req := httptest.NewRequest(http.MethodPost, "/admin/api/drives/PikPak/previews/generate", nil)
-	rctx := chi.NewRouteContext()
-	rctx.URLParams.Add("id", "PikPak")
-	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
-	rr := httptest.NewRecorder()
-	server.handleGenerateDrivePreviews(rr, req)
-
-	if rr.Code != http.StatusAccepted {
-		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
-	}
-	if calledWith != "PikPak" {
-		t.Fatalf("hook called with %q, want PikPak", calledWith)
 	}
 }
 

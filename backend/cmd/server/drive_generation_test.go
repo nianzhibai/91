@@ -9,11 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nianzhibai/91/backend/internal/api"
 	"github.com/nianzhibai/91/backend/internal/catalog"
 )
-
-var generationTestKinds = []api.DriveGenerationKind{api.DriveGenerationThumbnails, api.DriveGenerationPreviews, api.DriveGenerationFingerprints}
 
 // newGenerationRequestApp runs the drive's generation with fake generators
 // while the test holds the only slot and the source reads, so requests leave
@@ -78,90 +75,106 @@ func dueCounts(t *testing.T, app *App) catalog.GenerationCounts {
 }
 
 func TestDriveGenerationRequestReportsReadyWithoutReopeningCompletedResources(t *testing.T) {
-	for _, kind := range generationTestKinds {
-		t.Run(string(kind), func(t *testing.T) {
-			app, _ := newGenerationRequestApp(t)
-			seedGenerationRequestVideo(t, app, "ready", "ready")
-			result, err := app.requestDriveGeneration(context.Background(), "drive-id", kind)
-			if err != nil || result.State != "ready" || result.Message != generationLabel(kind)+"已全部就绪" {
-				t.Fatalf("result = %+v, err=%v", result, err)
-			}
-			if counts := dueCounts(t, app); counts.Any() {
-				t.Fatalf("completed resources became due: %+v", counts)
-			}
-		})
+	app, _ := newGenerationRequestApp(t)
+	seedGenerationRequestVideo(t, app, "ready", "ready")
+	result, err := app.requestDriveGeneration(context.Background(), "drive-id")
+	if err != nil || result.State != "ready" || result.Message != "资源已全部就绪" {
+		t.Fatalf("result = %+v, err=%v", result, err)
+	}
+	if counts := dueCounts(t, app); counts.Any() {
+		t.Fatalf("completed resources became due: %+v", counts)
 	}
 }
 
-func TestDriveGenerationRequestKeepsExistingThumbnailReadyWithMissingDuration(t *testing.T) {
+func TestDriveGenerationRequestReportsReadyAndWakesBackgroundProbeWhenOnlyDurationIsMissing(t *testing.T) {
 	ctx := context.Background()
-	app, _ := newGenerationRequestApp(t)
+	app, release := newGenerationRequestApp(t)
 	video := seedGenerationRequestVideo(t, app, "duration-only", "ready")
 	if err := app.cat.UpdateVideoMeta(ctx, video.ID, catalog.VideoMetaPatch{DurationSecondsSet: true}); err != nil {
 		t.Fatal(err)
 	}
-	result, err := app.requestDriveGeneration(ctx, video.DriveID, api.DriveGenerationThumbnails)
-	if err != nil || result.State != "ready" {
-		t.Fatalf("missing duration made ready covers fail: %+v, %v", result, err)
+	app.generationRunner(video.DriveID).Stop()
+
+	result, err := app.requestDriveGeneration(ctx, video.DriveID)
+	if err != nil || result.State != "ready" || result.Message != "资源已全部就绪" {
+		t.Fatalf("missing duration result = %+v, %v; want ready", result, err)
 	}
-	if counts := dueCounts(t, app); counts.Thumbnails != 0 || counts.Durations != 1 {
+	if counts := dueCounts(t, app); counts.Thumbnails != 0 || counts.Media != 0 || counts.Fingerprints != 0 || counts.Durations != 1 {
 		t.Fatalf("counts = %+v, want only the duration due", counts)
 	}
-}
-
-func TestDriveGenerationRequestRetriesFailedResourcesOfOnlyItsKind(t *testing.T) {
-	for _, kind := range generationTestKinds {
-		t.Run(string(kind), func(t *testing.T) {
-			app, _ := newGenerationRequestApp(t)
-			seedGenerationRequestVideo(t, app, "pending", "pending")
-			seedGenerationRequestVideo(t, app, "failed", "failed")
-			seedGenerationRequestVideo(t, app, "ready", "ready")
-			ctx := context.Background()
-			result, err := app.requestDriveGeneration(ctx, "drive-id", kind)
-			if err != nil || result.State != "started" {
-				t.Fatalf("result = %+v, err=%v", result, err)
-			}
-			if due := dueOfKind(dueCounts(t, app), kind); due != 2 {
-				t.Fatalf("%s due = %d, want the pending and the retried video", kind, due)
-			}
-			failed, err := app.cat.GetVideo(ctx, "failed")
-			if err != nil {
-				t.Fatal(err)
-			}
-			states := map[api.DriveGenerationKind]string{api.DriveGenerationPreviews: failed.PreviewStatus, api.DriveGenerationFingerprints: failed.FingerprintStatus}
-			for stateKind, state := range states {
-				want := "failed"
-				if stateKind == kind {
-					want = "pending"
-				}
-				if state != want {
-					t.Fatalf("%s state=%s, want %s", stateKind, state, want)
-				}
-			}
-			stats, err := app.cat.CountDriveAssetStatsForDrive(ctx, "drive-id")
-			if err != nil {
-				t.Fatal(err)
-			}
-			wantFailed := 1
-			if kind == api.DriveGenerationThumbnails {
-				wantFailed = 0
-			}
-			if stats.Thumbnails["drive-id"].Failed != wantFailed {
-				t.Fatalf("thumbnail failures = %d, want %d", stats.Thumbnails["drive-id"].Failed, wantFailed)
-			}
-		})
+	release()
+	waitGenerationIdle(t, app, video.DriveID)
+	if got, err := app.cat.GetVideo(ctx, video.ID); err != nil || got.DurationSeconds <= 0 {
+		t.Fatalf("video = %+v, %v; want background duration probe after ready response", got, err)
 	}
 }
 
-func TestDriveGenerationRequestsAllowEveryKindWhileScanning(t *testing.T) {
+func TestDriveGenerationRequestRetriesEveryFailedKind(t *testing.T) {
+	ctx := context.Background()
+	app, _ := newGenerationRequestApp(t)
+	seedGenerationRequestVideo(t, app, "ready", "ready")
+	seedGenerationRequestVideo(t, app, "failed", "failed")
+
+	result, err := app.requestDriveGeneration(ctx, "drive-id")
+	if err != nil || result.State != "started" || result.Message != "已触发资源生成" {
+		t.Fatalf("result = %+v, err = %v", result, err)
+	}
+	failed, err := app.cat.GetVideo(ctx, "failed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed.PreviewStatus != "pending" || failed.FingerprintStatus != "pending" {
+		t.Fatalf("reset states = preview:%s fingerprint:%s, want pending", failed.PreviewStatus, failed.FingerprintStatus)
+	}
+	stats, err := app.cat.CountDriveAssetStatsForDrive(ctx, "drive-id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Thumbnails["drive-id"].Failed != 0 || stats.Teasers["drive-id"].Failed != 0 || stats.Fingerprints["drive-id"].Failed != 0 {
+		t.Fatalf("remaining failures = %+v", stats)
+	}
+}
+
+func TestDriveGenerationRequestHandlesDisabledPreviewSwitch(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("pending teaser alone reports ready", func(t *testing.T) {
+		app, _ := newGenerationRequestApp(t)
+		app.previewGate.Set(false)
+		pendingTeaser := seedGenerationRequestVideo(t, app, "pending-teaser", "ready")
+		if err := app.cat.UpdatePreviewForSource(ctx, pendingTeaser, "", "pending"); err != nil {
+			t.Fatal(err)
+		}
+		result, err := app.requestDriveGeneration(ctx, "drive-id")
+		if err != nil || result.State != "ready" || result.Message != "资源已全部就绪" {
+			t.Fatalf("disabled pending teaser result = %+v, err = %v", result, err)
+		}
+	})
+
+	t.Run("failed media retries for signatures and covers", func(t *testing.T) {
+		app, _ := newGenerationRequestApp(t)
+		app.previewGate.Set(false)
+		failedMedia := seedGenerationRequestVideo(t, app, "failed-media", "ready")
+		if err := app.cat.MarkMediaFailedForSource(ctx, failedMedia); err != nil {
+			t.Fatal(err)
+		}
+		result, err := app.requestDriveGeneration(ctx, "drive-id")
+		if err != nil || result.State != "started" || result.Message != "已触发资源生成" {
+			t.Fatalf("disabled failed media result = %+v, err = %v", result, err)
+		}
+		if counts := dueCounts(t, app); counts.Media != 1 {
+			t.Fatalf("media due = %d, want 1", counts.Media)
+		}
+	})
+}
+
+func TestDriveGenerationRequestAllowedWhileScanning(t *testing.T) {
 	app, _ := newGenerationRequestApp(t)
 	seedGenerationRequestVideo(t, app, "failed", "failed")
 	app.scanQueued = map[string]bool{"drive-id": true}
-	for _, kind := range generationTestKinds {
-		result, err := app.requestDriveGeneration(context.Background(), "drive-id", kind)
-		if err != nil || result.State != "started" {
-			t.Fatalf("%s result=%+v, err=%v", kind, result, err)
-		}
+	result, err := app.requestDriveGeneration(context.Background(), "drive-id")
+	if err != nil || result.State != "started" {
+		t.Fatalf("result=%+v, err=%v", result, err)
 	}
 }
 
@@ -174,7 +187,7 @@ func TestRepeatedDriveGenerationRequestsShareTheDueWork(t *testing.T) {
 		requests.Add(1)
 		go func() {
 			defer requests.Done()
-			result, err := app.requestDriveGeneration(context.Background(), "drive-id", api.DriveGenerationPreviews)
+			result, err := app.requestDriveGeneration(context.Background(), "drive-id")
 			if err == nil && result.State != "started" {
 				err = errors.New("request was not started: " + result.State)
 			}
@@ -197,11 +210,11 @@ func TestDriveGenerationRequestRejectsMissingUnavailableAndBlockedDrives(t *test
 	app, _ := newGenerationRequestApp(t)
 	seedGenerationRequestVideo(t, app, "failed", "failed")
 	ctx := context.Background()
-	if _, err := app.requestDriveGeneration(ctx, "missing", api.DriveGenerationThumbnails); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := app.requestDriveGeneration(ctx, "missing"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("missing drive error = %v", err)
 	}
 	seedGenerationDrive(t, app.cat, "detached")
-	if _, err := app.requestDriveGeneration(ctx, "detached", api.DriveGenerationThumbnails); err == nil {
+	if _, err := app.requestDriveGeneration(ctx, "detached"); err == nil {
 		t.Fatal("a drive without generation was acknowledged")
 	}
 	gate := app.driveOperationGate("drive-id")
@@ -209,7 +222,7 @@ func TestDriveGenerationRequestRejectsMissingUnavailableAndBlockedDrives(t *test
 	gate.beginBlockedLocked()
 	gate.pending = true
 	gate.mu.Unlock()
-	result, err := app.requestDriveGeneration(ctx, "drive-id", api.DriveGenerationFingerprints)
+	result, err := app.requestDriveGeneration(ctx, "drive-id")
 	if err != nil || result.State != "busy" {
 		t.Fatalf("blocked result=%+v, err=%v", result, err)
 	}
@@ -220,14 +233,21 @@ func TestDriveGenerationRequestRejectsMissingUnavailableAndBlockedDrives(t *test
 }
 
 func TestDriveGenerationRequestDoesNotCallIneligibleFailuresReady(t *testing.T) {
+	ctx := context.Background()
 	app, _ := newGenerationRequestApp(t)
-	video := seedGenerationRequestVideo(t, app, "invalid-size", "failed")
-	video.Size = 0
-	if err := app.cat.UpsertVideo(context.Background(), video); err != nil {
+	now := time.Now()
+	invalid := &catalog.Video{
+		ID: "invalid-size", DriveID: "drive-id", FileID: "invalid-size", FileName: "invalid-size.mp4",
+		Title: "invalid-size", Size: 0, DurationSeconds: 30,
+		ThumbnailURL: "/p/thumb/invalid-size", PreviewStatus: "ready", PreviewLocal: "invalid-size.mp4",
+		FingerprintStatus: "failed", CreatedAt: now, PublishedAt: now,
+	}
+	if err := app.cat.UpsertVideo(ctx, invalid); err != nil {
 		t.Fatal(err)
 	}
-	result, err := app.requestDriveGeneration(context.Background(), "drive-id", api.DriveGenerationFingerprints)
-	if err == nil || result.State == "ready" {
+	markMediaDone(t, app.cat, invalid.ID)
+	result, err := app.requestDriveGeneration(ctx, "drive-id")
+	if err == nil || result.State == "ready" || err.Error() != "资源尚未就绪，但当前没有可生成的项目" {
 		t.Fatalf("ineligible failure was acknowledged as ready: %+v, %v", result, err)
 	}
 }
@@ -236,7 +256,7 @@ func TestAcceptedDriveGenerationSurvivesHTTPContextCancellation(t *testing.T) {
 	app, release := newGenerationRequestApp(t)
 	seedGenerationRequestVideo(t, app, "failed", "failed")
 	reqCtx, cancelRequest := context.WithCancel(context.Background())
-	result, err := app.requestDriveGeneration(reqCtx, "drive-id", api.DriveGenerationThumbnails)
+	result, err := app.requestDriveGeneration(reqCtx, "drive-id")
 	cancelRequest()
 	if err != nil || result.State != "started" {
 		t.Fatalf("result=%+v, err=%v", result, err)
