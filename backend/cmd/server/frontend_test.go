@@ -154,6 +154,48 @@ func TestFrontendHandlerDoesNotSwallowBackendRoutes(t *testing.T) {
 	}
 }
 
+func TestFrontendHandlerRejectsHiddenDotPaths(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<html>app</html>"), 0o644); err != nil {
+		t.Fatalf("write index: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatalf("write .git/HEAD: %v", err)
+	}
+
+	for _, target := range []string{
+		"/.git/HEAD",
+		"/.git/config",
+		"/.aws/credentials",
+		"/.ssh/id_rsa",
+		"/.env",
+		"/admin/.env",
+		"/....//proc/self/environ",
+		"/@fs/..%252fproc/self/environ",
+		"/.well-known/security.txt",
+	} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		rr := httptest.NewRecorder()
+		frontendHandler(dir).ServeHTTP(rr, req)
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("%s status = %d, want 404", target, rr.Code)
+		}
+	}
+
+	// Regular SPA routes and assets remain unaffected.
+	for _, target := range []string{"/", "/admin/drives", "/video/p115-115-123"} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		rr := httptest.NewRecorder()
+		frontendHandler(dir).ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200", target, rr.Code)
+		}
+	}
+}
+
 func TestResolveFrontendDirFallsBackToParentDist(t *testing.T) {
 	workspace := t.TempDir()
 	backendDir := filepath.Join(workspace, "backend")

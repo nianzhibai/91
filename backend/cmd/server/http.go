@@ -495,6 +495,10 @@ func frontendHandler(dir string) http.HandlerFunc {
 		}
 
 		cleanPath := path.Clean("/" + r.URL.Path)
+		if hasHiddenPathSegment(r.URL.Path) || hasHiddenPathSegment(cleanPath) {
+			http.NotFound(w, r)
+			return
+		}
 		rel := strings.TrimPrefix(cleanPath, "/")
 		if rel != "" && rel != "." {
 			name := filepath.FromSlash(rel)
@@ -585,6 +589,15 @@ func isBackendRoute(p string) bool {
 		strings.HasPrefix(p, "/p/") ||
 		p == "/peer" ||
 		strings.HasPrefix(p, "/peer/")
+}
+
+func hasHiddenPathSegment(p string) bool {
+	for _, segment := range strings.Split(p, "/") {
+		if strings.HasPrefix(segment, ".") {
+			return true
+		}
+	}
+	return false
 }
 
 func parseBoolDefault(raw string, def bool) bool {
