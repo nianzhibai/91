@@ -85,3 +85,45 @@ test("createShortsTelemetry tags events with configured source when provided", (
     { videoId: "detail-v1", source: "detail", kind: "partial", watchMs: 4000, durationMs: 20000 },
   ]);
 });
+
+test("createShortsTelemetry invokes onFinalize immediately with an isolated event copy and tolerates observer errors", () => {
+  const finalized: ShortsWatchEventInput[] = [];
+  const sent: ShortsWatchEventInput[] = [];
+  const telemetry = createShortsTelemetry({
+    batchSize: 8,
+    flushIntervalMs: 0,
+    onFinalize: (event) => {
+      finalized.push(event);
+      (event as { videoId: string }).videoId = "mutated";
+      if (finalized.length === 1) {
+        throw new Error("observer error");
+      }
+    },
+    send: (events) => {
+      sent.push(...events);
+    },
+  });
+
+  // Stalled load never invokes onFinalize.
+  telemetry.activate("stalled-v", 10);
+  telemetry.activate("v-1", 10);
+  assert.equal(finalized.length, 0);
+
+  // Moving away from presented v-1 invokes onFinalize synchronously before any flush.
+  telemetry.markPresented();
+  telemetry.onTimeUpdate(0.2, 10, true);
+  telemetry.onTimeUpdate(2.5, 10, true);
+  telemetry.onTimeUpdate(4.5, 10, true);
+  telemetry.activate("v-2", 10);
+  assert.equal(finalized.length, 1);
+  assert.equal(sent.length, 0);
+
+  // finalizeCurrent also invokes onFinalize before send.
+  telemetry.markPresented();
+  telemetry.flush({ finalizeCurrent: true });
+  assert.equal(finalized.length, 2);
+  assert.deepEqual(sent, [
+    { videoId: "v-1", kind: "partial", watchMs: 4300, durationMs: 10000 },
+    { videoId: "v-2", kind: "skip", watchMs: 0, durationMs: 10000 },
+  ]);
+});

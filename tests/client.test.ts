@@ -242,3 +242,25 @@ test("frontend management sends one request per explicit action", async () => {
   ]);
   assert.deepEqual(Object.keys(client.frontend).sort(), ["activate", "install", "list", "updates", "upload"]);
 });
+
+test("setReaction supports direct 2-arg account calls and legacy 3-arg calls", async () => {
+  const calls: { url: string; method: string; body: unknown }[] = [];
+  const client = createClient({
+    baseURL: "https://api.example",
+    fetch: async (input, init) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ url: String(input), method: init?.method || "GET", body });
+      return Response.json({ reaction: body.reaction, likes: 1, dislikes: 0 });
+    },
+  });
+
+  await client.videos.setReaction("vid/1", "like");
+  await client.videos.setReaction("vid/1", "", "none");
+  await client.videos.setReaction("vid/1", "legacy-visit", "dislike");
+
+  assert.deepEqual(calls, [
+    { url: "https://api.example/api/video/vid%2F1/reaction", method: "PUT", body: { reaction: "like" } },
+    { url: "https://api.example/api/video/vid%2F1/reaction", method: "PUT", body: { reaction: "none" } },
+    { url: "https://api.example/api/video/vid%2F1/reaction", method: "PUT", body: { visitId: "legacy-visit", reaction: "dislike" } },
+  ]);
+});

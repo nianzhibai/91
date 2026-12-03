@@ -339,13 +339,27 @@ export function createVideoClient(http: Transport) {
 
   /**
    * Sets the authenticated account's reaction (`none` | `like` | `dislike`).
-   * Pass `""` for `visitId`; `visitId` is deprecated and ignored by the backend.
    */
-  async function setReaction(
+  function setReaction(
+    id: string,
+    reaction: VideoReaction
+  ): Promise<VideoReactionResult>;
+  /**
+   * @deprecated Pass `(id, reaction)` directly; `visitId` is ignored by the backend.
+   */
+  function setReaction(
     id: string,
     visitId: string,
     reaction: VideoReaction
+  ): Promise<VideoReactionResult>;
+  async function setReaction(
+    id: string,
+    visitIdOrReaction: string,
+    maybeReaction?: VideoReaction
   ): Promise<VideoReactionResult> {
+    const hasLegacyVisitId = maybeReaction !== undefined;
+    const visitId = hasLegacyVisitId ? visitIdOrReaction : "";
+    const reaction = (hasLegacyVisitId ? maybeReaction : visitIdOrReaction) as VideoReaction;
     const payload = visitId ? { visitId, reaction } : { reaction };
     const result = await post<VideoReactionResult>(
       `/api/video/${encodeURIComponent(id)}/reaction`,

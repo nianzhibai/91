@@ -52,6 +52,11 @@ export type ShortsTelemetryOptions = {
   send: ShortsTelemetrySender;
   /** Optional event origin ("shorts" by default on the server, or "detail" for the video detail page). */
   source?: ShortsWatchEventInput["source"];
+  /**
+   * Optional synchronous observer called when a watch session finalizes into a
+   * classified event, before batching or flushing over the network.
+   */
+  onFinalize?: (event: Readonly<ShortsWatchEventInput>) => void;
   batchSize?: number;
   flushIntervalMs?: number;
 };
@@ -119,6 +124,11 @@ export function createShortsTelemetry(options: ShortsTelemetryOptions) {
     if (options.source) event.source = options.source;
     if (durationMs > 0) event.durationMs = durationMs;
     if (loopCount > 0) event.loopCount = loopCount;
+    try {
+      options.onFinalize?.({ ...event });
+    } catch {
+      // Finalize observers must never drop telemetry or interrupt playback.
+    }
     queue.push(event);
     if (queue.length >= batchSize) {
       flush({ keepalive: false });

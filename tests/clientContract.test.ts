@@ -378,6 +378,7 @@ test("SDK runtime requests match OpenAPI operations in both directions", async (
   await videos.recordView("v1");
   await videos.setLike("v1", true);
   await videos.setLike("v1", false);
+  await videos.setReaction("v1", "like");
   await videos.setReaction("v1", "visit-1", "like");
   await videos.listTags();
   await videos.getShorts("", 0, 5, "recommend", {
