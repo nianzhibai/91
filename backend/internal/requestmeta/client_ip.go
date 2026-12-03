@@ -31,6 +31,24 @@ func ClientIP(r *http.Request) string {
 	return ""
 }
 
+// IsHTTPS reports whether the client reached the server over HTTPS, either via
+// direct TLS termination or through a local/private reverse proxy forwarding
+// X-Forwarded-Proto.
+func IsHTTPS(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	remote := parseRemoteIP(r.RemoteAddr)
+	if !remote.IsValid() || (!remote.IsLoopback() && !remote.IsPrivate()) {
+		return false
+	}
+	forwarded := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0])
+	return strings.EqualFold(forwarded, "https")
+}
+
 func parseRemoteIP(remoteAddr string) netip.Addr {
 	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
 	if err == nil {

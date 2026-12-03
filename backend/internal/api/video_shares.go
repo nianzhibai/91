@@ -20,6 +20,7 @@ import (
 	"github.com/nianzhibai/91/backend/internal/httpapi"
 	"github.com/nianzhibai/91/backend/internal/localpath"
 	"github.com/nianzhibai/91/backend/internal/mediaasset"
+	"github.com/nianzhibai/91/backend/internal/requestmeta"
 	"github.com/nianzhibai/91/backend/internal/subtitles"
 )
 
@@ -558,15 +559,7 @@ func setVideoShareSessionCookie(
 		Expires:  expiresAt,
 		MaxAge:   maxAge,
 		HttpOnly: true,
-		Secure:   requestUsesHTTPS(r),
+		Secure:   requestmeta.IsHTTPS(r),
 		SameSite: http.SameSiteLaxMode,
 	})
-}
-
-func requestUsesHTTPS(r *http.Request) bool {
-	if r.TLS != nil {
-		return true
-	}
-	forwarded := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0])
-	return strings.EqualFold(forwarded, "https")
 }

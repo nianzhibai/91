@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -580,6 +581,119 @@ func TestLoginUsesForwardedClientIPFromTrustedProxy(t *testing.T) {
 	}
 	if loopbackBanned {
 		t.Fatal("local proxy address was incorrectly persisted as banned")
+	}
+}
+
+func TestSessionCookieSetsSecureAdaptively(t *testing.T) {
+	tests := []struct {
+		name           string
+		remoteIP       string
+		directTLS      bool
+		forwardedProto string
+		wantSecure     bool
+	}{
+		{
+			name:           "https behind loopback reverse proxy",
+			remoteIP:       "127.0.0.1",
+			forwardedProto: "https",
+			wantSecure:     true,
+		},
+		{
+			name:           "https behind private docker proxy",
+			remoteIP:       "172.18.0.2",
+			forwardedProto: "https",
+			wantSecure:     true,
+		},
+		{
+			name:       "direct TLS",
+			remoteIP:   "198.51.100.20",
+			directTLS:  true,
+			wantSecure: true,
+		},
+		{
+			name:       "direct public http without proxy",
+			remoteIP:   "198.51.100.20",
+			wantSecure: false,
+		},
+		{
+			name:           "direct public http ignores spoofed forwarded proto",
+			remoteIP:       "198.51.100.20",
+			forwardedProto: "https",
+			wantSecure:     false,
+		},
+		{
+			name:       "lan http without proxy",
+			remoteIP:   "192.168.1.25",
+			wantSecure: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cat, err := catalog.Open(t.TempDir() + "/catalog.db")
+			if err != nil {
+				t.Fatalf("open catalog: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := cat.Close(); err != nil {
+					t.Fatalf("close catalog: %v", err)
+				}
+			})
+			createTestAdmin(t, cat)
+
+			now := time.Unix(1_700_000_000, 0)
+			authr := &Authenticator{
+				Catalog: cat,
+				Now:     func() time.Time { return now },
+			}
+
+			applyTransport := func(req *http.Request) {
+				req.RemoteAddr = tt.remoteIP + ":12345"
+				if tt.directTLS {
+					req.TLS = &tls.ConnectionState{}
+				}
+				if tt.forwardedProto != "" {
+					req.Header.Set("X-Forwarded-Proto", tt.forwardedProto)
+				}
+			}
+
+			loginReq := loginRequest(tt.remoteIP)
+			applyTransport(loginReq)
+			loginRes := httptest.NewRecorder()
+			role, err := authr.UserLogin(loginRes, loginReq, "admin", "secret")
+			if err != nil || role != "admin" {
+				t.Fatalf("UserLogin() = (%q, %v), want (admin, nil)", role, err)
+			}
+			loginCookie := responseCookie(t, loginRes, sessionCookie)
+			if loginCookie.Secure != tt.wantSecure || !loginCookie.HttpOnly || loginCookie.SameSite != http.SameSiteLaxMode {
+				t.Fatalf("login cookie = %+v, want Secure=%v HttpOnly=true SameSite=Lax", loginCookie, tt.wantSecure)
+			}
+
+			// Advance inside the renewal window and verify renewed cookie keeps Secure aligned.
+			now = now.Add(sessionTTL - sessionRenewBefore + time.Minute)
+			renewReq := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+			applyTransport(renewReq)
+			renewReq.AddCookie(&http.Cookie{Name: sessionCookie, Value: loginCookie.Value})
+			renewRes := httptest.NewRecorder()
+			ok, _, err := authr.ValidateRequest(renewRes, renewReq)
+			if err != nil || !ok {
+				t.Fatalf("ValidateRequest() = (%v, %v), want (true, nil)", ok, err)
+			}
+			renewCookie := responseCookie(t, renewRes, sessionCookie)
+			if renewCookie.Secure != tt.wantSecure || !renewCookie.HttpOnly || renewCookie.SameSite != http.SameSiteLaxMode {
+				t.Fatalf("renew cookie = %+v, want Secure=%v HttpOnly=true SameSite=Lax", renewCookie, tt.wantSecure)
+			}
+
+			logoutReq := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+			applyTransport(logoutReq)
+			logoutReq.AddCookie(&http.Cookie{Name: sessionCookie, Value: loginCookie.Value})
+			logoutRes := httptest.NewRecorder()
+			authr.Logout(logoutRes, logoutReq)
+			logoutCookie := responseCookie(t, logoutRes, sessionCookie)
+			if logoutCookie.Secure != tt.wantSecure || !logoutCookie.HttpOnly || logoutCookie.SameSite != http.SameSiteLaxMode || logoutCookie.MaxAge >= 0 {
+				t.Fatalf("logout cookie = %+v, want Secure=%v HttpOnly=true SameSite=Lax MaxAge<0", logoutCookie, tt.wantSecure)
+			}
+		})
 	}
 }
 

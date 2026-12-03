@@ -115,12 +115,7 @@ func (a *Authenticator) Logout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookie); err == nil {
 		_ = a.Catalog.DeleteSession(r.Context(), c.Value)
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:    sessionCookie,
-		Value:   "",
-		Path:    "/",
-		Expires: time.Unix(0, 0),
-	})
+	clearSessionCookie(w, r)
 }
 
 func (a *Authenticator) ValidateRequest(w http.ResponseWriter, r *http.Request) (bool, int64, error) {
@@ -148,7 +143,7 @@ func (a *Authenticator) validateSession(w http.ResponseWriter, r *http.Request, 
 		if err := a.Catalog.UpdateSessionExpires(r.Context(), token, expiresAt); err != nil {
 			return false, 0, err
 		}
-		setSessionCookie(w, token, expiresAt)
+		setSessionCookie(w, r, token, expiresAt)
 	}
 	return true, session.UserID, nil
 }
@@ -234,7 +229,7 @@ func (a *Authenticator) UserLogin(w http.ResponseWriter, r *http.Request, user, 
 		return "", nil
 	}
 
-	setSessionCookie(w, token, expiresAt)
+	setSessionCookie(w, r, token, expiresAt)
 	return u.Role, nil
 }
 
@@ -285,14 +280,28 @@ func writeAuthUnavailable(w http.ResponseWriter, r *http.Request, operation stri
 	httpapi.Error(w, "service temporarily unavailable", http.StatusServiceUnavailable)
 }
 
-func setSessionCookie(w http.ResponseWriter, token string, expiresAt time.Time) {
+func setSessionCookie(w http.ResponseWriter, r *http.Request, token string, expiresAt time.Time) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   requestmeta.IsHTTPS(r),
 		SameSite: http.SameSiteLaxMode,
 		Expires:  expiresAt,
+	})
+}
+
+func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   requestmeta.IsHTTPS(r),
+		SameSite: http.SameSiteLaxMode,
+		Expires:  time.Unix(0, 0),
+		MaxAge:   -1,
 	})
 }
 

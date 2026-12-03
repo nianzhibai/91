@@ -1,6 +1,7 @@
 package requestmeta
 
 import (
+	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -89,5 +90,93 @@ func TestClientIP(t *testing.T) {
 func TestClientIPHandlesNilRequest(t *testing.T) {
 	if got := ClientIP(nil); got != "" {
 		t.Fatalf("ClientIP(nil) = %q, want empty", got)
+	}
+}
+
+func TestIsHTTPS(t *testing.T) {
+	tests := []struct {
+		name           string
+		remoteAddr     string
+		directTLS      bool
+		forwardedProto string
+		want           bool
+	}{
+		{
+			name:       "direct TLS from public peer",
+			remoteAddr: "198.51.100.20:12345",
+			directTLS:  true,
+			want:       true,
+		},
+		{
+			name:           "loopback proxy forwards https",
+			remoteAddr:     "127.0.0.1:12345",
+			forwardedProto: "https",
+			want:           true,
+		},
+		{
+			name:           "ipv6 loopback proxy forwards https",
+			remoteAddr:     "[::1]:12345",
+			forwardedProto: "HTTPS",
+			want:           true,
+		},
+		{
+			name:           "private docker proxy forwards https",
+			remoteAddr:     "172.18.0.2:12345",
+			forwardedProto: "https",
+			want:           true,
+		},
+		{
+			name:           "multi-hop chain keeps client-facing https",
+			remoteAddr:     "127.0.0.1:12345",
+			forwardedProto: "https, http",
+			want:           true,
+		},
+		{
+			name:           "loopback proxy forwards http",
+			remoteAddr:     "127.0.0.1:12345",
+			forwardedProto: "http",
+			want:           false,
+		},
+		{
+			name:       "private lan http without forwarded header",
+			remoteAddr: "192.168.1.50:12345",
+			want:       false,
+		},
+		{
+			name:           "direct public peer ignores spoofed forwarded proto",
+			remoteAddr:     "198.51.100.20:12345",
+			forwardedProto: "https",
+			want:           false,
+		},
+		{
+			name:       "direct public http peer",
+			remoteAddr: "198.51.100.20:12345",
+			want:       false,
+		},
+		{
+			name:           "invalid peer ignores forwarded proto",
+			remoteAddr:     "not-an-address",
+			forwardedProto: "https",
+			want:           false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = tt.remoteAddr
+			if tt.directTLS {
+				req.TLS = &tls.ConnectionState{}
+			}
+			if tt.forwardedProto != "" {
+				req.Header.Set("X-Forwarded-Proto", tt.forwardedProto)
+			}
+			if got := IsHTTPS(req); got != tt.want {
+				t.Fatalf("IsHTTPS() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+	if IsHTTPS(nil) {
+		t.Fatal("IsHTTPS(nil) = true, want false")
 	}
 }
