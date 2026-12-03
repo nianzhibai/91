@@ -396,9 +396,9 @@ func (m *Manager) Watch(ctx context.Context) {
 		case <-ticker.C:
 			changed, err := m.Reload()
 			if err != nil {
-				applog.Warn(ctx, "external config reload rejected", err, "component", "config")
+				applog.Warn(ctx, "external config reload rejected", err, "component", applog.ComponentServer, "stage", "config")
 			} else if changed {
-				applog.Info(ctx, "external config change loaded; live fields applied", "component", "config")
+				applog.Info(ctx, "external config change loaded; live fields applied", "component", applog.ComponentServer, "stage", "config")
 			}
 		}
 	}

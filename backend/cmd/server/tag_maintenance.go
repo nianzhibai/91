@@ -79,7 +79,7 @@ func (a *App) runTagRetag(ctx context.Context) {
 		return
 	}
 	if err := a.ensureAllScriptCrawlerNameTags(ctx); err != nil {
-		applog.Warn(ctx, "ensure crawler name tags failed", err, "component", "tag-retag")
+		applog.Warn(ctx, "ensure crawler name tags failed", err, "component", applog.ComponentCatalog, "stage", "tags")
 	}
 	a.tagJobMu.Lock()
 	a.tagJobState.Processed = total

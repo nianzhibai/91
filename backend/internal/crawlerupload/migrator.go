@@ -602,7 +602,7 @@ func (m *Migrator) StartDrive(ctx context.Context, driveID string) (<-chan error
 	result, err := m.acceptDrive(ctx, driveID)
 	if err != nil {
 		m.finishRun()
-		applog.Error(ctx, "Crawler upload admission failed", err, "component", "crawlerupload", "driveId", driveID)
+		applog.Error(ctx, "Crawler upload admission failed", err, "component", applog.ComponentCrawler, "stage", "upload", "driveId", driveID)
 		return nil, false
 	}
 	done := make(chan error, 1)
@@ -791,7 +791,7 @@ func (m *Migrator) migrateOne(ctx context.Context, v *catalog.Video, plan migrat
 			if err := m.completeMigration(ctx, v, plan, *existing, uploadName, parent); err != nil {
 				return false, err
 			}
-			applog.Info(ctx, "Reconciled existing uploaded video", "component", "crawlerupload", "videoId", v.ID, "targetDriveId", plan.targetDriveID, "targetKind", pp.Kind(), "targetFileId", existing.FileID, "name", uploadName)
+			applog.Info(ctx, "Reconciled existing uploaded video", "component", applog.ComponentCrawler, "stage", "upload", "videoId", v.ID, "targetDriveId", plan.targetDriveID, "targetKind", pp.Kind(), "targetFileId", existing.FileID, "name", uploadName)
 			return true, nil
 		}
 	}
@@ -807,7 +807,7 @@ func (m *Migrator) migrateOne(ctx context.Context, v *catalog.Video, plan migrat
 		return false, err
 	}
 
-	applog.Info(ctx, "Migrated video to target drive", "component", "crawlerupload", "videoId", v.ID, "targetDriveId", plan.targetDriveID, "targetKind", pp.Kind(), "targetFileId", res.FileID, "name", uploadName)
+	applog.Info(ctx, "Migrated video to target drive", "component", applog.ComponentCrawler, "stage", "upload", "videoId", v.ID, "targetDriveId", plan.targetDriveID, "targetKind", pp.Kind(), "targetFileId", res.FileID, "name", uploadName)
 	return false, nil
 }
 
@@ -881,7 +881,7 @@ func (m *Migrator) bindToExistingTarget(ctx context.Context, v, target *catalog.
 	}
 	m.preserveCrawledThumbnail(ctx, plan.source, v)
 	CleanupLocal(plan.source, v.FileID)
-	applog.Info(ctx, "Bound video to existing target video", "component", "crawlerupload", "videoId", v.ID, "targetDriveId", plan.targetDriveID, "targetKind", plan.target.Kind(), "targetFileId", target.FileID, "duplicateVideoId", target.ID)
+	applog.Info(ctx, "Bound video to existing target video", "component", applog.ComponentCrawler, "stage", "upload", "videoId", v.ID, "targetDriveId", plan.targetDriveID, "targetKind", plan.target.Kind(), "targetFileId", target.FileID, "duplicateVideoId", target.ID)
 	return true, nil
 }
 
@@ -919,29 +919,29 @@ func (m *Migrator) preserveCrawledThumbnail(ctx context.Context, src LocalSource
 	thumbPath, ok := findCrawlerThumbPath(src, v.FileID)
 	if !ok {
 		if v.ThumbnailURL == "" {
-			applog.Warn(ctx, "Crawled thumbnail missing before migration cleanup", nil, "component", "crawlerupload", "videoId", v.ID)
+			applog.Warn(ctx, "Crawled thumbnail missing before migration cleanup", nil, "component", applog.ComponentCrawler, "stage", "upload", "videoId", v.ID)
 		}
 		return
 	}
 	if err := os.MkdirAll(commonDir, 0o755); err != nil {
-		applog.Warn(ctx, "Create common thumbnail directory failed", err, "component", "crawlerupload", "videoId", v.ID)
+		applog.Warn(ctx, "Create common thumbnail directory failed", err, "component", applog.ComponentCrawler, "stage", "upload", "videoId", v.ID)
 		return
 	}
 	dst := mediaasset.ThumbnailPathInDir(commonDir, v.ID)
 	if _, err := os.Stat(dst); err != nil {
 		if !os.IsNotExist(err) {
-			applog.Warn(ctx, "Stat common thumbnail failed", err, "component", "crawlerupload", "videoId", v.ID)
+			applog.Warn(ctx, "Stat common thumbnail failed", err, "component", applog.ComponentCrawler, "stage", "upload", "videoId", v.ID)
 			return
 		}
 		if err := mediaasset.NormalizeThumbnailJPEG(thumbPath, dst); err != nil {
-			applog.Warn(ctx, "Preserve crawled thumbnail failed", err, "component", "crawlerupload", "videoId", v.ID)
+			applog.Warn(ctx, "Preserve crawled thumbnail failed", err, "component", applog.ComponentCrawler, "stage", "upload", "videoId", v.ID)
 			return
 		}
 	}
 	if err := m.cfg.Catalog.UpdateVideoMeta(ctx, v.ID, catalog.VideoMetaPatch{
 		ThumbnailURL: catalog.GeneratedThumbnailURL(v.ID), ThumbnailSource: catalog.ThumbnailProvided,
 	}); err != nil {
-		applog.Warn(ctx, "Update crawled thumbnail URL failed", err, "component", "crawlerupload", "videoId", v.ID)
+		applog.Warn(ctx, "Update crawled thumbnail URL failed", err, "component", applog.ComponentCrawler, "stage", "upload", "videoId", v.ID)
 		return
 	}
 	v.ThumbnailURL, v.ThumbnailSource = catalog.GeneratedThumbnailURL(v.ID), catalog.ThumbnailProvided
@@ -971,7 +971,7 @@ func CleanupLocal(src LocalSource, fileID string) {
 	videoPath, err := src.VideoPath(fileID)
 	if err == nil {
 		if err := os.Remove(videoPath); err != nil && !os.IsNotExist(err) {
-			applog.Warn(context.Background(), "Remove local mp4 failed", err, "component", "crawlerupload", "fileId", fileID, "path", videoPath)
+			applog.Warn(context.Background(), "Remove local mp4 failed", err, "component", applog.ComponentCrawler, "stage", "upload", "fileId", fileID, "path", videoPath)
 		}
 	}
 	// thumb 文件名是 <sourceID>.<ext>；fileID 是 <sourceID>.<videoExt>，
@@ -1036,7 +1036,7 @@ func (m *Migrator) cleanupOldLocalVideos(ctx context.Context, plan migrationPlan
 			continue
 		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			applog.Warn(ctx, "Cleanup remove local video failed", err, "component", "crawlerupload", "path", path)
+			applog.Warn(ctx, "Cleanup remove local video failed", err, "component", applog.ComponentCrawler, "stage", "upload", "path", path)
 			continue
 		}
 		// thumb 一并删（best-effort）

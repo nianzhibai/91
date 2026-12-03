@@ -54,7 +54,8 @@ func (a *App) buildDuplicateMaintenancePlan(ctx context.Context, localDir string
 	for _, match := range plan.Matches {
 		if c := match.Signature; c != nil {
 			applog.Info(ctx, "signature duplicate matched",
-				"component", "dedupe-maintenance",
+				"component", applog.ComponentCatalog,
+				"stage", "dedupe",
 				"leftId", match.LeftID,
 				"rightId", match.RightID,
 				"matchedFrames", c.MatchedFrames,
@@ -112,7 +113,7 @@ func (a *App) applyDuplicateMaintenancePlan(ctx context.Context, localDir string
 	}
 	for _, action := range plan.Actions {
 		applog.Info(ctx, "duplicate merged",
-			"component", "dedupe-maintenance",
+			"component", applog.ComponentCatalog,
 			"stage", action.Stage,
 			"videoId", action.VideoID,
 			"canonicalVideoId", action.CanonicalVideoID,
@@ -179,7 +180,8 @@ func (a *App) mergeDuplicateReview(ctx context.Context, keepID, mergeID string) 
 	if err := a.cleanupPendingDuplicateAssetsLocked(ctx, localDir); err != nil {
 		// The merge is committed; maintenance retries the cleanup jobs.
 		applog.Warn(ctx, "asset cleanup after duplicate review merge failed", err,
-			"component", "duplicate-review",
+			"component", applog.ComponentCatalog,
+			"stage", "duplicate_review",
 			"videoId", mergeID,
 			"canonicalVideoId", keepID,
 		)

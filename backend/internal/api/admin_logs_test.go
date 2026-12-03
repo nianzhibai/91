@@ -62,6 +62,8 @@ func TestHandleLogsSupportsMultiFieldFiltersAndPagination(t *testing.T) {
 	})
 	appendAdminLog(t, store, applog.Record{Source: applog.SourceApp, Level: applog.LevelError, Component: "scan", DriveID: "d1", Message: "worker failed: latest"})
 
+	appendAdminLog(t, store, applog.Record{Source: applog.SourceApp, Level: applog.LevelError, Component: applog.ComponentMedia, DriveID: "d1", Message: "worker media failed"})
+
 	req := httptest.NewRequest(http.MethodGet, "/admin/api/logs?source=app&level=error&component=scan&driveId=d1&q=worker&limit=1", nil)
 	rr := httptest.NewRecorder()
 	(&AdminServer{Logs: store}).handleLogs(rr, req)
@@ -77,6 +79,21 @@ func TestHandleLogsSupportsMultiFieldFiltersAndPagination(t *testing.T) {
 	}
 	if !snap.HasMore || len(snap.Entries) != 1 || snap.Entries[0].Message != "worker failed: latest" || snap.NextBefore == 0 {
 		t.Fatalf("snapshot = %+v", snap)
+	}
+
+	// Filter by comma-separated components (including legacy alias mapping).
+	multiReq := httptest.NewRequest(http.MethodGet, "/admin/api/logs?source=app&level=error&component=scan,preview", nil)
+	multiRR := httptest.NewRecorder()
+	(&AdminServer{Logs: store}).handleLogs(multiRR, multiReq)
+	if multiRR.Code != http.StatusOK {
+		t.Fatalf("multi-component status = %d body=%s", multiRR.Code, multiRR.Body.String())
+	}
+	var multiSnap applog.Snapshot
+	if err := json.NewDecoder(multiRR.Body).Decode(&multiSnap); err != nil {
+		t.Fatal(err)
+	}
+	if len(multiSnap.Entries) != 3 {
+		t.Fatalf("multi-component entries = %d, want 3 (%+v)", len(multiSnap.Entries), multiSnap.Entries)
 	}
 
 	// Filter HTTP by status class and minDurationMs.
@@ -97,7 +114,8 @@ func TestHandleLogsSupportsMultiFieldFiltersAndPagination(t *testing.T) {
 
 func TestHandleLogsMetaAndClear(t *testing.T) {
 	store := newAdminLogsTestStore(t)
-	appendAdminLog(t, store, applog.Record{Level: applog.LevelInfo, Component: "preview", Message: "ready"})
+	appendAdminLog(t, store, applog.Record{Level: applog.LevelInfo, Component: applog.ComponentServer, Message: "started"})
+	appendAdminLog(t, store, applog.Record{Level: applog.LevelInfo, Component: applog.ComponentMedia, Message: "ready"})
 
 	metaRR := httptest.NewRecorder()
 	(&AdminServer{Logs: store}).handleLogsMeta(metaRR, httptest.NewRequest(http.MethodGet, "/admin/api/logs/meta", nil))
@@ -108,7 +126,8 @@ func TestHandleLogsMetaAndClear(t *testing.T) {
 	if err := json.NewDecoder(metaRR.Body).Decode(&meta); err != nil {
 		t.Fatal(err)
 	}
-	if meta.TotalCount != 1 || meta.Level != applog.LevelInfo || len(meta.Components) != 1 || meta.Components[0] != "preview" {
+	if meta.TotalCount != 2 || meta.Level != applog.LevelInfo || len(meta.Components) != 2 ||
+		meta.Components[0] != applog.ComponentMedia || meta.Components[1] != applog.ComponentServer {
 		t.Fatalf("meta = %+v", meta)
 	}
 

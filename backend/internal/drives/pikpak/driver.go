@@ -236,7 +236,7 @@ func (d *Driver) listWithRetry(ctx context.Context, dirID string) ([]file, error
 			return nil, err
 		}
 		applog.Warn(ctx, "list cooling down", err,
-			"component", "pikpak", "driveId", d.id, "dir", dirID, "cooldown", pikpakListCooldown, "attempt", attempt+1)
+			"component", applog.ComponentDrive, "provider", "pikpak", "driveId", d.id, "dir", dirID, "cooldown", pikpakListCooldown, "attempt", attempt+1)
 		if err := pikpakSleepContext(ctx, pikpakListCooldown); err != nil {
 			return nil, err
 		}

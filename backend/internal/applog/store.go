@@ -276,7 +276,65 @@ func initLogDatabase(db *sql.DB) error {
 	if _, err := db.Exec(storeSchemaSQL); err != nil {
 		return fmt.Errorf("apply log schema: %w", err)
 	}
+	if err := migrateLegacyComponents(db); err != nil {
+		return fmt.Errorf("migrate log components: %w", err)
+	}
 	return nil
+}
+
+// migrateLegacyComponents rewrites historical fine-grained component names in
+// existing SQLite databases onto their canonical domain component and rebuilds
+// the FTS5 index once when any rows changed.
+func migrateLegacyComponents(db *sql.DB) error {
+	rows, err := db.Query(`SELECT DISTINCT component FROM logs WHERE component != ''`)
+	if err != nil {
+		return err
+	}
+	var remaps [][2]string
+	for rows.Next() {
+		var raw string
+		if scanErr := rows.Scan(&raw); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		canonical := CanonicalComponent(raw)
+		if canonical != "" && canonical != raw {
+			remaps = append(remaps, [2]string{raw, canonical})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(remaps) == 0 {
+		return nil
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var updated int64
+	for _, pair := range remaps {
+		res, execErr := tx.Exec(`UPDATE logs SET component = ? WHERE component = ?`, pair[1], pair[0])
+		if execErr != nil {
+			return execErr
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			updated += n
+		}
+	}
+	if updated > 0 {
+		if _, err := tx.Exec(`INSERT INTO logs_fts(logs_fts) VALUES('rebuild')`); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) Directory() string {
@@ -814,6 +872,7 @@ func (s *Store) Meta(ctx context.Context) (Meta, error) {
 			components = append(components, comp)
 		}
 	}
+	SortComponents(components)
 	level := LevelInfo
 	if s.levelFunc != nil {
 		level = s.levelFunc()
@@ -864,9 +923,17 @@ func buildWhereClause(q Query) (string, []any) {
 		}
 		conds = append(conds, "level IN ("+strings.Join(placeholders, ",")+")")
 	}
-	if comp := strings.TrimSpace(q.Component); comp != "" {
+	components := NormalizeQueryComponents(q.Components)
+	if len(components) == 1 {
 		conds = append(conds, "component = ?")
-		args = append(args, comp)
+		args = append(args, components[0])
+	} else if len(components) > 1 {
+		placeholders := make([]string, len(components))
+		for i, comp := range components {
+			placeholders[i] = "?"
+			args = append(args, comp)
+		}
+		conds = append(conds, "component IN ("+strings.Join(placeholders, ",")+")")
 	}
 	if q.Method != "" {
 		conds = append(conds, "http_method = ?")

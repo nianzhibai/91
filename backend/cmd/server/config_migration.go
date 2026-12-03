@@ -41,10 +41,10 @@ func migrateApplicationConfig(ctx context.Context, cat *catalog.Catalog, manager
 		return fmt.Errorf("update configuration from template: %w", err)
 	}
 	if changed {
-		applog.Info(ctx, "updated config.yaml from release template, preserving existing settings", "component", "config")
+		applog.Info(ctx, "updated config.yaml from release template, preserving existing settings", "component", applog.ComponentServer, "stage", "config")
 	}
 	if legacyTelegram {
-		applog.Warn(ctx, "Telegram now connects without the Bot API service and was disabled; enter the API ID and API Hash in the admin panel, then enable it again", nil, "component", "config")
+		applog.Warn(ctx, "Telegram now connects without the Bot API service and was disabled; enter the API ID and API Hash in the admin panel, then enable it again", nil, "component", applog.ComponentServer, "stage", "config")
 	}
 	return nil
 }

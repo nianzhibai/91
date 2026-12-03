@@ -77,7 +77,7 @@ func (c *Importer) findSignatureDuplicate(ctx context.Context, left dedupe.Candi
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		applog.Warn(ctx, "signature extraction failed", err, "component", "scriptcrawler", "driveId", c.cfg.Driver.ID(), "videoId", left.ID, "stage", "dedupe")
+		applog.Warn(ctx, "signature extraction failed", err, "component", applog.ComponentCrawler, "driveId", c.cfg.Driver.ID(), "videoId", left.ID, "stage", "dedupe")
 		return nil, nil
 	}
 	for _, candidate := range candidates {

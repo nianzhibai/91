@@ -56,7 +56,7 @@ func (j *Job) Run(ctx context.Context, v *catalog.Video) generation.StepOutcome 
 	if v == nil || v.Hidden || dedupe.IsCurrentFingerprint(v.SampledSHA256) {
 		return generation.StepSettled
 	}
-	ctx = applog.WithFields(applog.NewTask(ctx, "fingerprint", j.Drive.ID()), applog.Fields{VideoID: v.ID, FileID: v.FileID})
+	ctx = applog.WithFields(applog.NewTask(ctx, applog.ComponentMedia, j.Drive.ID()), applog.Fields{VideoID: v.ID, FileID: v.FileID, Stage: "fingerprint"})
 	sum, err := Compute(ctx, j.Drive, v, j.Config, j.http)
 	if ctx.Err() != nil {
 		return generation.StepPaused

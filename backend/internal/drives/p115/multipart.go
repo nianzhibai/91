@@ -341,7 +341,7 @@ func uploadP115PartWithNoProgressTimeout(
 		retryDelay := time.Duration(attempt) * time.Second
 		if errors.Is(err, errP115MultipartPartNoProgress) {
 			applog.Warn(ctx, "multipart part made no progress; canceled connection and retrying", err,
-				"component", "p115",
+				"component", applog.ComponentDrive, "provider", "p115",
 				"stage", "upload",
 				"part", chunk.number,
 				"totalParts", totalParts,

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { createClient } from "../sdk/src/index";
+import { ADMIN_LOG_COMPONENTS, createClient } from "../sdk/src/index";
 
 type Parameter = {
   name: string;
@@ -409,7 +409,8 @@ test("SDK runtime requests match OpenAPI operations in both directions", async (
 
   // Admin: system & users
   await admin.checkUpdate();
-  await admin.listLogs();
+  await admin.listLogs({ component: ["scan", "media"] });
+  assert.equal(admin.logQueryParams({ component: ["scan", "media"] }).get("component"), "scan,media");
   await admin.getLogsMeta();
   recorded.push({ method: "GET", pathname: new URL(admin.logStreamURL()).pathname });
   await admin.downloadLogs({ format: "jsonl" });
@@ -588,4 +589,20 @@ test("SDK runtime requests match OpenAPI operations in both directions", async (
     assert.ok(operationKeys.has(key), `Stale exclusion not in OpenAPI: ${key}`);
     assert.ok(!matchedKeys.has(key), `Exclusion is actually covered by SDK and should be removed: ${key}`);
   }
+});
+
+test("ADMIN_LOG_COMPONENTS stays synced with backend/internal/applog/component.go", () => {
+  const goSource = readFileSync(new URL("../backend/internal/applog/component.go", import.meta.url), "utf8");
+  const constValues = new Map<string, string>();
+  for (const match of goSource.matchAll(/^\s*(Component\w+)\s*=\s*"([^"]+)"/gm)) {
+    constValues.set(match[1], match[2]);
+  }
+  const listMatch = goSource.match(/var CanonicalComponents = \[\]string\{([\s\S]*?)\}/);
+  assert.ok(listMatch, "CanonicalComponents slice not found in backend/internal/applog/component.go");
+  const backendComponents = [...listMatch[1].matchAll(/\b(Component\w+)\b/g)].map(([, name]) => {
+    const value = constValues.get(name);
+    assert.ok(value, `Missing constant definition for ${name}`);
+    return value;
+  });
+  assert.deepEqual([...ADMIN_LOG_COMPONENTS], backendComponents);
 });

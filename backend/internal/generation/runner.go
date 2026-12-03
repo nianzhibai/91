@@ -527,7 +527,7 @@ func (r *Runner) drain(ctx context.Context, l *lane) {
 		ids, err := l.list(ctx, previews, time.Now())
 		if err != nil {
 			if ctx.Err() == nil {
-				applog.Error(ctx, "List due generation work failed", err, "component", "generation", "driveId", r.cfg.DriveID, "lane", l.name)
+				applog.Error(ctx, "List due generation work failed", err, "component", applog.ComponentMedia, "driveId", r.cfg.DriveID, "lane", l.name)
 			}
 			return
 		}
@@ -660,7 +660,7 @@ func (r *Runner) runVideo(ctx, jobCtx context.Context, l *lane, j *job) videoOut
 		return videoStopped
 	}
 	if err != nil {
-		applog.Error(jobCtx, "Read generation work failed", err, "component", "generation", "driveId", r.cfg.DriveID, "videoId", j.id, "lane", l.name)
+		applog.Error(jobCtx, "Read generation work failed", err, "component", applog.ComponentMedia, "driveId", r.cfg.DriveID, "videoId", j.id, "lane", l.name)
 		return videoUnreadable
 	}
 	if outcome != StepPaused {
@@ -738,11 +738,11 @@ func (r *Runner) settle(ctx context.Context, l *lane, id string, previews bool) 
 	}
 	until := time.Now().Add(r.cfg.RetryDelay)
 	if err := r.cfg.Store.DeferGeneration(ctx, id, until); err != nil {
-		applog.Error(ctx, "Defer unsettled generation work failed", err, "component", "generation", "driveId", r.cfg.DriveID, "videoId", id)
+		applog.Error(ctx, "Defer unsettled generation work failed", err, "component", applog.ComponentMedia, "driveId", r.cfg.DriveID, "videoId", id)
 		return
 	}
 	applog.Warn(ctx, "Generation work unsettled; deferred", nil,
-		"component", "generation", "driveId", r.cfg.DriveID, "videoId", id, "lane", l.name,
+		"component", applog.ComponentMedia, "driveId", r.cfg.DriveID, "videoId", id, "lane", l.name,
 		"steps", fmt.Sprintf("%+v", steps), "until", until.Format(time.RFC3339))
 }
 

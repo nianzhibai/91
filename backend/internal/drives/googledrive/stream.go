@@ -26,7 +26,7 @@ func (d *Driver) RequestStream(req *http.Request) (*http.Response, error) {
 	resp, err := d.requestStream(req)
 	if wait, limited := drives.RateLimitRetryAfter(err); limited {
 		until := d.pauseLinkCooldown(wait)
-		applog.Warn(req.Context(), "media stream cooling down", err, "component", "googledrive", "driveId", d.id, "until", until.Format(time.RFC3339))
+		applog.Warn(req.Context(), "media stream cooling down", err, "component", applog.ComponentDrive, "provider", "googledrive", "driveId", d.id, "until", until.Format(time.RFC3339))
 	}
 	return resp, err
 }

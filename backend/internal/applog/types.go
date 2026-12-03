@@ -183,7 +183,7 @@ type Query struct {
 	To            time.Time
 	Source        Source
 	Levels        []Level
-	Component     string
+	Components    []string
 	Method        Method
 	StatusMin     int
 	StatusMax     int
@@ -240,7 +240,9 @@ func (r Record) Matches(q Query) bool {
 	if len(q.Levels) > 0 && !slices.Contains(q.Levels, r.Level) {
 		return false
 	}
-	if q.Component != "" && !strings.EqualFold(r.Component, q.Component) {
+	if len(q.Components) > 0 && !slices.ContainsFunc(q.Components, func(comp string) bool {
+		return strings.EqualFold(r.Component, comp)
+	}) {
 		return false
 	}
 	if q.RequestID != "" && r.RequestID != q.RequestID {

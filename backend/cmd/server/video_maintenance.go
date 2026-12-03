@@ -34,7 +34,7 @@ func (a *App) cleanupDuplicateVideoAssets(ctx context.Context) error {
 		localDir = strings.TrimSpace(a.cfg.Storage.LocalPreviewDir)
 	}
 	if err := a.cleanupPendingDuplicateAssets(ctx, localDir); err != nil {
-		applog.Warn(ctx, "retry pending duplicate asset cleanup failed", err, "component", "dedupe-maintenance")
+		applog.Warn(ctx, "retry pending duplicate asset cleanup failed", err, "component", applog.ComponentCatalog, "stage", "dedupe")
 	}
 	// Matching only compares stored signatures, so every channel runs even
 	// while previews are disabled.
@@ -51,7 +51,7 @@ func (a *App) cleanupDuplicateVideoAssets(ctx context.Context) error {
 		}
 		stats = duplicateVideoMaintenanceStats{VideosScanned: len(videos)}
 		if len(videos) == 0 {
-			applog.Info(ctx, "no videos to maintain", "component", "dedupe-maintenance")
+			applog.Info(ctx, "no videos to maintain", "component", applog.ComponentCatalog, "stage", "dedupe")
 			return nil
 		}
 
@@ -66,7 +66,8 @@ func (a *App) cleanupDuplicateVideoAssets(ctx context.Context) error {
 			return err
 		}
 		applog.Warn(ctx, "duplicate maintenance plan changed before commit; rebuilding", err,
-			"component", "dedupe-maintenance",
+			"component", applog.ComponentCatalog,
+			"stage", "dedupe",
 			"attempt", attempt+1,
 			"maxAttempts", maxPlanAttempts,
 		)
@@ -83,7 +84,8 @@ func (a *App) cleanupDuplicateVideoAssets(ctx context.Context) error {
 	stats.SignatureReviews = len(plan.Reviews)
 
 	applog.Info(ctx, "duplicate maintenance completed",
-		"component", "dedupe-maintenance",
+		"component", applog.ComponentCatalog,
+		"stage", "dedupe",
 		"videos", stats.VideosScanned,
 		"exactGroups", stats.ExactGroups,
 		"exactDeleted", stats.ExactDeleted,
@@ -94,7 +96,7 @@ func (a *App) cleanupDuplicateVideoAssets(ctx context.Context) error {
 		"signatureReviews", stats.SignatureReviews,
 	)
 	if err := a.renewStaleMedia(ctx); err != nil && ctx.Err() == nil {
-		applog.Warn(ctx, "renew stale media failed", err, "component", "dedupe-maintenance")
+		applog.Warn(ctx, "renew stale media failed", err, "component", applog.ComponentCatalog, "stage", "dedupe")
 	}
 	return nil
 }
@@ -124,7 +126,7 @@ func (a *App) renewStaleMedia(ctx context.Context) error {
 		}
 	}
 	if len(videos) > 0 {
-		applog.Info(ctx, "queued media renewals", "component", "dedupe-maintenance", "count", len(videos))
+		applog.Info(ctx, "queued media renewals", "component", applog.ComponentCatalog, "stage", "dedupe", "count", len(videos))
 	}
 	return nil
 }

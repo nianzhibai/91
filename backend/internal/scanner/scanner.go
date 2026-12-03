@@ -47,9 +47,9 @@ type Scanner struct {
 	// ProgressInterval controls heartbeat logging. Zero uses the default; a
 	// negative duration disables heartbeat logs.
 	ProgressInterval time.Duration
-	// LogPrefix identifies an application-owned reuse of discovery. Empty uses
-	// "scanner"; skip-policy legacy discovery uses "skip-cleanup".
-	LogPrefix string
+	// StagePrefix optionally prefixes the log `stage` when discovery is reused
+	// outside a normal scan (for example, "skip_cleanup").
+	StagePrefix string
 }
 
 const defaultScanProgressInterval = 30 * time.Second
@@ -173,9 +173,9 @@ func (s *Scanner) progressReporter(ctx context.Context, stats *Stats) progressFu
 			currentDir = "(root)"
 		}
 		applog.Info(ctx, "Scan progress",
-			"component", s.logPrefix(),
+			"component", applog.ComponentScan,
 			"driveId", driveID,
-			"stage", phase,
+			"stage", s.logStage(phase),
 			"scanned", stats.Scanned,
 			"added", stats.Added,
 			"errors", stats.Errors,
@@ -186,13 +186,16 @@ func (s *Scanner) progressReporter(ctx context.Context, stats *Stats) progressFu
 	}
 }
 
-func (s *Scanner) logPrefix() string {
+func (s *Scanner) logStage(stage string) string {
 	if s != nil {
-		if prefix := strings.TrimSpace(s.LogPrefix); prefix != "" {
-			return prefix
+		if prefix := strings.TrimSpace(s.StagePrefix); prefix != "" {
+			if stage == "" {
+				return prefix
+			}
+			return prefix + ":" + stage
 		}
 	}
-	return "scanner"
+	return stage
 }
 
 func validateScanner(s *Scanner) error {

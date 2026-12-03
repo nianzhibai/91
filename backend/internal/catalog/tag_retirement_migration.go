@@ -146,7 +146,7 @@ DELETE FROM settings WHERE key IN (
 		return err
 	}
 	if removedAssignments > 0 || removedTags > 0 {
-		applog.Info(ctx, "removed retired automatic tagging artifacts", "component", "catalog", "stage", "migrate", "assignments", removedAssignments, "tags", removedTags)
+		applog.Info(ctx, "removed retired automatic tagging artifacts", "component", applog.ComponentCatalog, "stage", "migrate", "assignments", removedAssignments, "tags", removedTags)
 		if removedTags > 0 {
 			if err := c.bumpTagRulesVersion(ctx); err != nil {
 				return err

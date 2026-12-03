@@ -46,7 +46,7 @@ func recordFields(r applog.Record) applog.Fields {
 func TestGenerateLogsDegradationAsWarningWithTaskContext(t *testing.T) {
 	store, _ := capturePreviewLogs(t)
 	gen := newTeaserStubGenerator(t, 2)
-	fields := applog.Fields{Component: "preview", TaskID: "degraded-task", DriveID: "drive-1", VideoID: "video-1", FileID: "file-1"}
+	fields := applog.Fields{Component: applog.ComponentMedia, TaskID: "degraded-task", DriveID: "drive-1", VideoID: "video-1", FileID: "file-1"}
 	ctx := applog.WithFields(context.Background(), fields)
 	_, err := gen.generatePath(ctx, &drives.StreamLink{URL: filepath.Join(t.TempDir(), "source.mp4")}, 204)
 	if err != nil {
@@ -104,7 +104,7 @@ func TestMediaJobLogsFinalOutcomeAtItsOwnLevel(t *testing.T) {
 			}
 			entry := snapshot.Entries[0]
 			if entry.Level != tc.level || !strings.Contains(entry.Message, tc.message) ||
-				entry.Component != "preview" || entry.DriveID != video.DriveID || entry.VideoID != video.ID || entry.TaskID == "" {
+				entry.Component != applog.ComponentMedia || entry.DriveID != video.DriveID || entry.VideoID != video.ID || entry.TaskID == "" {
 				t.Fatalf("final outcome = %+v", entry)
 			}
 			if tc.cause != nil && !strings.Contains(entry.Error, "context deadline exceeded") {

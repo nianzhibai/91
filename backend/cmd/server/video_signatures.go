@@ -12,6 +12,6 @@ import (
 // matching kept before signatures were stored in the catalog.
 func removeRetiredFrameSignatureCache(previewDir string) {
 	if err := os.RemoveAll(filepath.Join(previewDir, "framesigs")); err != nil {
-		applog.Warn(context.Background(), "remove retired frame signature cache failed", err, "component", "startup")
+		applog.Warn(context.Background(), "remove retired frame signature cache failed", err, "component", applog.ComponentServer, "stage", "startup")
 	}
 }

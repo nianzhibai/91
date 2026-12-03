@@ -106,7 +106,7 @@ func (h *Hardware) SetEnabled(ctx context.Context, enabled bool) {
 		if !status.Available {
 			// An unavailable GPU in a restored or externally edited config must
 			// not prevent the website from starting or generating assets.
-			applog.Warn(ctx, "GPU unavailable, using CPU", nil, "component", "media", "reason", status.Reason)
+			applog.Warn(ctx, "GPU unavailable, using CPU", nil, "component", applog.ComponentMedia, "stage", "hardware", "reason", status.Reason)
 		}
 	}
 	h.mu.Lock()
@@ -302,7 +302,7 @@ func (g *Generator) fallbackToCPU(ctx context.Context, err error) bool {
 	if ctx.Err() != nil || g.hardware == nil || !hardwareFailure(err) {
 		return false
 	}
-	applog.Warn(ctx, "GPU failed; retrying asset with CPU", err, "component", "media", "backend", g.hardware.kind)
+	applog.Warn(ctx, "GPU failed; retrying asset with CPU", err, "component", applog.ComponentMedia, "stage", "hardware", "backend", g.hardware.kind)
 	if h := g.cfg.Hardware; h != nil {
 		h.mu.Lock()
 		h.fallbackCount++

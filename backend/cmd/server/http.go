@@ -414,7 +414,7 @@ func mountFrontend(r chi.Router, manager *frontend.Manager) error {
 		if err != nil {
 			return err
 		}
-		slog.Info("serving bundled frontend", "component", "frontend", "dir", site)
+		slog.Info("serving bundled frontend", "component", applog.ComponentServer, "stage", "frontend", "dir", site)
 		dir = site
 	}
 	if manager != nil {

@@ -250,7 +250,7 @@ func pikpakUploadRetryDelay(attempt int) time.Duration {
 
 func (d *Driver) logUploadRetry(ctx context.Context, name string, attempt int, err error) {
 	applog.Warn(ctx, "upload retry", err,
-		"component", "pikpak", "driveId", d.id, "stage", "upload", "name", name, "nextAttempt", attempt+1, "maxAttempts", pikpakUploadMaxAttempts)
+		"component", applog.ComponentDrive, "provider", "pikpak", "driveId", d.id, "stage", "upload", "name", name, "nextAttempt", attempt+1, "maxAttempts", pikpakUploadMaxAttempts)
 }
 
 func isRetryablePikPakUploadError(err error) bool {

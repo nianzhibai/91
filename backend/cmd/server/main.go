@@ -114,7 +114,7 @@ func main() {
 	}
 	defer func() {
 		if closeErr := assetLease.Close(); closeErr != nil {
-			applog.Warn(context.Background(), "release generated asset directory lease failed", closeErr, "component", "server")
+			applog.Warn(context.Background(), "release generated asset directory lease failed", closeErr, "component", applog.ComponentServer)
 		}
 	}()
 	removeRetiredFrameSignatureCache(cfg.Storage.LocalPreviewDir)
@@ -169,31 +169,34 @@ func main() {
 	legacyCrawlerStats, err := app.cleanupLegacyDeletedCrawlers(ctx)
 	if err != nil {
 		applog.Warn(ctx, "legacy deleted crawler cleanup incomplete", err,
-			"component", "scriptcrawler-maintenance",
+			"component", applog.ComponentCrawler,
+			"stage", "maintenance",
 			"removedCrawlers", legacyCrawlerStats.RemovedCrawlers,
 			"removedVideos", legacyCrawlerStats.RemovedVideos,
 		)
 	} else if legacyCrawlerStats.RemovedCrawlers > 0 {
 		applog.Info(ctx, "removed legacy deleted crawlers",
-			"component", "scriptcrawler-maintenance",
+			"component", applog.ComponentCrawler,
+			"stage", "maintenance",
 			"removedCrawlers", legacyCrawlerStats.RemovedCrawlers,
 			"removedVideos", legacyCrawlerStats.RemovedVideos,
 		)
 	}
 	app.loadTheme(ctx)
 	if orphans, err := app.cat.ListVideosWithMissingDrive(ctx); err != nil {
-		applog.Warn(ctx, "inspect orphan drive videos failed", err, "component", "catalog-maintenance")
+		applog.Warn(ctx, "inspect orphan drive videos failed", err, "component", applog.ComponentCatalog, "stage", "maintenance")
 	} else if len(orphans) > 0 {
 		applog.Info(ctx, "preserved videos with missing drive metadata; assets are removed only by an explicit drive deletion",
-			"component", "catalog-maintenance",
+			"component", applog.ComponentCatalog,
+			"stage", "maintenance",
 			"count", len(orphans),
 		)
 	}
 	if err := app.attachLocalUpload(ctx); err != nil {
-		applog.Error(ctx, "attach local upload failed", err, "component", "local-upload")
+		applog.Error(ctx, "attach local upload failed", err, "component", applog.ComponentUpload, "stage", "local")
 	}
 	if err := app.cleanupTelegramUploadSources(ctx); err != nil {
-		applog.Warn(ctx, "telegram upload startup source cleanup failed", err, "component", "telegram-upload")
+		applog.Warn(ctx, "telegram upload startup source cleanup failed", err, "component", applog.ComponentTelegram, "stage", "cleanup")
 	}
 	go app.runDeletedVideoAssetCleanup(ctx)
 
@@ -264,7 +267,7 @@ func main() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer shutdownCancel()
 		if err := backupTransferManager.Shutdown(shutdownCtx); err != nil {
-			applog.Warn(shutdownCtx, "backup transfer shutdown failed", err, "component", "backup-transfer")
+			applog.Warn(shutdownCtx, "backup transfer shutdown failed", err, "component", applog.ComponentBackup, "stage", "transfer")
 		}
 	}()
 
@@ -468,7 +471,7 @@ func main() {
 		exitFatal("listen failed", err, "addr", cfg.Server.Listen)
 	}
 	go func() {
-		applog.Info(ctx, "91 backend listening on "+cfg.Server.Listen, "component", "server", "addr", cfg.Server.Listen)
+		applog.Info(ctx, "91 backend listening on "+cfg.Server.Listen, "component", applog.ComponentServer, "addr", cfg.Server.Listen)
 		if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {
 			exitFatal("server error", err, "addr", cfg.Server.Listen)
 		}
@@ -487,7 +490,7 @@ func main() {
 		restoreRestart = true
 	}
 	signal.Stop(sigs)
-	applog.Info(context.Background(), "shutting down", "component", "server")
+	applog.Info(context.Background(), "shutting down", "component", applog.ComponentServer)
 	cancel()
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutCancel()
@@ -495,14 +498,15 @@ func main() {
 	remoteShutCtx, remoteShutCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer remoteShutCancel()
 	if err := remoteUploader.Shutdown(remoteShutCtx); err != nil {
-		applog.Warn(remoteShutCtx, "remote upload shutdown failed", err, "component", "remote-upload")
+		applog.Warn(remoteShutCtx, "remote upload shutdown failed", err, "component", applog.ComponentUpload, "stage", "shutdown")
 	}
 	if restoreRestart {
 		// Keep the restore maintenance barrier held until process exit. Releasing
 		// it here would let canceled background workers write after the target
 		// snapshot that is about to replace the live database.
 		applog.Info(context.Background(), "pending restore staged; exiting with restart code",
-			"component", "restore",
+			"component", applog.ComponentBackup,
+			"stage", "restore",
 			"exitCode", backup.RestartExitCode,
 		)
 		os.Exit(backup.RestartExitCode)
@@ -511,7 +515,7 @@ func main() {
 }
 
 func exitFatal(msg string, err error, args ...any) {
-	attrs := append([]any{"component", "server"}, args...)
+	attrs := append([]any{"component", applog.ComponentServer}, args...)
 	applog.Error(context.Background(), msg, err, attrs...)
 	os.Exit(1)
 }
@@ -536,10 +540,11 @@ func openRuntimeLogs(cfg config.Logging) *applog.Runtime {
 	})
 	rt.InstallDefault()
 	if storeErr != nil {
-		applog.Warn(context.Background(), "durable runtime log store unavailable; falling back to console only", storeErr, "component", "logging", "dir", cfg.Directory)
+		applog.Warn(context.Background(), "durable runtime log store unavailable; falling back to console only", storeErr, "component", applog.ComponentServer, "stage", "logging", "dir", cfg.Directory)
 	} else if rt.Store() != nil {
 		applog.Info(context.Background(), "runtime log store enabled",
-			"component", "logging",
+			"component", applog.ComponentServer,
+			"stage", "logging",
 			"db", rt.Store().DBPath(),
 			"level", string(level),
 			"consoleFormat", string(format),
@@ -582,7 +587,7 @@ func openApplicationCatalog(storage config.Storage) (*catalog.Catalog, error) {
 		return nil, fmt.Errorf("convert managed file references: %w", err)
 	}
 	if changed > 0 {
-		applog.Info(context.Background(), "converted catalog records to portable file references", "component", "storage", "count", changed)
+		applog.Info(context.Background(), "converted catalog records to portable file references", "component", applog.ComponentCatalog, "stage", "storage", "count", changed)
 	}
 	return cat, nil
 }

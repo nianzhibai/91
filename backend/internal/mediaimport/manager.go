@@ -296,7 +296,7 @@ func (m *Manager) run() {
 		}
 		retryDelay := 30 * time.Second
 		if !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, context.Canceled) {
-			applog.Error(m.runCtx, "Remote upload queue lookup failed", err, "component", "remote-upload", "stage", "queue")
+			applog.Error(m.runCtx, "Remote upload queue lookup failed", err, "component", applog.ComponentUpload, "stage", "queue")
 			retryDelay = time.Second
 		}
 		retryTimer := time.NewTimer(retryDelay)
@@ -319,7 +319,7 @@ func (m *Manager) run() {
 }
 
 func (m *Manager) process(job *catalog.RemoteUploadJob) {
-	jobCtx, cancel := context.WithCancel(applog.WithFields(m.runCtx, applog.Fields{Component: "remote-upload", TaskID: job.ID}))
+	jobCtx, cancel := context.WithCancel(applog.WithFields(m.runCtx, applog.Fields{Component: applog.ComponentUpload, TaskID: job.ID}))
 	m.currentMu.Lock()
 	m.currentID = job.ID
 	m.currentCancel = cancel
@@ -865,7 +865,7 @@ func (m *Manager) discardTelegram(ctx context.Context, job *catalog.RemoteUpload
 	defer persistence.RUnlock()
 	err := m.telegramSource.Discard(ctx, job)
 	if err != nil {
-		applog.Error(ctx, "TG 视频清理失败，将在后续维护中重试", err, "component", "telegram", "stage", "cleanup")
+		applog.Error(ctx, "TG 视频清理失败，将在后续维护中重试", err, "component", applog.ComponentTelegram, "stage", "cleanup")
 	}
 	return err
 }
@@ -888,7 +888,7 @@ func (m *Manager) cleanupAbandonedTelegram(ctx context.Context) error {
 			continue
 		}
 		if err := m.telegramSource.Discard(ctx, &catalog.RemoteUploadJob{ID: file.JobID, SourceKind: "telegram"}); err != nil {
-			applog.Error(ctx, "TG 视频清理失败，将在后续维护中重试", err, "component", "telegram", "stage", "cleanup")
+			applog.Error(ctx, "TG 视频清理失败，将在后续维护中重试", err, "component", applog.ComponentTelegram, "stage", "cleanup")
 		}
 	}
 	return nil

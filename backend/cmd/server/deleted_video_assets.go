@@ -20,7 +20,7 @@ func (a *App) runDeletedVideoAssetCleanup(ctx context.Context) {
 	defer ticker.Stop()
 	for {
 		if err := a.cleanupExpiredDeletedVideoAssets(ctx, time.Now()); err != nil && ctx.Err() == nil {
-			applog.Warn(ctx, "deleted video asset cleanup failed", err, "component", "deleted-video-assets")
+			applog.Warn(ctx, "deleted video asset cleanup failed", err, "component", applog.ComponentCatalog, "stage", "cleanup")
 		}
 		select {
 		case <-ctx.Done():

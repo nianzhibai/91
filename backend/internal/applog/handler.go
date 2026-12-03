@@ -450,7 +450,7 @@ func normalizeRecord(rec Record) Record {
 	rec.Message = strings.Clone(truncateUTF8(strings.TrimSpace(rec.Message), maxMessageBytes))
 	rec.Error = strings.Clone(truncateUTF8(strings.TrimSpace(rec.Error), maxErrorBytes))
 	rec.Stack = strings.Clone(truncateUTF8(rec.Stack, maxStackBytes))
-	rec.Component = strings.Clone(truncateUTF8(strings.TrimSpace(rec.Component), maxShortBytes))
+	rec.Component = CanonicalComponent(strings.Clone(truncateUTF8(strings.TrimSpace(rec.Component), maxShortBytes)))
 	rec.RequestID = strings.Clone(truncateUTF8(strings.TrimSpace(rec.RequestID), maxIDBytes))
 	rec.TaskID = strings.Clone(truncateUTF8(strings.TrimSpace(rec.TaskID), maxIDBytes))
 	rec.DriveID = strings.Clone(truncateUTF8(strings.TrimSpace(rec.DriveID), maxPathBytes))
@@ -521,7 +521,8 @@ func LogHTTP(ctx context.Context, level Level, httpRec HTTPRecord, msg string) {
 // LogPanic emits a single error record containing the recovered panic and stack trace.
 func LogPanic(ctx context.Context, httpRec *HTTPRecord, value any, stack []byte) {
 	attrs := []slog.Attr{
-		slog.String("component", "http"),
+		slog.String("component", ComponentAPI),
+		slog.String("stage", "panic"),
 		slog.String("stack", string(stack)),
 	}
 	if httpRec != nil {

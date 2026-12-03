@@ -165,7 +165,7 @@ func (d *Driver) UploadAndReportSha1(ctx context.Context, parentID, name string,
 			return UploadResult{}, err
 		}
 		applog.Warn(ctx, "upload retry", err,
-			"component", "p115", "driveId", d.id, "stage", "upload", "name", name, "nextAttempt", attempt+1, "maxAttempts", p115UploadMaxAttempts)
+			"component", applog.ComponentDrive, "provider", "p115", "driveId", d.id, "stage", "upload", "name", name, "nextAttempt", attempt+1, "maxAttempts", p115UploadMaxAttempts)
 		if err := sleepContext(ctx, time.Duration(attempt)*time.Second); err != nil {
 			return UploadResult{}, err
 		}
@@ -313,7 +313,7 @@ func (d *Driver) p115UploadAppVersionFor(ctx context.Context) (string, error) {
 			err = errors.New("empty version response")
 		}
 		applog.Warn(ctx, "upload app version lookup failed; using fallback", err,
-			"component", "p115", "driveId", d.id, "stage", "upload", "fallback", version)
+			"component", applog.ComponentDrive, "provider", "p115", "driveId", d.id, "stage", "upload", "fallback", version)
 	}
 	d.uploadAppVersion = version
 	d.uploadAppVersionResolved = true

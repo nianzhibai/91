@@ -276,7 +276,7 @@ func writeAuthUnavailable(w http.ResponseWriter, r *http.Request, operation stri
 	if r.Context().Err() != nil {
 		return
 	}
-	applog.Error(r.Context(), "auth unavailable", err, "component", "auth", "operation", operation, "method", r.Method, "path", r.URL.Path)
+	applog.Error(r.Context(), "auth unavailable", err, "component", applog.ComponentAPI, "stage", "auth", "operation", operation, "method", r.Method, "path", r.URL.Path)
 	httpapi.Error(w, "service temporarily unavailable", http.StatusServiceUnavailable)
 }
 

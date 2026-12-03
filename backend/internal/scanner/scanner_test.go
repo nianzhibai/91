@@ -1512,7 +1512,7 @@ func TestScannerProgressHeartbeatEmits(t *testing.T) {
 	}
 
 	out := buf.String()
-	if !strings.Contains(out, "[scanner] Scan progress") || !strings.Contains(out, "driveId=drive") {
+	if !strings.Contains(out, "[scan] Scan progress") || !strings.Contains(out, "driveId=drive") {
 		t.Fatalf("expected progress heartbeat in log, got:\n%s", out)
 	}
 }

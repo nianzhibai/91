@@ -67,9 +67,9 @@ func openStartupCatalog(ctx context.Context, storage config.Storage, applied *ba
 				_ = cat.Close()
 				return nil, fmt.Errorf("finish restore before migrating database filename: %w", err)
 			}
-			applog.Warn(ctx, "restored catalog opened, but rollback cleanup or report write failed", err, "component", "restore")
+			applog.Warn(ctx, "restored catalog opened, but rollback cleanup or report write failed", err, "component", applog.ComponentBackup, "stage", "restore")
 		} else {
-			applog.Info(ctx, "backup restored successfully; previous sessions were cleared", "component", "restore")
+			applog.Info(ctx, "backup restored successfully; previous sessions were cleared", "component", applog.ComponentBackup, "stage", "restore")
 		}
 	}
 	if restored.DBPath == storage.DBPath {

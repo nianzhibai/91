@@ -100,7 +100,7 @@ func TestGenerateFinishesUsableSegmentsAfterSegmentBudgetExpires(t *testing.T) {
 			gen := newTimeoutTeaserGenerator(t, tc.segments, "segments")
 			gen.segmentBudget = time.Second
 			store, logs := capturePreviewLogs(t)
-			fields := applog.Fields{Component: "preview", TaskID: "budget-task", DriveID: "drive-1", VideoID: "video-1", FileID: "file-1"}
+			fields := applog.Fields{Component: applog.ComponentMedia, TaskID: "budget-task", DriveID: "drive-1", VideoID: "video-1", FileID: "file-1"}
 			ctx := applog.WithFields(context.Background(), fields)
 			refreshes := 0
 			path, err := gen.generatePathWithLinkRefresh(ctx, &drives.StreamLink{URL: "source.mp4"}, tc.duration,

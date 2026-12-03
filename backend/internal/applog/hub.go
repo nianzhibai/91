@@ -28,6 +28,7 @@ func (h *Hub) Subscribe(query Query) (<-chan Record, func()) {
 		close(ch)
 		return ch, func() {}
 	}
+	query.Components = NormalizeQueryComponents(query.Components)
 	sub := &liveSubscriber{
 		query: query,
 		ch:    make(chan Record, liveSubscriberBuffer),

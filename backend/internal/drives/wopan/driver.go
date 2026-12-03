@@ -158,7 +158,7 @@ func (d *Driver) maybeRefreshBeforeRequestLocked(ctx context.Context) error {
 	if err := d.refreshTokenLocked(ctx); err != nil {
 		if d.accessToken != "" && now.Before(d.tokenExpiresAt) {
 			applog.Warn(ctx, "proactive token refresh failed; continuing with current token", err,
-				"component", "wopan", "driveId", d.id)
+				"component", applog.ComponentDrive, "provider", "wopan", "driveId", d.id)
 			return nil
 		}
 		return err
@@ -180,7 +180,7 @@ func (d *Driver) refreshTokenLocked(ctx context.Context) error {
 		}
 	})
 	if err != nil {
-		applog.Warn(ctx, "token refresh failed", err, "component", "wopan", "driveId", d.id)
+		applog.Warn(ctx, "token refresh failed", err, "component", applog.ComponentDrive, "provider", "wopan", "driveId", d.id)
 		return err
 	}
 	access := strings.TrimSpace(resp.AccessToken)
@@ -271,7 +271,7 @@ func (d *Driver) List(ctx context.Context, dirID string) ([]drives.Entry, error)
 				wait = d.listCooldown
 			}
 			applog.Warn(ctx, "list cooling down", err,
-				"component", "wopan", "driveId", d.id, "dir", dirID, "page", pageNum, "cooldown", wait, "attempt", attempt+1)
+				"component", applog.ComponentDrive, "provider", "wopan", "driveId", d.id, "dir", dirID, "page", pageNum, "cooldown", wait, "attempt", attempt+1)
 			if err := sleepContext(ctx, wait); err != nil {
 				return nil, err
 			}
@@ -360,7 +360,7 @@ func (d *Driver) Upload(ctx context.Context, parentID, name string, r io.Reader,
 			d.rememberFIDMapping(fid, objectID)
 		} else {
 			applog.Warn(ctx, "upload resolve object id failed", err,
-				"component", "wopan", "driveId", d.id, "stage", "upload", "parent", parentID, "fileId", fid)
+				"component", applog.ComponentDrive, "provider", "wopan", "driveId", d.id, "stage", "upload", "parent", parentID, "fileId", fid)
 		}
 	}
 	return fid, nil
@@ -483,7 +483,7 @@ func (d *Driver) findDeleteFileIDInParent(ctx context.Context, parentID string, 
 				wait = d.listCooldown
 			}
 			applog.Warn(ctx, "resolve delete id cooling down", err,
-				"component", "wopan", "driveId", d.id, "parent", parentID, "page", pageNum, "cooldown", wait, "attempt", attempt+1)
+				"component", applog.ComponentDrive, "provider", "wopan", "driveId", d.id, "parent", parentID, "page", pageNum, "cooldown", wait, "attempt", attempt+1)
 			if err := sleepContext(ctx, wait); err != nil {
 				return "", err
 			}

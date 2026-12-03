@@ -96,7 +96,7 @@ func TestStoreMultiFieldQueriesAndFTS5Search(t *testing.T) {
 		Timestamp: base.Add(time.Minute),
 		Source:    SourceApp,
 		Level:     LevelError,
-		Component: "preview",
+		Component: ComponentMedia,
 		DriveID:   "drive-b",
 		VideoID:   "vid-99",
 		Error:     "ffmpeg timeout exceeded",
@@ -137,9 +137,14 @@ func TestStoreMultiFieldQueriesAndFTS5Search(t *testing.T) {
 		t.Fatalf("warn+error = %+v, err=%v", snap, err)
 	}
 	// Filter by component + driveId.
-	snap, err = store.Query(context.Background(), Query{Component: "preview", DriveID: "drive-b"})
+	snap, err = store.Query(context.Background(), Query{Components: []string{ComponentMedia}, DriveID: "drive-b"})
 	if err != nil || len(snap.Entries) != 1 || snap.Entries[0].VideoID != "vid-99" {
 		t.Fatalf("component+drive = %+v, err=%v", snap, err)
+	}
+	// Filter by multiple components.
+	snap, err = store.Query(context.Background(), Query{Components: []string{ComponentScan, ComponentMedia}})
+	if err != nil || len(snap.Entries) != 2 {
+		t.Fatalf("multi-component = %+v, err=%v", snap, err)
 	}
 	// Filter by status range (4xx) + minDurationMs.
 	snap, err = store.Query(context.Background(), Query{StatusMin: 400, StatusMax: 499, MinDurationMs: 1000})
@@ -288,7 +293,7 @@ func TestStoreExportTextAndJSONL(t *testing.T) {
 	appendTestRecord(t, store, Record{
 		Source:    SourceApp,
 		Level:     LevelError,
-		Component: "preview",
+		Component: ComponentMedia,
 		DriveID:   "drive-1",
 		Message:   "failed job",
 		Error:     "boom",
@@ -297,7 +302,7 @@ func TestStoreExportTextAndJSONL(t *testing.T) {
 	if err := store.Export(context.Background(), Query{Levels: []Level{LevelError}}, "text", &textBuf); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(textBuf.String(), "[preview]") || !strings.Contains(textBuf.String(), "driveId=drive-1") || !strings.Contains(textBuf.String(), "error=boom") {
+	if !strings.Contains(textBuf.String(), "[media]") || !strings.Contains(textBuf.String(), "driveId=drive-1") || !strings.Contains(textBuf.String(), "error=boom") {
 		t.Fatalf("text export = %q", textBuf.String())
 	}
 
@@ -309,19 +314,19 @@ func TestStoreExportTextAndJSONL(t *testing.T) {
 	if err := json.Unmarshal(bytes.TrimSpace(jsonlBuf.Bytes()), &decoded); err != nil {
 		t.Fatalf("jsonl export invalid: %v (%s)", err, jsonlBuf.String())
 	}
-	if decoded.Component != "preview" || decoded.Error != "boom" {
+	if decoded.Component != ComponentMedia || decoded.Error != "boom" {
 		t.Fatalf("decoded jsonl = %+v", decoded)
 	}
 }
 
 func TestStoreSubscribeDeliversMatchingLiveRecords(t *testing.T) {
 	store := openTestStore(t, t.TempDir(), 4<<20, 0)
-	ch, cancel := store.Subscribe(Query{Levels: []Level{LevelError}, Component: "scan"})
+	ch, cancel := store.Subscribe(Query{Levels: []Level{LevelError}, Components: []string{ComponentScan, ComponentCrawler}})
 	defer cancel()
 
-	store.Submit(Record{Level: LevelInfo, Component: "scan", Message: "ignored info"})
-	store.Submit(Record{Level: LevelError, Component: "preview", Message: "ignored component"})
-	expectedID := store.Submit(Record{Level: LevelError, Component: "scan", Message: "matched error"})
+	store.Submit(Record{Level: LevelInfo, Component: ComponentScan, Message: "ignored info"})
+	store.Submit(Record{Level: LevelError, Component: ComponentMedia, Message: "ignored component"})
+	expectedID := store.Submit(Record{Level: LevelError, Component: ComponentScan, Message: "matched error"})
 
 	select {
 	case got := <-ch:

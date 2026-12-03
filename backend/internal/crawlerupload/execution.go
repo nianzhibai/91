@@ -66,7 +66,7 @@ func (m *Migrator) run(ctx context.Context, driveIDs []string) error {
 // upload. Persist it before publishing idle and releasing task admission,
 // even after cancellation.
 func (m *Migrator) runDrive(ctx context.Context, driveID string, stoppedTargets map[string]error, result uploadjob.Result) (runErr error) {
-	ctx = applog.WithFields(ctx, applog.Fields{TaskID: result.TaskID, DriveID: driveID, Component: "crawlerupload"})
+	ctx = applog.WithFields(ctx, applog.Fields{TaskID: result.TaskID, DriveID: driveID, Component: applog.ComponentCrawler, Stage: "upload"})
 	result.State = "running"
 	result.StartedAt = time.Now()
 	applog.Info(ctx, "爬虫上传开始")

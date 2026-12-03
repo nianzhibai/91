@@ -823,7 +823,7 @@ func (a *AdminServer) handleUploadCrawlerVideos(w http.ResponseWriter, r *http.R
 		return
 	}
 	reject := func(reason string) {
-		applog.Warn(r.Context(), "手动上传未启动: "+reason, nil, "component", "crawlerupload", "driveId", id, "stage", "admission")
+		applog.Warn(r.Context(), "手动上传未启动: "+reason, nil, "component", applog.ComponentCrawler, "driveId", id, "stage", "upload_admission")
 		writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "accepted": false, "message": reason})
 	}
 	status := a.nightlyJobStatus()

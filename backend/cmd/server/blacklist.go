@@ -29,22 +29,22 @@ func (a *App) migrateHiddenVideosToTombstone(ctx context.Context) {
 	}
 	hidden, err := a.cat.ListLegacyHiddenVideos(ctx)
 	if err != nil {
-		applog.Error(ctx, "list legacy hidden videos failed", err, "component", "migrate")
+		applog.Error(ctx, "list legacy hidden videos failed", err, "component", applog.ComponentCatalog, "stage", "migrate")
 		return
 	}
 	if len(hidden) == 0 {
 		return
 	}
-	applog.Info(ctx, "converting legacy hidden videos to blacklist tombstones", "component", "migrate", "count", len(hidden))
+	applog.Info(ctx, "converting legacy hidden videos to blacklist tombstones", "component", applog.ComponentCatalog, "stage", "migrate", "count", len(hidden))
 	migrated := 0
 	for _, v := range hidden {
 		if err := a.cat.DeleteVideoWithTombstoneOptions(ctx, v.ID, catalog.DeleteVideoTombstoneOptions{AssetCleanupAfter: time.Now().Add(videoDeletionGracePeriod)}); err != nil {
-			applog.Warn(ctx, "convert hidden video to tombstone failed", err, "component", "migrate", "videoId", v.ID)
+			applog.Warn(ctx, "convert hidden video to tombstone failed", err, "component", applog.ComponentCatalog, "stage", "migrate", "videoId", v.ID)
 			continue
 		}
 		migrated++
 	}
-	applog.Info(ctx, "legacy hidden video migration completed", "component", "migrate", "migrated", migrated, "total", len(hidden))
+	applog.Info(ctx, "legacy hidden video migration completed", "component", applog.ComponentCatalog, "stage", "migrate", "migrated", migrated, "total", len(hidden))
 }
 
 func (a *App) deleteVideo(ctx context.Context, videoID string, options catalog.VideoDeletionOptions) (api.DeleteVideoResult, error) {
@@ -181,19 +181,22 @@ func (a *App) runBlacklistSourceDelete(ctx context.Context, reqs ...api.Blacklis
 
 		if deleteErr != nil {
 			applog.Error(ctx, "delete blacklisted video source failed", deleteErr,
-				"component", "blacklist-source-delete",
+				"component", applog.ComponentCatalog,
+				"stage", "blacklist",
 				"videoId", item.ID,
 				"driveId", item.DriveID,
 				"fileId", item.FileID,
 			)
 		} else if skipped {
 			applog.Info(ctx, "skipped blacklisted video source deletion; tombstone changed or no longer pending",
-				"component", "blacklist-source-delete",
+				"component", applog.ComponentCatalog,
+				"stage", "blacklist",
 				"videoId", item.ID,
 			)
 		} else {
 			applog.Info(ctx, "deleted blacklisted video source",
-				"component", "blacklist-source-delete",
+				"component", applog.ComponentCatalog,
+				"stage", "blacklist",
 				"videoId", item.ID,
 				"driveId", item.DriveID,
 				"fileId", item.FileID,
@@ -325,7 +328,8 @@ func (a *App) removeDeletedVideoSourceFile(ctx context.Context, item *catalog.De
 		a.blacklistSourceDeleteState.LastError = fmt.Sprintf("%s 限流，等待 %s 后重试", item.FileName, wait)
 		a.blacklistSourceDeleteMu.Unlock()
 		applog.Warn(ctx, "blacklisted video source deletion rate limited; retrying", err,
-			"component", "blacklist-source-delete",
+			"component", applog.ComponentCatalog,
+			"stage", "blacklist",
 			"videoId", item.ID,
 			"driveId", item.DriveID,
 			"retryIn", wait,

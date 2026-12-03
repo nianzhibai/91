@@ -55,7 +55,7 @@ func BenchmarkFilteredLogQuery(b *testing.B) {
 	}{
 		{"Latest1000", Query{Source: SourceHTTP, Limit: 1000}},
 		{"RareSource", Query{Source: SourceApp, Limit: 1000}},
-		{"IndexedComponentAndDrive", Query{Component: "scan", DriveID: "drive-1", Limit: 100}},
+		{"IndexedComponentAndDrive", Query{Components: []string{ComponentScan}, DriveID: "drive-1", Limit: 100}},
 		{"NoMatchingLevel", Query{Levels: []Level{LevelWarn}, Limit: 1000}},
 		{"FTS5NoMatch", Query{Search: "not-present-in-logs", Limit: 1000}},
 		{"FTS5Match", Query{Search: "diagnostic", Limit: 100}},

@@ -201,7 +201,7 @@ func (a *App) regenPreview(ctx context.Context, videoID string) {
 		return
 	}
 	if err := a.cat.RequestMediaRenewal(ctx, []string{videoID}); err != nil {
-		applog.Error(ctx, "request media renewal failed", err, "component", "preview", "videoId", videoID)
+		applog.Error(ctx, "request media renewal failed", err, "component", applog.ComponentMedia, "stage", "preview", "videoId", videoID)
 		return
 	}
 	v, err := a.cat.GetVideo(ctx, videoID)
@@ -217,7 +217,7 @@ func (a *App) regenAllPreviews(ctx context.Context) {
 	}
 	items, total, err := a.cat.ListVideos(ctx, catalog.ListParams{Page: 1, PageSize: 1000000})
 	if err != nil {
-		applog.Error(ctx, "list all videos for preview renewal failed", err, "component", "preview")
+		applog.Error(ctx, "list all videos for preview renewal failed", err, "component", applog.ComponentMedia, "stage", "preview")
 		return
 	}
 	ids := make([]string, 0, len(items))
@@ -225,10 +225,10 @@ func (a *App) regenAllPreviews(ctx context.Context) {
 		ids = append(ids, v.ID)
 	}
 	if err := a.cat.RequestMediaRenewal(ctx, ids); err != nil {
-		applog.Error(ctx, "request media renewal for all videos failed", err, "component", "preview")
+		applog.Error(ctx, "request media renewal for all videos failed", err, "component", applog.ComponentMedia, "stage", "preview")
 		return
 	}
-	applog.Info(ctx, "requested preview renewal for all visible videos", "component", "preview", "count", len(items), "total", total)
+	applog.Info(ctx, "requested preview renewal for all visible videos", "component", applog.ComponentMedia, "stage", "preview", "count", len(items), "total", total)
 	a.wakeAllDriveGeneration()
 }
 
@@ -240,7 +240,8 @@ func (a *App) resetFailedGeneration(ctx context.Context, driveID string) (catalo
 	counts, err := a.cat.ResetFailedGeneration(ctx, driveID)
 	if err == nil && (counts.Thumbnails > 0 || counts.Previews > 0 || counts.Fingerprints > 0) {
 		applog.Info(ctx, "reset failed generation items",
-			"component", "generation-retry",
+			"component", applog.ComponentMedia,
+			"stage", "retry",
 			"driveId", driveID,
 			"thumbnails", counts.Thumbnails,
 			"previews", counts.Previews,
@@ -256,7 +257,7 @@ func (a *App) resetFailedGeneration(ctx context.Context, driveID string) (catalo
 func (a *App) listScanTargetIDs(ctx context.Context) ([]string, error) {
 	all, err := a.cat.ListDrives(ctx)
 	if err != nil {
-		applog.Error(ctx, "list scan target drives failed", err, "component", "nightly")
+		applog.Error(ctx, "list scan target drives failed", err, "component", applog.ComponentNightly)
 		return nil, err
 	}
 	out := make([]string, 0, len(all))
@@ -273,7 +274,7 @@ func (a *App) listScanTargetIDs(ctx context.Context) ([]string, error) {
 func (a *App) listCrawlerDriveIDs(ctx context.Context) []string {
 	all, err := a.cat.ListDrives(ctx)
 	if err != nil {
-		applog.Error(ctx, "list crawler drives failed", err, "component", "nightly")
+		applog.Error(ctx, "list crawler drives failed", err, "component", applog.ComponentNightly)
 		return nil
 	}
 	out := make([]string, 0, len(all))

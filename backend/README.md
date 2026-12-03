@@ -334,5 +334,5 @@ go test ./integration -run '^TestGoogleDrivePlaybackLive$' -count=1 -v
 ## 日志与排查
 
 - 一键安装：`journalctl -u 91`；Docker：`docker compose logs -f`；开发脚本：`$LOG_DIR`，默认 `/tmp/91-dev/`。
-- 网盘异常看后台健康状态和 `lastError`；扫描查 `[scan]` / `[scanner]`，策略清理查 `[skip-cleanup]`，缺失清理查 `[cleanup]`。
-- 去重查 `[dedupe-maintenance]` 的 `duplicate merged` / `content duplicate matched`；生成停滞查看限流冷却、`[generation]` 推迟日志及 `[nightly]` 等待日志。
+- 网盘异常看后台健康状态和 `lastError`；扫描与跳过目录清理查 `[scan]`（`stage=skip_cleanup*` / `cleanup`）。
+- 去重查 `[catalog]` 的 `duplicate merged`（`stage=exact` / `signature`）或 `signature duplicate matched`（`stage=dedupe`）；媒体生成停滞查看 `[media]`（及驱动限流 `[drive]`）和 `[nightly]` 等待日志。

@@ -13,6 +13,23 @@ export type AdminLogLevel = "debug" | "info" | "warn" | "error";
 export type AdminLogMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "HEAD";
 export type AdminLogExportFormat = "text" | "jsonl";
 
+/** Canonical backend log component order, synced with `backend/internal/applog/component.go`. */
+export const ADMIN_LOG_COMPONENTS = [
+  "drive",
+  "scan",
+  "media",
+  "crawler",
+  "telegram",
+  "upload",
+  "catalog",
+  "nightly",
+  "backup",
+  "api",
+  "server",
+] as const;
+
+export type AdminLogComponent = (typeof ADMIN_LOG_COMPONENTS)[number];
+
 export type AdminLogHTTPRecord = Omit<Schema<"applogHTTPRecord">, "method"> & {
   method: AdminLogMethod;
 };
@@ -34,7 +51,7 @@ export type AdminLogMeta = Omit<Schema<"applogMeta">, "level"> & {
 export type AdminLogFilters = {
   source?: AdminLogSource;
   level?: AdminLogLevel | AdminLogLevel[];
-  component?: string;
+  component?: string | string[];
   method?: AdminLogMethod;
   status?: string | number;
   minDurationMs?: number;
@@ -87,7 +104,12 @@ export function createAdminSystemClient({ http, request }: AdminContext) {
       const levels = Array.isArray(filters.level) ? filters.level.join(",") : filters.level;
       if (levels) params.set("level", levels);
     }
-    if (filters.component?.trim()) params.set("component", filters.component.trim());
+    if (filters.component) {
+      const components = Array.isArray(filters.component)
+        ? filters.component.map((item) => item.trim()).filter(Boolean).join(",")
+        : filters.component.trim();
+      if (components) params.set("component", components);
+    }
     if (filters.method) params.set("method", filters.method);
     if (filters.status !== undefined && String(filters.status).trim()) {
       params.set("status", String(filters.status).trim());

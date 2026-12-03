@@ -462,7 +462,7 @@ func normalizedStoredDuration(ctx context.Context, cat *catalog.Catalog, v *cata
 	if plausibleMediaDuration(v.Size, duration) {
 		return duration, nil
 	}
-	applog.Warn(ctx, "Discard implausible stored duration", nil, "component", "preview", "videoId", v.ID, "size", v.Size, "duration", v.DurationSeconds)
+	applog.Warn(ctx, "Discard implausible stored duration", nil, "component", applog.ComponentMedia, "asset", "preview", "videoId", v.ID, "size", v.Size, "duration", v.DurationSeconds)
 	if cat != nil {
 		if err := cat.UpdateVideoMeta(ctx, v.ID, catalog.VideoMetaPatch{
 			ExpectedSource:     v,
@@ -479,7 +479,7 @@ func normalizedStoredDuration(ctx context.Context, cat *catalog.Catalog, v *cata
 func storeProbedDuration(ctx context.Context, cat *catalog.Catalog, v *catalog.Video, duration float64) (float64, error) {
 	if v == nil || !plausibleMediaDuration(v.Size, duration) {
 		if v != nil && duration > 0 {
-			applog.Warn(ctx, "Ignore implausible probed duration", nil, "component", "preview", "videoId", v.ID, "size", v.Size, "duration", duration)
+			applog.Warn(ctx, "Ignore implausible probed duration", nil, "component", applog.ComponentMedia, "asset", "preview", "videoId", v.ID, "size", v.Size, "duration", duration)
 		}
 		return 0, errDurationUnavailable
 	}
@@ -714,7 +714,7 @@ segmentLoop:
 	if err := segmentCtx.Err(); err != nil && len(segmentResults) < targetSegments {
 		lastErr = fmt.Errorf("teaser segment budget exhausted: %w", err)
 		applog.Warn(ctx, fmt.Sprintf("teaser segment budget exhausted segments=%d/%d duration=%.1fs",
-			len(segmentResults), targetSegments, duration), lastErr, "component", "preview", "stage", "segments")
+			len(segmentResults), targetSegments, duration), lastErr, "component", applog.ComponentMedia, "asset", "preview", "stage", "segments")
 	}
 	cancelSegments()
 	if len(segmentResults) < requiredSegments {
@@ -726,7 +726,7 @@ segmentLoop:
 			return Media{}, fmt.Errorf("only generated %d/%d teaser segments", len(segmentResults), targetSegments)
 		}
 		applog.Warn(ctx, fmt.Sprintf("degraded teaser accepted segments=%d/%d duration=%.1fs",
-			len(segmentResults), targetSegments, duration), lastErr, "component", "preview", "stage", "segments")
+			len(segmentResults), targetSegments, duration), lastErr, "component", applog.ComponentMedia, "asset", "preview", "stage", "segments")
 	}
 
 	// Fallback candidates are attempted after the primary plan and are not
@@ -1381,7 +1381,7 @@ const defaultThumbTransientMediaMaxFailures = 3
 func (w *MediaJob) skipIfRateLimited() bool {
 	until, ok := w.Cooldown.Until(time.Now())
 	if ok {
-		applog.Info(context.Background(), "Drive cooling down; keep media job pending", "component", "preview", "driveId", generationDriveID(w.Drive), "until", until.Format(time.RFC3339))
+		applog.Info(context.Background(), "Drive cooling down; keep media job pending", "component", applog.ComponentMedia, "asset", "preview", "driveId", generationDriveID(w.Drive), "until", until.Format(time.RFC3339))
 	}
 	return ok
 }
@@ -1393,7 +1393,7 @@ func (w *MediaJob) pauseForRateLimit(err error, step, title string) bool {
 	}
 	until := pauseDrive(w.Cooldown, wait, w.RateLimitCooldown)
 	w.notifyCooldown()
-	applog.Warn(context.Background(), "Drive rate-limited; media job paused", err, "component", "preview", "driveId", w.Drive.ID(), "stage", step, "video", title, "until", until.Format(time.RFC3339))
+	applog.Warn(context.Background(), "Drive rate-limited; media job paused", err, "component", applog.ComponentMedia, "asset", "preview", "driveId", w.Drive.ID(), "stage", step, "video", title, "until", until.Format(time.RFC3339))
 	return true
 }
 
@@ -1406,14 +1406,14 @@ func (w *MediaJob) pauseForRecoverableError(err error, step, title string) bool 
 	}
 	until := pauseDrive(w.Cooldown, 0, w.RateLimitCooldown)
 	w.notifyCooldown()
-	applog.Warn(context.Background(), "Transient media source error; drive cooling down", err, "component", "preview", "driveId", w.Drive.ID(), "stage", step, "video", title, "until", until.Format(time.RFC3339))
+	applog.Warn(context.Background(), "Transient media source error; drive cooling down", err, "component", applog.ComponentMedia, "asset", "preview", "driveId", w.Drive.ID(), "stage", step, "video", title, "until", until.Format(time.RFC3339))
 	return true
 }
 
 func (w *ThumbnailJob) skipIfRateLimited() bool {
 	until, ok := w.Cooldown.Until(time.Now())
 	if ok {
-		applog.Info(context.Background(), "Drive cooling down; keep thumbnail pending", "component", "thumb", "driveId", generationDriveID(w.Drive), "until", until.Format(time.RFC3339))
+		applog.Info(context.Background(), "Drive cooling down; keep thumbnail pending", "component", applog.ComponentMedia, "asset", "thumbnail", "driveId", generationDriveID(w.Drive), "until", until.Format(time.RFC3339))
 	}
 	return ok
 }
@@ -1427,7 +1427,7 @@ func (w *ThumbnailJob) pauseForProviderError(err error, step, title string) bool
 	}
 	until := pauseDrive(w.Cooldown, wait, w.RateLimitCooldown)
 	w.notifyCooldown()
-	applog.Warn(context.Background(), "Provider error cooldown", err, "component", "thumb", "driveId", generationDriveID(w.Drive), "stage", step, "video", title, "until", until.Format(time.RFC3339))
+	applog.Warn(context.Background(), "Provider error cooldown", err, "component", applog.ComponentMedia, "asset", "thumbnail", "driveId", generationDriveID(w.Drive), "stage", step, "video", title, "until", until.Format(time.RFC3339))
 	return true
 }
 
@@ -1448,16 +1448,16 @@ func (w *ThumbnailJob) pauseForRecoverableError(ctx context.Context, v *catalog.
 	if w.Catalog != nil && videoID != "" {
 		count, countErr := w.Catalog.IncrementThumbnailFailuresForSource(ctx, v)
 		if countErr != nil {
-			applog.Warn(ctx, "Transient media source error count failed", countErr, "component", "thumb", "driveId", w.Drive.ID(), "videoId", videoID, "stage", step, "video", title)
+			applog.Warn(ctx, "Transient media source error count failed", countErr, "component", applog.ComponentMedia, "asset", "thumbnail", "driveId", w.Drive.ID(), "videoId", videoID, "stage", step, "video", title)
 		} else {
 			failures = count
 		}
 	}
 	if failures >= defaultThumbTransientMediaMaxFailures {
-		applog.Warn(ctx, "Transient media source error reached retry limit", err, "component", "thumb", "driveId", w.Drive.ID(), "videoId", videoID, "stage", step, "video", title, "failures", failures, "maxFailures", defaultThumbTransientMediaMaxFailures)
+		applog.Warn(ctx, "Transient media source error reached retry limit", err, "component", applog.ComponentMedia, "asset", "thumbnail", "driveId", w.Drive.ID(), "videoId", videoID, "stage", step, "video", title, "failures", failures, "maxFailures", defaultThumbTransientMediaMaxFailures)
 		return false
 	}
-	applog.Warn(ctx, "Retry transient media source error", nil, "component", "thumb", "driveId", w.Drive.ID(), "videoId", videoID, "stage", step, "video", title, "failures", failures, "maxFailures", defaultThumbTransientMediaMaxFailures)
+	applog.Warn(ctx, "Retry transient media source error", nil, "component", applog.ComponentMedia, "asset", "thumbnail", "driveId", w.Drive.ID(), "videoId", videoID, "stage", step, "video", title, "failures", failures, "maxFailures", defaultThumbTransientMediaMaxFailures)
 	return w.pauseForProviderError(err, step, title)
 }
 
@@ -1490,7 +1490,7 @@ func (w *ThumbnailJob) Run(ctx context.Context, v *catalog.Video) generation.Ste
 	if w.Catalog == nil || v == nil || v.ID == "" || v.Hidden || v.ThumbnailURL != "" {
 		return generation.StepSettled
 	}
-	ctx = applog.WithFields(applog.NewTask(ctx, "thumb", generationDriveID(w.Drive)), applog.Fields{VideoID: v.ID, FileID: v.FileID})
+	ctx = applog.WithFields(applog.NewTask(ctx, applog.ComponentMedia, generationDriveID(w.Drive)), applog.Fields{VideoID: v.ID, FileID: v.FileID, Stage: "thumbnail"})
 	_ = w.Catalog.UpdateVideoMeta(ctx, v.ID, catalog.VideoMetaPatch{ExpectedSource: v, ThumbnailStatus: "pending"})
 	input, err := resolveGenerationInput(ctx, w.Drive, v.FileID)
 	if err != nil {
@@ -1500,7 +1500,7 @@ func (w *ThumbnailJob) Run(ctx context.Context, v *catalog.Video) generation.Ste
 		if w.pauseForRecoverableError(ctx, v, err, "streamURL") {
 			return generation.StepPaused
 		}
-		applog.Error(ctx, "Thumbnail stream link failed: "+v.Title, err, "component", "thumb", "driveId", generationDriveID(w.Drive), "videoId", v.ID, "fileId", v.FileID, "stage", "streamURL")
+		applog.Error(ctx, "Thumbnail stream link failed: "+v.Title, err, "component", applog.ComponentMedia, "asset", "thumbnail", "driveId", generationDriveID(w.Drive), "videoId", v.ID, "fileId", v.FileID, "stage", "streamURL")
 		_ = w.Catalog.UpdateVideoMeta(ctx, v.ID, catalog.VideoMetaPatch{ExpectedSource: v, ThumbnailStatus: "failed"})
 		if v.DurationSeconds <= 0 {
 			return generation.StepUnsettled
@@ -1520,7 +1520,7 @@ func (w *ThumbnailJob) Run(ctx context.Context, v *catalog.Video) generation.Ste
 		if w.pauseForRecoverableError(ctx, v, err, "generate") {
 			return generation.StepPaused
 		}
-		applog.Error(ctx, "Thumbnail generation failed: "+v.Title, err, "component", "thumb", "driveId", generationDriveID(w.Drive), "videoId", v.ID, "fileId", v.FileID, "stage", "generate")
+		applog.Error(ctx, "Thumbnail generation failed: "+v.Title, err, "component", applog.ComponentMedia, "asset", "thumbnail", "driveId", generationDriveID(w.Drive), "videoId", v.ID, "fileId", v.FileID, "stage", "generate")
 		_ = w.Catalog.UpdateVideoMeta(ctx, v.ID, catalog.VideoMetaPatch{ExpectedSource: v, ThumbnailStatus: "failed"})
 		if probeOutcome == generation.StepUnsettled {
 			return generation.StepUnsettled
@@ -1542,11 +1542,11 @@ func (w *ThumbnailJob) generateThumbnailFromLink(ctx context.Context, v *catalog
 	}
 	if err := w.Catalog.SaveGeneratedThumbnailForSource(ctx, v); err != nil {
 		_ = os.Remove(local)
-		applog.Error(ctx, "Save thumbnail metadata failed: "+v.Title, err, "component", "thumb", "driveId", generationDriveID(w.Drive), "videoId", v.ID, "stage", "save")
+		applog.Error(ctx, "Save thumbnail metadata failed: "+v.Title, err, "component", applog.ComponentMedia, "asset", "thumbnail", "driveId", generationDriveID(w.Drive), "videoId", v.ID, "stage", "save")
 		return nil
 	}
 	v.ThumbnailURL = "/p/thumb/" + v.ID
-	applog.Info(ctx, "Thumbnail ready: "+v.Title, "component", "thumb", "driveId", generationDriveID(w.Drive), "videoId", v.ID)
+	applog.Info(ctx, "Thumbnail ready: "+v.Title, "component", applog.ComponentMedia, "asset", "thumbnail", "driveId", generationDriveID(w.Drive), "videoId", v.ID)
 	return nil
 }
 
@@ -1586,7 +1586,7 @@ func (w *MediaJob) Run(ctx context.Context, v *catalog.Video) generation.StepOut
 	if v == nil || !v.MediaWants(previews).Any() {
 		return generation.StepSettled
 	}
-	ctx = applog.WithFields(applog.NewTask(ctx, "preview", generationDriveID(w.Drive)), applog.Fields{VideoID: v.ID, FileID: v.FileID})
+	ctx = applog.WithFields(applog.NewTask(ctx, applog.ComponentMedia, generationDriveID(w.Drive)), applog.Fields{VideoID: v.ID, FileID: v.FileID, Stage: "preview"})
 	// An interrupted task is neither a media failure nor a provider cooldown:
 	// the video stays pending and is retried once its context allows it.
 	input, err := resolveGenerationInput(ctx, w.Drive, v.FileID)
@@ -1662,7 +1662,7 @@ func (w *MediaJob) Run(ctx context.Context, v *catalog.Video) generation.StepOut
 	}
 	applog.Info(ctx, fmt.Sprintf("Media ready: %s (duration=%.1fs teaser=%v sampled=%v thumbnail=%v)",
 		v.Title, duration, media.TeaserPath != "", media.Signature != nil, media.ThumbnailPath != ""),
-		"component", "preview", "driveId", generationDriveID(w.Drive), "videoId", v.ID)
+		"component", applog.ComponentMedia, "asset", "preview", "driveId", generationDriveID(w.Drive), "videoId", v.ID)
 	if probeErr != nil && v.ThumbnailURL != "" {
 		return generation.StepUnsettled
 	}
@@ -1670,7 +1670,7 @@ func (w *MediaJob) Run(ctx context.Context, v *catalog.Video) generation.StepOut
 }
 
 func (w *MediaJob) logArgs(v *catalog.Video, stage string) []any {
-	return []any{"component", "preview", "driveId", generationDriveID(w.Drive), "videoId", v.ID, "fileId", v.FileID, "stage", stage}
+	return []any{"component", applog.ComponentMedia, "asset", "preview", "driveId", generationDriveID(w.Drive), "videoId", v.ID, "fileId", v.FileID, "stage", stage}
 }
 
 // completeMedia settles the job once its segments were read. A signature
@@ -1800,7 +1800,7 @@ func removePreviousLocalTeaser(ctx context.Context, previous, current string) {
 		return
 	}
 	if err := os.Remove(previous); err != nil && !os.IsNotExist(err) {
-		applog.Warn(ctx, "Remove old local teaser failed", err, "component", "preview", "path", previous)
+		applog.Warn(ctx, "Remove old local teaser failed", err, "component", applog.ComponentMedia, "asset", "preview", "path", previous)
 	}
 }
 

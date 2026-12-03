@@ -205,22 +205,22 @@ func (r *Runner) Run(ctx context.Context) {
 	t := time.NewTicker(pollInterval)
 	defer t.Stop()
 	startTime, timezone := r.Schedule()
-	applog.Info(ctx, "Nightly runner started", "component", "nightly", "startTime", startTime, "timezone", timezone, "disabled", r.Disabled())
+	applog.Info(ctx, "Nightly runner started", "component", applog.ComponentNightly, "startTime", startTime, "timezone", timezone, "disabled", r.Disabled())
 	for {
 		select {
 		case <-ctx.Done():
-			applog.Info(ctx, "Nightly runner stopping", "component", "nightly", "reason", ctx.Err())
+			applog.Info(ctx, "Nightly runner stopping", "component", applog.ComponentNightly, "reason", ctx.Err())
 			return
 		case <-t.C:
 			r.tryNaturalRun(ctx)
 		case <-r.scheduleChanged:
 			startTime, timezone := r.Schedule()
-			applog.Info(ctx, "Nightly schedule updated", "component", "nightly", "startTime", startTime, "timezone", timezone, "disabled", r.Disabled())
+			applog.Info(ctx, "Nightly schedule updated", "component", applog.ComponentNightly, "startTime", startTime, "timezone", timezone, "disabled", r.Disabled())
 			// Re-evaluate immediately so saving the current minute does not have
 			// to wait for the next heartbeat and accidentally miss today's run.
 			r.tryNaturalRun(ctx)
 		case mode := <-r.trigger:
-			applog.Info(ctx, "Manual trigger received", "component", "scan-all")
+			applog.Info(ctx, "Manual trigger received", "component", applog.ComponentNightly, "execution", "manual")
 			r.runModeLocked(ctx, mode)
 		}
 	}
@@ -415,13 +415,13 @@ func (r *Runner) tryNaturalRun(ctx context.Context) {
 	}
 	last, err := r.readLastRunDate(ctx)
 	if err != nil {
-		applog.Error(ctx, "Read last_run_date failed", err, "component", "nightly")
+		applog.Error(ctx, "Read last_run_date failed", err, "component", applog.ComponentNightly)
 		return
 	}
 	if !shouldRun(now, last) {
 		return
 	}
-	applog.Info(ctx, "Natural cron trigger", "component", "nightly", "at", now.Format(time.RFC3339))
+	applog.Info(ctx, "Natural cron trigger", "component", applog.ComponentNightly, "at", now.Format(time.RFC3339))
 	r.runModeLockedForDate(ctx, runModeScheduled, now.Format(dateLayout))
 }
 
@@ -446,10 +446,8 @@ func (r *Runner) runModeLocked(ctx context.Context, mode runMode) {
 }
 
 func (r *Runner) runModeLockedForDate(ctx context.Context, mode runMode, scheduledDate string) {
-	component := "nightly"
 	execution := "scheduled"
 	if mode == runModeScanAll {
-		component = "scan-all"
 		execution = "manual"
 	}
 
@@ -458,12 +456,12 @@ func (r *Runner) runModeLockedForDate(ctx context.Context, mode runMode, schedul
 		queued := r.queued
 		r.stateMu.Unlock()
 		if !queued {
-			applog.Info(ctx, "Manual trigger was canceled before start", "component", component)
+			applog.Info(ctx, "Manual trigger was canceled before start", "component", applog.ComponentNightly, "execution", execution)
 			return
 		}
 	}
 	if !r.runMu.TryLock() {
-		applog.Info(ctx, "Another pipeline is already running, skipping this trigger", "component", component)
+		applog.Info(ctx, "Another pipeline is already running, skipping this trigger", "component", applog.ComponentNightly, "execution", execution)
 		return
 	}
 
@@ -481,7 +479,7 @@ func (r *Runner) runModeLockedForDate(ctx context.Context, mode runMode, schedul
 		r.runMu.Unlock()
 	}()
 
-	applog.Info(runCtx, "Pipeline start", "component", component, "execution", execution)
+	applog.Info(runCtx, "Pipeline start", "component", applog.ComponentNightly, "execution", execution)
 
 	if mode == runModeScanAll {
 		r.runScanAllPipeline(runCtx)
@@ -490,7 +488,7 @@ func (r *Runner) runModeLockedForDate(ctx context.Context, mode runMode, schedul
 	}
 
 	finished := r.cfg.Now()
-	applog.Info(runCtx, "Pipeline finish", "component", component, "execution", execution, "took", finished.Sub(started).Round(time.Second).String())
+	applog.Info(runCtx, "Pipeline finish", "component", applog.ComponentNightly, "execution", execution, "took", finished.Sub(started).Round(time.Second).String())
 
 	if mode == runModeScanAll {
 		return
@@ -500,7 +498,7 @@ func (r *Runner) runModeLockedForDate(ctx context.Context, mode runMode, schedul
 	// a partial / failing full pipeline should not automatically trigger again
 	// during the same scheduled minute. Scan-all returns above and never writes it.
 	if err := r.cfg.Settings.SetSetting(ctx, settingLastRunDate, scheduledDate); err != nil {
-		applog.Error(ctx, "Persist last_run_date failed", err, "component", "nightly")
+		applog.Error(ctx, "Persist last_run_date failed", err, "component", applog.ComponentNightly)
 	}
 }
 
@@ -583,25 +581,25 @@ func (r *Runner) recordIssue(phase string, err error) {
 // finishes or ctx is done. Phase errors are retained in Status; downstream
 // phases still attempt to run unless ctx is canceled.
 func (r *Runner) runPipeline(ctx context.Context) {
-	if !r.runScanPhase(ctx, "nightly", "phase 1") {
+	if !r.runScanPhase(ctx, "scheduled", "phase 1") {
 		return
 	}
-	if !r.runLocalAssetReconciliationPhase(ctx, "nightly", "phase 1b") {
+	if !r.runLocalAssetReconciliationPhase(ctx, "scheduled", "phase 1b") {
 		return
 	}
-	if r.shouldStop(ctx, "nightly", "Telegram upload") {
+	if r.shouldStop(ctx, "scheduled", "Telegram upload") {
 		return
 	}
 	if r.cfg.RunTelegramUpload != nil {
-		applog.Info(ctx, "Telegram upload phase", "component", "nightly", "stage", "telegram_upload")
+		applog.Info(ctx, "Telegram upload phase", "component", applog.ComponentNightly, "stage", "telegram_upload")
 		if err := r.cfg.RunTelegramUpload(ctx); err != nil {
-			applog.Error(ctx, "Telegram upload failed", err, "component", "nightly", "stage", "telegram_upload")
+			applog.Error(ctx, "Telegram upload failed", err, "component", applog.ComponentNightly, "stage", "telegram_upload")
 			r.recordIssue("telegram_upload", err)
 		}
 	}
 
 	// ---------- Phase 2 ----------
-	if r.shouldStop(ctx, "nightly", "phase 2") {
+	if r.shouldStop(ctx, "scheduled", "phase 2") {
 		return
 	}
 	crawlerIDs := []string{}
@@ -609,15 +607,15 @@ func (r *Runner) runPipeline(ctx context.Context) {
 		crawlerIDs = r.cfg.ListCrawlerDrives(ctx)
 	}
 	if len(crawlerIDs) == 0 {
-		applog.Info(ctx, "Crawler phase skipped: no crawler configured", "component", "nightly", "stage", "phase 2")
+		applog.Info(ctx, "Crawler phase skipped: no crawler configured", "component", applog.ComponentNightly, "stage", "phase 2")
 	} else {
-		applog.Info(ctx, "Crawling crawler drives", "component", "nightly", "stage", "phase 2", "count", len(crawlerIDs))
+		applog.Info(ctx, "Crawling crawler drives", "component", applog.ComponentNightly, "stage", "phase 2", "count", len(crawlerIDs))
 		for _, id := range crawlerIDs {
 			if ctx.Err() != nil {
-				applog.Warn(ctx, "Crawler phase aborted", ctx.Err(), "component", "nightly", "stage", "phase 2")
+				applog.Warn(ctx, "Crawler phase aborted", ctx.Err(), "component", applog.ComponentNightly, "stage", "phase 2")
 				return
 			}
-			applog.Info(ctx, "Crawling drive", "component", "nightly", "stage", "phase 2", "driveId", id)
+			applog.Info(ctx, "Crawling drive", "component", applog.ComponentNightly, "stage", "phase 2", "driveId", id)
 			if err := r.cfg.RunCrawlerCrawl(ctx, id); err != nil {
 				r.recordIssue("crawl", fmt.Errorf("crawler %s: %w", id, err))
 			}
@@ -625,10 +623,10 @@ func (r *Runner) runPipeline(ctx context.Context) {
 	}
 	// Uploads and restoration can admit more resource generation. Its per-drive
 	// duration backfill must also finish before duplicate maintenance reads it.
-	if err := r.waitIdle(ctx, "nightly", "generation completion"); err != nil {
+	if err := r.waitIdle(ctx, "scheduled", "generation completion"); err != nil {
 		return
 	}
-	r.runDedupeAssetCleanupPhase(ctx, "nightly", "dedupe")
+	r.runDedupeAssetCleanupPhase(ctx, "scheduled", "dedupe")
 }
 
 // runScanAllPipeline is the manual admin workflow: configured cloud drives are
@@ -636,17 +634,17 @@ func (r *Runner) runPipeline(ctx context.Context) {
 // duplicate maintenance runs. Crawler-specific lifecycle phases belong only to
 // the scheduled/full pipeline above.
 func (r *Runner) runScanAllPipeline(ctx context.Context) {
-	if !r.runScanPhase(ctx, "scan-all", "scan") {
+	if !r.runScanPhase(ctx, "manual", "scan") {
 		return
 	}
-	if !r.runLocalAssetReconciliationPhase(ctx, "scan-all", "asset reconciliation") {
+	if !r.runLocalAssetReconciliationPhase(ctx, "manual", "asset reconciliation") {
 		return
 	}
-	r.runDedupeAssetCleanupPhase(ctx, "scan-all", "dedupe")
+	r.runDedupeAssetCleanupPhase(ctx, "manual", "dedupe")
 }
 
-func (r *Runner) runScanPhase(ctx context.Context, component, phase string) bool {
-	if r.shouldStop(ctx, component, phase) {
+func (r *Runner) runScanPhase(ctx context.Context, execution, phase string) bool {
+	if r.shouldStop(ctx, execution, phase) {
 		return false
 	}
 	scanIDs := []string{}
@@ -655,14 +653,14 @@ func (r *Runner) runScanPhase(ctx context.Context, component, phase string) bool
 		scanIDs, err = r.cfg.ListScanTargets(ctx)
 		if err != nil {
 			r.recordIssue(phase, err)
-			applog.Error(ctx, "List scan targets failed", err, "component", component, "stage", phase)
+			applog.Error(ctx, "List scan targets failed", err, "component", applog.ComponentNightly, "execution", execution, "stage", phase)
 			return false
 		}
 	}
 	if len(scanIDs) == 0 {
-		applog.Info(ctx, "Scan phase skipped: no cloud drives to scan", "component", component, "stage", phase)
+		applog.Info(ctx, "Scan phase skipped: no cloud drives to scan", "component", applog.ComponentNightly, "execution", execution, "stage", phase)
 	} else {
-		applog.Info(ctx, "Scanning cloud drives concurrently", "component", component, "stage", phase, "count", len(scanIDs))
+		applog.Info(ctx, "Scanning cloud drives concurrently", "component", applog.ComponentNightly, "execution", execution, "stage", phase, "count", len(scanIDs))
 		var scans sync.WaitGroup
 		for _, id := range scanIDs {
 			if ctx.Err() != nil {
@@ -674,7 +672,7 @@ func (r *Runner) runScanPhase(ctx context.Context, component, phase string) bool
 				if ctx.Err() != nil {
 					return
 				}
-				applog.Info(ctx, "Scanning drive", "component", component, "stage", phase, "driveId", id)
+				applog.Info(ctx, "Scanning drive", "component", applog.ComponentNightly, "execution", execution, "stage", phase, "driveId", id)
 				result := r.cfg.RunScan(ctx, id)
 				r.stateMu.Lock()
 				r.scanResults = append(r.scanResults, result)
@@ -685,70 +683,70 @@ func (r *Runner) runScanPhase(ctx context.Context, component, phase string) bool
 		// including saving its final result and releasing its drive task on stop.
 		scans.Wait()
 	}
-	if r.shouldStop(ctx, component, phase) {
+	if r.shouldStop(ctx, execution, phase) {
 		return false
 	}
-	applog.Info(ctx, "Waiting for drive generation to finish", "component", component, "stage", phase)
-	if err := r.waitIdle(ctx, component, phase); err != nil {
+	applog.Info(ctx, "Waiting for drive generation to finish", "component", applog.ComponentNightly, "execution", execution, "stage", phase)
+	if err := r.waitIdle(ctx, execution, phase); err != nil {
 		return false
 	}
 	return true
 }
 
-func (r *Runner) runLocalAssetReconciliationPhase(ctx context.Context, component, phase string) bool {
-	if r.shouldStop(ctx, component, phase) {
+func (r *Runner) runLocalAssetReconciliationPhase(ctx context.Context, execution, phase string) bool {
+	if r.shouldStop(ctx, execution, phase) {
 		return false
 	}
 	if r.cfg.RunLocalAssetReconciliation == nil {
 		return true
 	}
-	applog.Info(ctx, "Reconciling generated local assets", "component", component, "stage", phase)
+	applog.Info(ctx, "Reconciling generated local assets", "component", applog.ComponentNightly, "execution", execution, "stage", phase)
 	resets, err := r.cfg.RunLocalAssetReconciliation(ctx)
 	if err != nil {
-		applog.Error(ctx, "Local asset reconciliation failed", err, "component", component, "stage", phase)
+		applog.Error(ctx, "Local asset reconciliation failed", err, "component", applog.ComponentNightly, "execution", execution, "stage", phase)
 		r.recordIssue(phase, err)
 	}
-	if r.shouldStop(ctx, component, phase) {
+	if r.shouldStop(ctx, execution, phase) {
 		return false
 	}
 	if resets <= 0 {
 		return true
 	}
-	applog.Info(ctx, "Waiting for repaired local assets", "component", component, "stage", phase, "resets", resets)
-	return r.waitIdle(ctx, component, phase) == nil
+	applog.Info(ctx, "Waiting for repaired local assets", "component", applog.ComponentNightly, "execution", execution, "stage", phase, "resets", resets)
+	return r.waitIdle(ctx, execution, phase) == nil
 }
 
-func (r *Runner) shouldStop(ctx context.Context, component, phase string) bool {
+func (r *Runner) shouldStop(ctx context.Context, execution, phase string) bool {
 	if err := ctx.Err(); err != nil {
-		applog.Warn(ctx, "Pipeline canceled, bailing out", err, "component", component, "stage", phase)
+		applog.Warn(ctx, "Pipeline canceled, bailing out", err, "component", applog.ComponentNightly, "execution", execution, "stage", phase)
 		return true
 	}
 	return false
 }
 
 // waitIdle calls the configured WaitGenerationIdle, logging the outcome.
-func (r *Runner) waitIdle(ctx context.Context, component, phase string) error {
+func (r *Runner) waitIdle(ctx context.Context, execution, phase string) error {
 	if r.cfg.WaitGenerationIdle == nil {
 		return nil
 	}
 	if err := r.cfg.WaitGenerationIdle(ctx); err != nil {
-		applog.Error(ctx, "Wait drive generation failed", err, "component", component, "stage", phase)
+		applog.Error(ctx, "Wait drive generation failed", err, "component", applog.ComponentNightly, "execution", execution, "stage", phase)
 		r.recordIssue(phase, err)
 		return err
 	}
 	return nil
 }
 
-func (r *Runner) runDedupeAssetCleanupPhase(ctx context.Context, component, phase string) {
-	if r.shouldStop(ctx, component, phase) {
+func (r *Runner) runDedupeAssetCleanupPhase(ctx context.Context, execution, phase string) {
+	if r.shouldStop(ctx, execution, phase) {
 		return
 	}
 	if r.cfg.RunDedupeAssetCleanup == nil {
 		return
 	}
-	applog.Info(ctx, "Duplicate video maintenance started", "component", component, "stage", phase)
+	applog.Info(ctx, "Duplicate video maintenance started", "component", applog.ComponentNightly, "execution", execution, "stage", phase)
 	if err := r.cfg.RunDedupeAssetCleanup(ctx); err != nil {
-		applog.Error(ctx, "Duplicate video maintenance failed", err, "component", component, "stage", phase)
+		applog.Error(ctx, "Duplicate video maintenance failed", err, "component", applog.ComponentNightly, "execution", execution, "stage", phase)
 		r.recordIssue(phase, err)
 	}
 }

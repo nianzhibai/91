@@ -92,11 +92,11 @@ func (a *App) resumePreviewGeneration(ctx context.Context) {
 	if a.cat != nil {
 		if a.cfg != nil {
 			if _, err := a.reconcileMissingLocalPreviewFiles(ctx); err != nil && ctx.Err() == nil {
-				applog.Error(ctx, "reconcile local previews after enabling failed", err, "component", "preview")
+				applog.Error(ctx, "reconcile local previews after enabling failed", err, "component", applog.ComponentMedia, "stage", "preview")
 			}
 		}
 		if _, err := a.cat.LiftPreviewDeferrals(ctx); err != nil && ctx.Err() == nil {
-			applog.Error(ctx, "lift preview deferrals after enabling failed", err, "component", "preview")
+			applog.Error(ctx, "lift preview deferrals after enabling failed", err, "component", applog.ComponentMedia, "stage", "preview")
 		}
 	}
 	a.wakeAllDriveGeneration()

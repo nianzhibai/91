@@ -46,7 +46,7 @@ func (s *Scanner) discover(ctx context.Context, startDirID string, stats *Stats,
 		} else if ctx.Err() != nil {
 			return Snapshot{}, ctx.Err()
 		} else if !errors.Is(err, drives.ErrNotSupported) {
-			applog.Warn(ctx, "Start directory name unavailable", err, "component", s.logPrefix(), "driveId", s.Drive.ID(), "stage", string(IssueDiscovery))
+			applog.Warn(ctx, "Start directory name unavailable", err, "component", applog.ComponentScan, "driveId", s.Drive.ID(), "stage", s.logStage(string(IssueDiscovery)))
 		}
 	}
 	snapshot := Snapshot{
@@ -69,7 +69,7 @@ func (s *Scanner) discover(ctx context.Context, startDirID string, stats *Stats,
 		traversal.pending = nil
 		traversal.retrying = true
 		recovered := 0
-		applog.Info(ctx, "Final directory retry started", "component", s.logPrefix(), "driveId", s.Drive.ID(), "stage", string(IssueDiscovery), "queued", len(pending))
+		applog.Info(ctx, "Final directory retry started", "component", applog.ComponentScan, "driveId", s.Drive.ID(), "stage", s.logStage(string(IssueDiscovery)), "queued", len(pending))
 		for _, dir := range pending {
 			// Only release this failed directory; successful directories and
 			// other queued directories retain their cycle/deduplication guard.
@@ -79,10 +79,10 @@ func (s *Scanner) discover(ctx context.Context, startDirID string, stats *Stats,
 			}
 			if _, enumerated := snapshot.EnumeratedDirIDs[dir.id]; enumerated {
 				recovered++
-				applog.Info(ctx, "Directory read recovered during final pass: "+dir.name, "component", s.logPrefix(), "driveId", s.Drive.ID(), "fileId", dir.id, "stage", string(IssueDiscovery))
+				applog.Info(ctx, "Directory read recovered during final pass: "+dir.name, "component", applog.ComponentScan, "driveId", s.Drive.ID(), "fileId", dir.id, "stage", s.logStage(string(IssueDiscovery)))
 			}
 		}
-		applog.Info(ctx, "Final directory retry finished", "component", s.logPrefix(), "driveId", s.Drive.ID(), "stage", string(IssueDiscovery),
+		applog.Info(ctx, "Final directory retry finished", "component", applog.ComponentScan, "driveId", s.Drive.ID(), "stage", s.logStage(string(IssueDiscovery)),
 			"queued", len(pending), "recovered", recovered, "failed", len(pending)-recovered, "discoveryIssues", len(snapshot.Issues))
 	}
 	return snapshot, ctx.Err()
@@ -130,7 +130,7 @@ func (s *Scanner) discoverDir(
 				ancestorDirNames: append([]string(nil), ancestorDirNames...),
 			})
 			snapshot.FailedDirIDs[dirID] = struct{}{}
-			applog.Warn(ctx, "Directory read deferred to final pass: "+dirName, err, "component", s.logPrefix(), "driveId", s.Drive.ID(), "fileId", dirID, "stage", string(IssueDiscovery))
+			applog.Warn(ctx, "Directory read deferred to final pass: "+dirName, err, "component", applog.ComponentScan, "driveId", s.Drive.ID(), "fileId", dirID, "stage", s.logStage(string(IssueDiscovery)))
 			return nil
 		}
 		// A root that remains unreadable is fatal, as before. Other failures
@@ -141,7 +141,7 @@ func (s *Scanner) discoverDir(
 		snapshot.FailedDirIDs[dirID] = struct{}{}
 		snapshot.Issues = append(snapshot.Issues, Issue{Stage: IssueDiscovery, DirID: dirID, Name: dirName, Err: err})
 		stats.Errors++
-		applog.Error(ctx, "Directory discovery failed: "+dirName, err, "component", s.logPrefix(), "driveId", s.Drive.ID(), "fileId", dirID, "stage", string(IssueDiscovery))
+		applog.Error(ctx, "Directory discovery failed: "+dirName, err, "component", applog.ComponentScan, "driveId", s.Drive.ID(), "fileId", dirID, "stage", s.logStage(string(IssueDiscovery)))
 		return nil
 	}
 	delete(snapshot.FailedDirIDs, dirID)
@@ -225,7 +225,7 @@ func (s *Scanner) listDirectory(ctx context.Context, dirID string) ([]drives.Ent
 				s.OnCooldown(until)
 			}
 			applog.Warn(ctx, "Directory list rate limited; cooling down", err,
-				"component", s.logPrefix(), "driveId", s.Drive.ID(), "fileId", dirID, "stage", string(IssueDiscovery),
+				"component", applog.ComponentScan, "driveId", s.Drive.ID(), "fileId", dirID, "stage", s.logStage(string(IssueDiscovery)),
 				"cooldown", wait.String(), "retry", retry, "retryLimit", RateLimitRetryLimit)
 			waitErr := s.waitForRetry(ctx, wait)
 			if s.OnCooldown != nil {
@@ -240,7 +240,7 @@ func (s *Scanner) listDirectory(ctx context.Context, dirID string) ([]drives.Ent
 			transportRetries++
 			delay := readretry.Delay(transportRetries)
 			applog.Warn(ctx, "Directory read failed; retrying", err,
-				"component", s.logPrefix(), "driveId", s.Drive.ID(), "fileId", dirID, "stage", string(IssueDiscovery),
+				"component", applog.ComponentScan, "driveId", s.Drive.ID(), "fileId", dirID, "stage", s.logStage(string(IssueDiscovery)),
 				"retry", transportRetries, "maxRetries", readretry.MaxRetries, "delay", delay.String())
 			if waitErr := s.waitForRetry(ctx, delay); waitErr != nil {
 				return nil, waitErr

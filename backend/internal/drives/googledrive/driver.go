@@ -288,7 +288,7 @@ func (d *Driver) StreamURL(ctx context.Context, fileID string) (*drives.StreamLi
 		err = fmt.Errorf("googledrive stream: %w", err)
 		if wait, ok := drives.RateLimitRetryAfter(err); ok {
 			until := d.pauseLinkCooldown(wait)
-			applog.Warn(ctx, "stream link cooling down", err, "component", "googledrive", "driveId", d.id, "fileId", fileID, "until", until.Format(time.RFC3339))
+			applog.Warn(ctx, "stream link cooling down", err, "component", applog.ComponentDrive, "provider", "googledrive", "driveId", d.id, "fileId", fileID, "until", until.Format(time.RFC3339))
 		}
 		return nil, err
 	}

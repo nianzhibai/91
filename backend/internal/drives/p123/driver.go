@@ -199,7 +199,7 @@ func (d *Driver) List(ctx context.Context, dirID string) ([]drives.Entry, error)
 					wait = listCooldown
 				}
 				applog.Warn(ctx, "list cooling down", err,
-					"component", "p123", "driveId", d.id, "dir", dirID, "page", page, "cooldown", wait, "attempt", attempt+1)
+					"component", applog.ComponentDrive, "provider", "p123", "driveId", d.id, "dir", dirID, "page", page, "cooldown", wait, "attempt", attempt+1)
 				if err := sleepContext(ctx, wait); err != nil {
 					return nil, err
 				}

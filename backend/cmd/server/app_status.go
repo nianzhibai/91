@@ -42,7 +42,7 @@ func (a *App) SetTheme(ctx context.Context, theme string) error {
 func (a *App) loadTheme(ctx context.Context) {
 	v, err := a.cat.GetSetting(ctx, "ui.theme", "dark")
 	if err != nil {
-		applog.Warn(ctx, "load theme setting failed; falling back to dark", err, "component", "theme")
+		applog.Warn(ctx, "load theme setting failed; falling back to dark", err, "component", applog.ComponentServer, "stage", "theme")
 		a.mu.Lock()
 		a.theme = "dark"
 		a.mu.Unlock()
@@ -51,7 +51,7 @@ func (a *App) loadTheme(ctx context.Context) {
 	if v == "pink" || v == "sky" {
 		v = "light"
 		if err := a.cat.SetSetting(ctx, "ui.theme", v); err != nil {
-			applog.Warn(ctx, "migrate light theme setting failed", err, "component", "theme")
+			applog.Warn(ctx, "migrate light theme setting failed", err, "component", applog.ComponentServer, "stage", "theme")
 		}
 	}
 	if v != "light" && v != "dark" {

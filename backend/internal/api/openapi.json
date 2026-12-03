@@ -6170,9 +6170,10 @@
           {
             "name": "component",
             "in": "query",
+            "description": "Single component or comma-separated components.",
             "schema": {
               "type": "string",
-              "maxLength": 256
+              "maxLength": 1024
             }
           },
           {
@@ -6382,8 +6383,10 @@
           {
             "name": "component",
             "in": "query",
+            "description": "Single component or comma-separated components.",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "maxLength": 1024
             }
           },
           {
@@ -6506,8 +6509,10 @@
           {
             "name": "component",
             "in": "query",
+            "description": "Single component or comma-separated components.",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "maxLength": 1024
             }
           },
           {

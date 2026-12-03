@@ -65,7 +65,7 @@ func (g *Generator) runMediaCommand(
 		return out, err
 	}
 	repair.inputOptions = options
-	applog.Info(ctx, "Normalize reserved source color metadata", "component", "media", "options", strings.Join(options, " "))
+	applog.Info(ctx, "Normalize reserved source color metadata", "component", applog.ComponentMedia, "options", strings.Join(options, " "))
 	return run()
 }
 

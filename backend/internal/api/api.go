@@ -1851,10 +1851,10 @@ func writeJSON(w http.ResponseWriter, code int, body any) {
 func writeErr(w http.ResponseWriter, r *http.Request, code int, err error) {
 	if code >= http.StatusInternalServerError {
 		if r.Context().Err() != nil {
-			applog.Warn(r.Context(), "HTTP request canceled", err, "component", "api", "stage", r.Method+" "+r.URL.Path)
+			applog.Warn(r.Context(), "HTTP request canceled", err, "component", applog.ComponentAPI, "stage", r.Method+" "+r.URL.Path)
 			return
 		}
-		applog.Error(r.Context(), "HTTP request failed", err, "component", "api", "stage", r.Method+" "+r.URL.Path)
+		applog.Error(r.Context(), "HTTP request failed", err, "component", applog.ComponentAPI, "stage", r.Method+" "+r.URL.Path)
 	}
 	httpapi.Error(w, err.Error(), code)
 }
@@ -1871,6 +1871,6 @@ func writeServiceUnavailable(w http.ResponseWriter, r *http.Request, operation s
 	if r.Context().Err() != nil {
 		return
 	}
-	applog.Error(r.Context(), "Service unavailable", err, "component", "api", "stage", operation+" "+r.Method+" "+r.URL.Path)
+	applog.Error(r.Context(), "Service unavailable", err, "component", applog.ComponentAPI, "stage", operation+" "+r.Method+" "+r.URL.Path)
 	httpapi.Error(w, "service temporarily unavailable", http.StatusServiceUnavailable)
 }

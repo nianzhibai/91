@@ -61,7 +61,7 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.upd
 		return 0, err
 	}
 	if aligned > 0 {
-		applog.Info(ctx, "aligned published_at with created_at for crawler videos", "component", "catalog", "stage", "migrate", "aligned", aligned)
+		applog.Info(ctx, "aligned published_at with created_at for crawler videos", "component", applog.ComponentCatalog, "stage", "migrate", "aligned", aligned)
 	}
 	return aligned, nil
 }

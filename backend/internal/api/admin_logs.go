@@ -14,12 +14,13 @@ import (
 )
 
 const (
-	defaultLogQueryLimit = applog.DefaultQueryLimit
-	maxLogQueryLimit     = applog.MaxQueryLimit
-	maxLogSearchRunes    = 200
-	maxLogFieldBytes     = 256
-	logStreamCatchUpMax  = 1000
-	logStreamPingEvery   = 25 * time.Second
+	defaultLogQueryLimit      = applog.DefaultQueryLimit
+	maxLogQueryLimit          = applog.MaxQueryLimit
+	maxLogSearchRunes         = 200
+	maxLogFieldBytes          = 256
+	maxLogComponentQueryBytes = 1024
+	logStreamCatchUpMax       = 1000
+	logStreamPingEvery        = 25 * time.Second
 )
 
 func (a *AdminServer) handleLogs(w http.ResponseWriter, r *http.Request) {
@@ -321,11 +322,29 @@ func parseLogQuery(r *http.Request) (applog.Query, error) {
 		query.MinDurationMs = dur
 	}
 
+	if raw := strings.TrimSpace(values.Get("component")); raw != "" && !strings.EqualFold(raw, "all") {
+		if len(raw) > maxLogComponentQueryBytes {
+			return query, errors.New("component exceeds maximum length")
+		}
+		parts := strings.Split(raw, ",")
+		rawComponents := make([]string, 0, len(parts))
+		for _, part := range parts {
+			token := strings.TrimSpace(part)
+			if token == "" || strings.EqualFold(token, "all") {
+				continue
+			}
+			if len(token) > maxLogFieldBytes {
+				return query, errors.New("component exceeds maximum length")
+			}
+			rawComponents = append(rawComponents, token)
+		}
+		query.Components = applog.NormalizeQueryComponents(rawComponents)
+	}
+
 	for _, field := range []struct {
 		name   string
 		target *string
 	}{
-		{"component", &query.Component},
 		{"requestId", &query.RequestID},
 		{"taskId", &query.TaskID},
 		{"driveId", &query.DriveID},

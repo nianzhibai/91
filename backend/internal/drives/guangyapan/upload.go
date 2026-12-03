@@ -396,7 +396,7 @@ func uploadGuangYaPartWithNoProgressTimeout(
 		}
 		retryDelay := time.Duration(attempt) * 500 * time.Millisecond
 		applog.Warn(ctx, "multipart part upload failed; retrying", err,
-			"component", "guangyapan",
+			"component", applog.ComponentDrive, "provider", "guangyapan",
 			"stage", "upload",
 			"part", chunk.number,
 			"totalParts", totalParts,

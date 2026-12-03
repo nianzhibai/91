@@ -97,20 +97,20 @@ func (a *App) ensureDriveAttached(ctx context.Context, driveID string) error {
 func (a *App) attachExistingDrives(ctx context.Context) {
 	existing, err := a.cat.ListDrives(ctx)
 	if err != nil {
-		applog.Error(ctx, "list existing drives failed", err, "component", "drive")
+		applog.Error(ctx, "list existing drives failed", err, "component", applog.ComponentDrive)
 		return
 	}
-	applog.Info(ctx, "attaching configured drives in background", "component", "drive", "count", len(existing))
+	applog.Info(ctx, "attaching configured drives in background", "component", applog.ComponentDrive, "count", len(existing))
 	for _, d := range existing {
 		if err := ctx.Err(); err != nil {
-			applog.Warn(ctx, "background drive attach stopped", err, "component", "drive")
+			applog.Warn(ctx, "background drive attach stopped", err, "component", applog.ComponentDrive)
 			return
 		}
 		if err := a.attachDrive(ctx, d); err != nil {
-			applog.Error(ctx, "drive attach failed", err, "component", "drive", "driveId", d.ID)
+			applog.Error(ctx, "drive attach failed", err, "component", applog.ComponentDrive, "driveId", d.ID)
 		}
 	}
-	applog.Info(ctx, "background drive attach complete", "component", "drive")
+	applog.Info(ctx, "background drive attach complete", "component", applog.ComponentDrive)
 }
 
 func (a *App) recordPlaybackDriveStatus(driveID, status, lastError string) {
@@ -124,7 +124,7 @@ func (a *App) recordDriveRuntimeStatus(driveID, status, lastError string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := a.cat.SetDriveRuntimeStatus(ctx, driveID, status, lastError); err != nil {
-		applog.Warn(ctx, "persist drive runtime status failed", err, "component", "drive", "driveId", driveID, "status", status)
+		applog.Warn(ctx, "persist drive runtime status failed", err, "component", applog.ComponentDrive, "driveId", driveID, "status", status)
 	}
 }
 
@@ -641,7 +641,7 @@ func (a *App) applyPendingDriveConfigLocked(driveID string, gate *driveOperation
 
 	if scopes&api.DriveConfigUpdateRuntime != 0 {
 		if err := safelyApplyDriveConfig(runtimeApply); err != nil {
-			applog.Error(context.Background(), "apply deferred runtime configuration failed", err, "component", "drive", "driveId", driveID)
+			applog.Error(context.Background(), "apply deferred runtime configuration failed", err, "component", applog.ComponentDrive, "driveId", driveID)
 		}
 	}
 	// At this point the old task generation is fully drained. Publish the latest
@@ -650,7 +650,7 @@ func (a *App) applyPendingDriveConfigLocked(driveID string, gate *driveOperation
 	a.refreshActiveDriveConfigAfterApply(driveID)
 	if scopes&api.DriveConfigUpdateScan != 0 {
 		if err := safelyApplyDriveConfig(scanApply); err != nil {
-			applog.Error(context.Background(), "apply deferred scan configuration failed", err, "component", "drive", "driveId", driveID)
+			applog.Error(context.Background(), "apply deferred scan configuration failed", err, "component", applog.ComponentDrive, "driveId", driveID)
 		}
 	}
 
@@ -666,7 +666,7 @@ func (a *App) applyPendingDriveConfigLocked(driveID string, gate *driveOperation
 	if scopes&api.DriveConfigUpdateRuntime != 0 {
 		a.notifyDriveRuntimeChanged(driveID)
 	}
-	applog.Info(context.Background(), "deferred drive configuration is now active", "component", "drive", "driveId", driveID)
+	applog.Info(context.Background(), "deferred drive configuration is now active", "component", applog.ComponentDrive, "driveId", driveID)
 }
 
 func (a *App) notifyDriveRuntimeChanged(driveID string) {
@@ -800,7 +800,7 @@ func (a *App) refreshActiveDriveConfigAfterApply(driveID string) {
 	defer cancel()
 	d, err := a.cat.GetDrive(ctx, driveID)
 	if err != nil {
-		applog.Warn(ctx, "refresh active drive configuration snapshot failed", err, "component", "drive", "driveId", driveID)
+		applog.Warn(ctx, "refresh active drive configuration snapshot failed", err, "component", applog.ComponentDrive, "driveId", driveID)
 		return
 	}
 	a.setActiveDriveConfig(d)
@@ -915,11 +915,11 @@ func (a *App) persistDriveCredentials(lease driveCredentialLease, updates map[st
 		a.proxy.InvalidateDriveLinks(lease.driveID)
 	}
 	if err != nil {
-		applog.Warn(persistCtx, "persist refreshed drive credentials failed", err, "component", "drive", "driveId", lease.driveID)
+		applog.Warn(persistCtx, "persist refreshed drive credentials failed", err, "component", applog.ComponentDrive, "driveId", lease.driveID)
 		return
 	}
 	if !applied {
-		applog.Warn(persistCtx, "discarded refreshed drive credentials because persisted anchor changed", nil, "component", "drive", "driveId", lease.driveID, "anchorKey", lease.state.anchorKey)
+		applog.Warn(persistCtx, "discarded refreshed drive credentials because persisted anchor changed", nil, "component", applog.ComponentDrive, "driveId", lease.driveID, "anchorKey", lease.state.anchorKey)
 		return
 	}
 	if value, ok := updates[lease.state.anchorKey]; ok {
@@ -1135,7 +1135,7 @@ func (a *App) attachDriveConfigUnlocked(ctx context.Context, d *catalog.Drive, r
 		d.Status = "error"
 		d.LastError = err.Error()
 		if persistErr := a.cat.SetDriveRuntimeStatus(ctx, d.ID, d.Status, d.LastError); persistErr != nil {
-			applog.Warn(ctx, "persist drive attach failure status failed", persistErr, "component", "drive", "driveId", d.ID)
+			applog.Warn(ctx, "persist drive attach failure status failed", persistErr, "component", applog.ComponentDrive, "driveId", d.ID)
 		}
 		return err
 	}
@@ -1143,7 +1143,7 @@ func (a *App) attachDriveConfigUnlocked(ctx context.Context, d *catalog.Drive, r
 	d.Status = "ok"
 	d.LastError = ""
 	if err := a.cat.SetDriveRuntimeStatus(ctx, d.ID, d.Status, d.LastError); err != nil {
-		applog.Warn(ctx, "persist drive attach success status failed", err, "component", "drive", "driveId", d.ID)
+		applog.Warn(ctx, "persist drive attach success status failed", err, "component", applog.ComponentDrive, "driveId", d.ID)
 	}
 	if a.proxy != nil {
 		a.proxy.InvalidateDrive(d.ID)
@@ -1212,7 +1212,7 @@ func (a *App) attachScriptCrawler(d *catalog.Drive, drv *scriptcrawler.Driver) {
 	}
 	scriptPath, err := scriptcrawler.ScriptPath(d.Credentials, filepath.Join(filepath.Dir(a.cfg.Storage.LocalPreviewDir), "crawler-scripts"))
 	if err != nil {
-		applog.Error(context.Background(), "invalid scriptcrawler script reference", err, "component", "scriptcrawler", "driveId", d.ID)
+		applog.Error(context.Background(), "invalid scriptcrawler script reference", err, "component", applog.ComponentCrawler, "driveId", d.ID)
 		return
 	}
 	proxyURL := strings.TrimSpace(d.Credentials["proxy"])
@@ -1261,7 +1261,7 @@ func (a *App) ensureScriptCrawlerNameTag(driveID, crawlerName string) {
 		defer cancel()
 		prefix := scriptcrawler.BuildVideoID(driveID, "")
 		if _, err := a.cat.EnsureCrawlerTagForVideoIDPrefix(bgCtx, prefix, tagName); err != nil {
-			applog.Warn(bgCtx, "ensure crawler name tag failed", err, "component", "scriptcrawler", "driveId", driveID, "tag", tagName)
+			applog.Warn(bgCtx, "ensure crawler name tag failed", err, "component", applog.ComponentCrawler, "driveId", driveID, "tag", tagName)
 		}
 	}()
 }
@@ -1536,7 +1536,8 @@ func (a *App) cancelDriveTasks(ctx context.Context, driveID string) bool {
 	}
 	stopped := canceled > 0 || queued || uploading || generating
 	applog.Info(ctx, "stopped drive tasks",
-		"component", "tasks",
+		"component", applog.ComponentDrive,
+		"stage", "tasks",
 		"driveId", driveID,
 		"stopped", stopped,
 		"canceledTasks", canceled,
@@ -1549,7 +1550,7 @@ func (a *App) cancelDriveTasks(ctx context.Context, driveID string) bool {
 
 func (a *App) stopAllDriveTasks(ctx context.Context) int {
 	if a.nightlyRunner != nil && a.nightlyRunner.StopCurrent() {
-		applog.Info(ctx, "requested nightly pipeline stop", "component", "tasks")
+		applog.Info(ctx, "requested nightly pipeline stop", "component", applog.ComponentDrive, "stage", "tasks")
 	}
 	stopped := 0
 	for _, driveID := range a.driveTaskIDs() {
@@ -1557,7 +1558,7 @@ func (a *App) stopAllDriveTasks(ctx context.Context) int {
 			stopped++
 		}
 	}
-	applog.Info(ctx, "stopped all drive tasks", "component", "tasks", "drives", stopped)
+	applog.Info(ctx, "stopped all drive tasks", "component", applog.ComponentDrive, "stage", "tasks", "drives", stopped)
 	return stopped
 }
 
@@ -1716,7 +1717,8 @@ func (a *App) listDriveDirChildren(ctx context.Context, driveID, parentID string
 		return drv.List(ctx, parentID)
 	}, readretry.Options{OnRetry: func(retry int, delay time.Duration, err error) {
 		applog.Warn(ctx, "directory listing read failed; retrying", err,
-			"component", "dirtree",
+			"component", applog.ComponentDrive,
+			"stage", "dirtree",
 			"driveId", driveID,
 			"directoryId", parentID,
 			"retry", retry,

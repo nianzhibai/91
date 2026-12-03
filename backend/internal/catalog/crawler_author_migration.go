@@ -60,7 +60,7 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.upd
 		return 0, err
 	}
 	if removed > 0 {
-		applog.Info(ctx, "cleared synthetic crawler author values", "component", "catalog", "stage", "migrate", "removed", removed)
+		applog.Info(ctx, "cleared synthetic crawler author values", "component", applog.ComponentCatalog, "stage", "migrate", "removed", removed)
 	}
 	return removed, nil
 }

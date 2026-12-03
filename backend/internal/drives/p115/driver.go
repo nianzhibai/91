@@ -189,7 +189,7 @@ func (d *Driver) listWithRetry(ctx context.Context, dirID string) (*[]sdk.File, 
 			return nil, err
 		}
 		applog.Warn(ctx, "list cooling down", err,
-			"component", "p115", "driveId", d.id, "dir", dirID, "cooldown", p115ListCooldown, "attempt", attempt+1)
+			"component", applog.ComponentDrive, "provider", "p115", "driveId", d.id, "dir", dirID, "cooldown", p115ListCooldown, "attempt", attempt+1)
 		if err := sleepContext(ctx, p115ListCooldown); err != nil {
 			return nil, err
 		}
@@ -408,7 +408,7 @@ func (d *Driver) ListDirsOnly(ctx context.Context, dirID string) ([]drives.Entry
 			// warning 让运维知道可能漏目录；正常网盘单层目录数远小于 1150。
 			if int64(resp.Count) > sdk.MaxDirPageLimit {
 				applog.Warn(ctx, "list-dirs exceeded first page; sub-dirs beyond first page may be missed", nil,
-					"component", "p115", "driveId", d.id, "dir", dirID, "total", resp.Count, "page", sdk.MaxDirPageLimit, "dirs_in_page", len(out))
+					"component", applog.ComponentDrive, "provider", "p115", "driveId", d.id, "dir", dirID, "total", resp.Count, "page", sdk.MaxDirPageLimit, "dirs_in_page", len(out))
 			}
 			return out, nil
 		}
@@ -416,7 +416,7 @@ func (d *Driver) ListDirsOnly(ctx context.Context, dirID string) ([]drives.Entry
 			return nil, fmt.Errorf("115 list dirs: %w", err)
 		}
 		applog.Warn(ctx, "list-dirs cooling down", err,
-			"component", "p115", "driveId", d.id, "dir", dirID, "cooldown", p115ListCooldown, "attempt", attempt+1)
+			"component", applog.ComponentDrive, "provider", "p115", "driveId", d.id, "dir", dirID, "cooldown", p115ListCooldown, "attempt", attempt+1)
 		if err := sleepContext(ctx, p115ListCooldown); err != nil {
 			return nil, err
 		}
@@ -574,7 +574,7 @@ func (d *Driver) GenerationStreamURL(ctx context.Context, fileID string, forceRe
 		if session == d.generationSession {
 			clear(d.generationCache)
 			applog.Warn(ctx, "hls disabled until next scan", err,
-				"component", "p115", "driveId", d.id, "fileId", fileID)
+				"component", applog.ComponentDrive, "provider", "p115", "driveId", d.id, "fileId", fileID)
 		}
 	}
 	// A concurrent resolution may succeed after another file disabled HLS.
@@ -671,7 +671,7 @@ func (d *Driver) fetchHLSMaster(ctx context.Context, fileID string) (string, []b
 		// is refused, and lets a genuinely invalid cookie surface as the
 		// permanent authentication failure it is.
 		applog.Warn(ctx, "hls unavailable", nil,
-			"component", "p115", "driveId", d.id, "fileId", fileID, "status", resp.StatusCode)
+			"component", applog.ComponentDrive, "provider", "p115", "driveId", d.id, "fileId", fileID, "status", resp.StatusCode)
 		return "", nil, fmt.Errorf("115 hls: %w: status=%d", drives.ErrGenerationStreamUnavailable, resp.StatusCode)
 	}
 	if len(body) > p115HLSMaxPlaylist {

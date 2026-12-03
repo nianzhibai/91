@@ -23,17 +23,17 @@ import (
 // generation and configuration tasks.
 func (a *App) scheduleScan(ctx context.Context, driveID string) bool {
 	if a.driveHasActiveWork(driveID) {
-		applog.Info(ctx, "skip duplicate scan request; drive has active work", "component", "scan", "driveId", driveID)
+		applog.Info(ctx, "skip duplicate scan request; drive has active work", "component", applog.ComponentScan, "driveId", driveID)
 		return false
 	}
 	taskCtx, done, admitted := a.registerDriveTaskContext(ctx, driveID, driveTaskScopeScan)
 	if !admitted {
-		applog.Warn(ctx, "reject scan; drive configuration update in progress", nil, "component", "scan", "driveId", driveID)
+		applog.Warn(ctx, "reject scan; drive configuration update in progress", nil, "component", applog.ComponentScan, "driveId", driveID)
 		return false
 	}
 	if !a.beginDriveScanOrCrawl(driveID) {
 		done()
-		applog.Info(ctx, "skip duplicate scan request; drive already queued or running", "component", "scan", "driveId", driveID)
+		applog.Info(ctx, "skip duplicate scan request; drive already queued or running", "component", applog.ComponentScan, "driveId", driveID)
 		return false
 	}
 
@@ -51,12 +51,12 @@ func (a *App) scheduleScan(ctx context.Context, driveID string) bool {
 func (a *App) runScan(ctx context.Context, driveID string) scanjob.Result {
 	taskCtx, done, admitted := a.registerDriveTaskContext(ctx, driveID, driveTaskScopeScan)
 	if !admitted {
-		applog.Warn(ctx, "reject direct scan; drive configuration update in progress", nil, "component", "scan", "driveId", driveID)
+		applog.Warn(ctx, "reject direct scan; drive configuration update in progress", nil, "component", applog.ComponentScan, "driveId", driveID)
 		return skippedScanResult(driveID, "配置正在更新，本次扫描已跳过")
 	}
 	defer done()
 	if !a.beginDriveScanOrCrawl(driveID) {
-		applog.Info(ctx, "skip direct scan; drive already queued or running", "component", "scan", "driveId", driveID)
+		applog.Info(ctx, "skip direct scan; drive already queued or running", "component", applog.ComponentScan, "driveId", driveID)
 		return skippedScanResult(driveID, "该网盘已有扫描任务，本次扫描已跳过")
 	}
 	defer a.endDriveScanOrCrawl(driveID)
@@ -69,7 +69,7 @@ func skippedScanResult(driveID, message string) scanjob.Result {
 }
 
 func (a *App) runScanWithTaskContext(ctx context.Context, driveID string) (report scanjob.Result) {
-	ctx = applog.NewTask(ctx, "scan", driveID)
+	ctx = applog.NewTask(ctx, applog.ComponentScan, driveID)
 	applog.Info(ctx, "Scan started")
 	report = scanjob.Result{DriveID: driveID, State: scanjob.Succeeded, StartedAt: time.Now()}
 	defer func() {
@@ -255,7 +255,7 @@ func (a *App) scanDrive(
 	scan.OnProgress = func(stats scanner.Stats) {
 		a.updateDriveScanProgress(drv.ID(), stats.Scanned, stats.Added)
 	}
-	applog.Info(ctx, "starting drive scan", "component", "scan", "driveId", drv.ID(), "rootId", driveConfig.RootID, "skipDirs", len(driveConfig.SkipDirIDs))
+	applog.Info(ctx, "starting drive scan", "component", applog.ComponentScan, "driveId", drv.ID(), "rootId", driveConfig.RootID, "skipDirs", len(driveConfig.SkipDirIDs))
 	return scan.Scan(ctx, driveConfig.RootID)
 }
 
@@ -277,7 +277,7 @@ func (a *App) cleanupScanResult(
 	mode := missingFileCleanupMode(result.Snapshot)
 	if mode == catalog.MissingFileCleanupConfirmTwice {
 		applog.Warn(ctx, "guarded stale cleanup", nil,
-			"component", "scan",
+			"component", applog.ComponentScan,
 			"stage", "presence_cleanup",
 			"driveId", drv.ID(),
 			"driveKind", drv.Kind(),
@@ -288,7 +288,7 @@ func (a *App) cleanupScanResult(
 	}
 	if protectUnlocated {
 		applog.Info(ctx, "protecting unlocated videos during cleanup",
-			"component", "scan",
+			"component", applog.ComponentScan,
 			"stage", "presence_cleanup",
 			"driveId", drv.ID(),
 			"driveKind", drv.Kind(),
@@ -318,7 +318,7 @@ func (a *App) cleanupScanResult(
 			modeName = "immediate"
 		}
 		applog.Info(ctx, "removed stale videos",
-			"component", "scan",
+			"component", applog.ComponentScan,
 			"stage", "presence_cleanup",
 			"driveId", drv.ID(),
 			"driveKind", drv.Kind(),
@@ -411,7 +411,7 @@ func (a *App) cleanupSkippedDriveVideos(
 	}
 	if exactRemoved > 0 {
 		applog.Info(ctx, "removed skipped-directory videos",
-			"component", "scan",
+			"component", applog.ComponentScan,
 			"stage", "skip_cleanup",
 			"driveId", drv.ID(),
 			"removed", exactRemoved,
@@ -493,7 +493,7 @@ func (a *App) cleanupLegacySkippedDirectory(
 		videoExtensions = a.cfg.Scanner.VideoExtensions
 	}
 	scan := scanner.New(a.cat, drv, videoExtensions, currentDirIDs, nil)
-	scan.LogPrefix = "skip-cleanup"
+	scan.StagePrefix = "skip_cleanup"
 	a.configureScannerRetries(scan, drv, rateLimitBudget)
 	snapshot, _, discoverErr := scan.Discover(ctx, skippedDirID)
 	if err := ctx.Err(); err != nil {
@@ -516,7 +516,7 @@ func (a *App) cleanupLegacySkippedDirectory(
 	}
 	if legacyRemoved > 0 {
 		applog.Info(ctx, "removed legacy skipped-directory videos",
-			"component", "scan",
+			"component", applog.ComponentScan,
 			"stage", "skip_cleanup",
 			"driveId", drv.ID(),
 			"dirId", skippedDirID,
@@ -529,7 +529,7 @@ func (a *App) cleanupLegacySkippedDirectory(
 			return legacyRemoved, false, discoverErr
 		}
 		applog.Warn(ctx, "legacy skipped-directory discovery incomplete", discoverErr,
-			"component", "scan",
+			"component", applog.ComponentScan,
 			"stage", "skip_cleanup",
 			"driveId", drv.ID(),
 			"dirId", skippedDirID,
@@ -538,7 +538,7 @@ func (a *App) cleanupLegacySkippedDirectory(
 	}
 	if !snapshot.Complete() {
 		applog.Warn(ctx, "legacy skipped-directory discovery incomplete", nil,
-			"component", "scan",
+			"component", applog.ComponentScan,
 			"stage", "skip_cleanup",
 			"driveId", drv.ID(),
 			"dirId", skippedDirID,

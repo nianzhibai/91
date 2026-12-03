@@ -425,11 +425,11 @@ func (s *Server) storeShortsFeed(token string, videoIDs []string) {
 	}
 	ctx := context.Background()
 	if err := s.Catalog.SaveShortsFeed(ctx, token, videoIDs, now); err != nil {
-		applog.Warn(ctx, "persist shorts feed session failed", err, "component", "shorts")
+		applog.Warn(ctx, "persist shorts feed session failed", err, "component", applog.ComponentAPI, "stage", "shorts")
 		return
 	}
 	if err := s.Catalog.PruneShortsFeeds(ctx, now.Add(-shortsFeedTTL), maxShortsFeedSessions); err != nil {
-		applog.Warn(ctx, "prune persisted shorts feed sessions failed", err, "component", "shorts")
+		applog.Warn(ctx, "prune persisted shorts feed sessions failed", err, "component", applog.ComponentAPI, "stage", "shorts")
 	}
 }
 
@@ -463,11 +463,11 @@ func (s *Server) persistShortsFeedSnapshot(token string, snapshot *catalog.Short
 	}
 	ctx := context.Background()
 	if err := s.Catalog.SaveShortsFeedSnapshot(ctx, token, snapshot, now); err != nil {
-		applog.Warn(ctx, "persist shorts feed session failed", err, "component", "shorts")
+		applog.Warn(ctx, "persist shorts feed session failed", err, "component", applog.ComponentAPI, "stage", "shorts")
 		return
 	}
 	if err := s.Catalog.PruneShortsFeeds(ctx, now.Add(-shortsFeedTTL), maxShortsFeedSessions); err != nil {
-		applog.Warn(ctx, "prune persisted shorts feed sessions failed", err, "component", "shorts")
+		applog.Warn(ctx, "prune persisted shorts feed sessions failed", err, "component", applog.ComponentAPI, "stage", "shorts")
 	}
 }
 
@@ -495,7 +495,7 @@ func (s *Server) loadPersistedShortsFeedSnapshot(token string, now time.Time) *c
 	ctx := context.Background()
 	snapshot, lastAccess, err := s.Catalog.LoadShortsFeedSnapshot(ctx, token)
 	if err != nil {
-		applog.Warn(ctx, "load persisted shorts feed session failed", err, "component", "shorts")
+		applog.Warn(ctx, "load persisted shorts feed session failed", err, "component", applog.ComponentAPI, "stage", "shorts")
 		return nil
 	}
 	if snapshot == nil {
@@ -503,12 +503,12 @@ func (s *Server) loadPersistedShortsFeedSnapshot(token string, now time.Time) *c
 	}
 	if snapshot.Total() == 0 || now.Sub(lastAccess) >= shortsFeedTTL {
 		if err := s.Catalog.DeleteShortsFeed(ctx, token); err != nil {
-			applog.Warn(ctx, "delete expired shorts feed session failed", err, "component", "shorts")
+			applog.Warn(ctx, "delete expired shorts feed session failed", err, "component", applog.ComponentAPI, "stage", "shorts")
 		}
 		return nil
 	}
 	if err := s.Catalog.TouchShortsFeed(ctx, token, now); err != nil {
-		applog.Warn(ctx, "touch persisted shorts feed session failed", err, "component", "shorts")
+		applog.Warn(ctx, "touch persisted shorts feed session failed", err, "component", applog.ComponentAPI, "stage", "shorts")
 	}
 	return snapshot
 }
@@ -518,7 +518,7 @@ func (s *Server) touchPersistedShortsFeed(token string, now time.Time) {
 		return
 	}
 	if err := s.Catalog.TouchShortsFeed(context.Background(), token, now); err != nil {
-		applog.Warn(context.Background(), "touch persisted shorts feed session failed", err, "component", "shorts")
+		applog.Warn(context.Background(), "touch persisted shorts feed session failed", err, "component", applog.ComponentAPI, "stage", "shorts")
 	}
 }
 

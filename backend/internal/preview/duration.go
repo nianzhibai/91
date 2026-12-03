@@ -40,7 +40,7 @@ func (w *ThumbnailJob) ProbeDuration(ctx context.Context, video *catalog.Video) 
 	if w.skipIfRateLimited() {
 		return generation.StepPaused
 	}
-	ctx = applog.WithFields(applog.NewTask(ctx, "media-metadata", generationDriveID(w.Drive)), applog.Fields{VideoID: video.ID, FileID: video.FileID})
+	ctx = applog.WithFields(applog.NewTask(ctx, applog.ComponentMedia, generationDriveID(w.Drive)), applog.Fields{VideoID: video.ID, FileID: video.FileID, Stage: "duration"})
 	duration, err := normalizedStoredDuration(ctx, w.Catalog, video)
 	if err == nil && duration > 0 {
 		return generation.StepSettled
@@ -62,7 +62,7 @@ func (w *ThumbnailJob) ProbeDuration(ctx context.Context, video *catalog.Video) 
 		return generation.StepPaused
 	}
 	applog.Error(ctx, "Duration backfill failed: "+video.Title, err,
-		"component", "media-metadata", "driveId", video.DriveID, "videoId", video.ID, "stage", "duration")
+		"component", applog.ComponentMedia, "driveId", video.DriveID, "videoId", video.ID, "stage", "duration")
 	if w.pauseForProviderError(err, "duration", video.Title) {
 		return generation.StepPaused
 	}
@@ -85,6 +85,6 @@ func (w *ThumbnailJob) probeDuration(ctx context.Context, video *catalog.Video, 
 		return generation.StepPaused
 	}
 	applog.Error(ctx, "Thumbnail duration probe failed: "+video.Title, err,
-		"component", "thumb", "driveId", generationDriveID(w.Drive), "videoId", video.ID, "stage", "probe")
+		"component", applog.ComponentMedia, "asset", "thumbnail", "driveId", generationDriveID(w.Drive), "videoId", video.ID, "stage", "probe")
 	return generation.StepUnsettled
 }

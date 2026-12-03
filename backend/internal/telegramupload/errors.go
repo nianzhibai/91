@@ -46,7 +46,7 @@ func logFailure(ctx context.Context, videoID, driveID string, err error) {
 		cause = direct.cause
 	}
 	applog.Error(ctx, err.Error(), failure(stage, diagnosticText(cause), cause),
-		"component", "telegram-upload",
+		"component", applog.ComponentTelegram,
 		"videoId", videoID,
 		"driveId", driveID,
 		"stage", stage,

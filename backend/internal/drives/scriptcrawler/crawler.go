@@ -301,7 +301,7 @@ func (c *Crawler) RunTask(ctx context.Context, t *Task, followUp func(context.Co
 		return nil, errors.New("invalid or already executed crawler task")
 	}
 	t.executed = true
-	ctx = applog.WithFields(ctx, applog.Fields{TaskID: t.Result.TaskID, DriveID: t.Result.DriveID, Component: "scriptcrawler"})
+	ctx = applog.WithFields(ctx, applog.Fields{TaskID: t.Result.TaskID, DriveID: t.Result.DriveID, Component: applog.ComponentCrawler})
 	runCtx, cancel := context.WithTimeoutCause(ctx, c.cfg.RunTimeout, errCrawlTimeLimit)
 	// User stops must reach acquisition before CancelTask/StopTasks return.
 	// AfterFunc still handles cancellation inherited from the prepare context.
@@ -452,11 +452,11 @@ func (c *Crawler) crawl(ctx, processingCtx context.Context, t *Task) error {
 		}
 		switch diagnostic.Level {
 		case "error":
-			applog.Error(ctx, diagnostic.Message, nil, "component", "scriptcrawler:script", "stage", "script")
+			applog.Error(ctx, diagnostic.Message, nil, "component", applog.ComponentCrawler, "stage", "script")
 		case "warning":
-			applog.Warn(ctx, diagnostic.Message, nil, "component", "scriptcrawler:script", "stage", "script")
+			applog.Warn(ctx, diagnostic.Message, nil, "component", applog.ComponentCrawler, "stage", "script")
 		default:
-			applog.Info(ctx, diagnostic.Message, "component", "scriptcrawler:script", "stage", "script")
+			applog.Info(ctx, diagnostic.Message, "component", applog.ComponentCrawler, "stage", "script")
 		}
 	}})
 	if err != nil {

@@ -28,7 +28,7 @@ type localAssetReconciliationStats struct {
 // persisted marker exists, startup performs no thumbnail directory scan.
 func (a *App) runStartupThumbnailNormalization(ctx context.Context) {
 	if _, err := a.normalizeLegacyThumbnailFiles(ctx); err != nil {
-		applog.Error(ctx, "legacy thumbnail migration failed", err, "component", "thumbnail-maintenance")
+		applog.Error(ctx, "legacy thumbnail migration failed", err, "component", applog.ComponentMedia, "stage", "thumbnail_reconcile")
 	}
 }
 
@@ -53,7 +53,8 @@ func (a *App) reconcileLocalGeneratedAssets(ctx context.Context) (int, error) {
 		return resets, errors.Join(reconcileErr, err)
 	}
 	applog.Info(ctx, "waking drives for repaired assets",
-		"component", "asset-reconciliation",
+		"component", applog.ComponentMedia,
+		"stage", "reconcile",
 		"thumbnailResets", thumbnailStats.Reset,
 		"previewResets", previewStats.Reset,
 	)
@@ -93,7 +94,8 @@ func (a *App) normalizeLegacyThumbnailFiles(ctx context.Context) (mediaasset.Thu
 		return stats, fmt.Errorf("write migration marker: %w", err)
 	}
 	applog.Info(ctx, "legacy thumbnail normalization completed",
-		"component", "thumbnail-maintenance",
+		"component", applog.ComponentMedia,
+		"stage", "thumbnail_reconcile",
 		"scanned", stats.Scanned,
 		"normalized", stats.Normalized,
 	)
@@ -141,7 +143,8 @@ func (a *App) reconcileMissingLocalThumbnailFiles(ctx context.Context) (localAss
 		return stats, fmt.Errorf("reset missing local thumbnails: %w", err)
 	}
 	applog.Info(ctx, "reconciled local thumbnails",
-		"component", "thumbnail-maintenance",
+		"component", applog.ComponentMedia,
+		"stage", "thumbnail_reconcile",
 		"scanned", stats.Scanned,
 		"present", stats.Present,
 		"missing", stats.Missing,
@@ -206,7 +209,8 @@ func (a *App) reconcileMissingLocalPreviewFiles(ctx context.Context) (localAsset
 		return stats, fmt.Errorf("reset missing local previews: %w", err)
 	}
 	applog.Info(ctx, "reconciled local previews",
-		"component", "preview-maintenance",
+		"component", applog.ComponentMedia,
+		"stage", "preview_reconcile",
 		"scanned", stats.Scanned,
 		"present", stats.Present,
 		"missing", stats.Missing,

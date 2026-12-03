@@ -172,14 +172,14 @@ func (c *Importer) Import(downloadCtx, ctx context.Context, item Item) (ImportOu
 		thumbPath, err = c.cfg.Driver.ThumbPath(thumbFile)
 		if err == nil {
 			if _, err := c.materializeMedia(ctx, *item.Thumbnail, thumbPath); err != nil {
-				applog.Warn(ctx, "thumbnail download failed", err, "component", "scriptcrawler", "driveId", c.cfg.Driver.ID(), "videoId", videoID, "stage", "import", "source_id", sourceID)
+				applog.Warn(ctx, "thumbnail download failed", err, "component", applog.ComponentCrawler, "driveId", c.cfg.Driver.ID(), "videoId", videoID, "stage", "import", "source_id", sourceID)
 			} else if c.cfg.CommonThumbDir != "" {
 				if err := os.MkdirAll(c.cfg.CommonThumbDir, 0o755); err != nil {
-					applog.Warn(ctx, "common thumbs mkdir failed", err, "component", "scriptcrawler", "driveId", c.cfg.Driver.ID(), "stage", "import")
+					applog.Warn(ctx, "common thumbs mkdir failed", err, "component", applog.ComponentCrawler, "driveId", c.cfg.Driver.ID(), "stage", "import")
 				} else {
 					dst := mediaasset.ThumbnailPathInDir(c.cfg.CommonThumbDir, videoID)
 					if err := mediaasset.NormalizeThumbnailJPEG(thumbPath, dst); err != nil {
-						applog.Warn(ctx, "normalize thumbnail failed", err, "component", "scriptcrawler", "driveId", c.cfg.Driver.ID(), "videoId", videoID, "stage", "import", "source_id", sourceID)
+						applog.Warn(ctx, "normalize thumbnail failed", err, "component", applog.ComponentCrawler, "driveId", c.cfg.Driver.ID(), "videoId", videoID, "stage", "import", "source_id", sourceID)
 					} else {
 						commonThumbPath = dst
 						thumbReady = true
@@ -244,7 +244,7 @@ func (c *Importer) Import(downloadCtx, ctx context.Context, item Item) (ImportOu
 	}
 	if len(tagAssignments) > 0 {
 		if _, err := c.cfg.Catalog.AddVideoTagAssignments(ctx, v.ID, tagAssignments); err != nil {
-			applog.Warn(ctx, "attach tags failed", err, "component", "scriptcrawler", "driveId", c.cfg.Driver.ID(), "videoId", v.ID, "stage", "import", "source_id", sourceID)
+			applog.Warn(ctx, "attach tags failed", err, "component", applog.ComponentCrawler, "driveId", c.cfg.Driver.ID(), "videoId", v.ID, "stage", "import", "source_id", sourceID)
 		} else {
 			for _, a := range tagAssignments {
 				v.Tags = append(v.Tags, a.Label)
@@ -253,7 +253,7 @@ func (c *Importer) Import(downloadCtx, ctx context.Context, item Item) (ImportOu
 	}
 	if crawlerTagLabel != "" {
 		if _, err := c.cfg.Catalog.EnsureCrawlerTagForVideo(ctx, v.ID, crawlerTagLabel); err != nil {
-			applog.Warn(ctx, "attach crawler tag failed", err, "component", "scriptcrawler", "driveId", c.cfg.Driver.ID(), "videoId", v.ID, "stage", "import", "source_id", sourceID, "tag", crawlerTagLabel)
+			applog.Warn(ctx, "attach crawler tag failed", err, "component", applog.ComponentCrawler, "driveId", c.cfg.Driver.ID(), "videoId", v.ID, "stage", "import", "source_id", sourceID, "tag", crawlerTagLabel)
 		} else {
 			seen := false
 			for _, label := range v.Tags {
@@ -369,7 +369,7 @@ func (c *Importer) RestoreRequestedVideos(ctx context.Context) (int, error) {
 			continue
 		}
 		restored++
-		applog.Info(ctx, "restored retained video", "component", "scriptcrawler", "driveId", c.cfg.Driver.ID(), "videoId", request.ID, "fileId", fileID, "stage", "restore", "size", file.size)
+		applog.Info(ctx, "restored retained video", "component", applog.ComponentCrawler, "driveId", c.cfg.Driver.ID(), "videoId", request.ID, "fileId", fileID, "stage", "restore", "size", file.size)
 	}
 	return restored, errors.Join(restoreErrors...)
 }
@@ -392,7 +392,7 @@ func (c *Importer) restoreCrawlerThumbnail(ctx context.Context, video *catalog.V
 			return false
 		}
 		if err := mediaasset.NormalizeThumbnailJPEG(source, mediaasset.ThumbnailPathInDir(c.cfg.CommonThumbDir, video.ID)); err != nil {
-			applog.Warn(ctx, "restore thumbnail failed", err, "component", "scriptcrawler", "driveId", c.cfg.Driver.ID(), "videoId", video.ID, "stage", "restore")
+			applog.Warn(ctx, "restore thumbnail failed", err, "component", applog.ComponentCrawler, "driveId", c.cfg.Driver.ID(), "videoId", video.ID, "stage", "restore")
 			return false
 		}
 		return true

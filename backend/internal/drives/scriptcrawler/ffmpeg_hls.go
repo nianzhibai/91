@@ -28,7 +28,7 @@ func (c *Importer) ffmpegHLSInputOptions(ctx context.Context) []string {
 
 		caps, err := probeFFmpegHLSCapabilities(probeCtx, c.cfg.FFmpegPath)
 		if err != nil {
-			applog.Warn(probeCtx, "inspect ffmpeg HLS capabilities failed; using legacy-compatible options", err, "component", "scriptcrawler")
+			applog.Warn(probeCtx, "inspect ffmpeg HLS capabilities failed; using legacy-compatible options", err, "component", applog.ComponentCrawler, "stage", "hls")
 			return
 		}
 		c.hlsCaps = caps
