@@ -23,7 +23,7 @@ func (f frontendTransport) RoundTrip(r *http.Request) (*http.Response, error) { 
 
 func frontendArchive(t *testing.T, name, version string) []byte {
 	t.Helper()
-	manifest := frontend.Manifest{FormatVersion: 1, Name: name, Version: version, APIMin: "1.0.0", APIMax: "2.0.0"}
+	manifest := frontend.Manifest{FormatVersion: 1, Name: name, Version: version, APIMin: "2.0.0", APIMax: "3.0.0"}
 	metadata, _ := json.Marshal(manifest)
 	var archive bytes.Buffer
 	gz := gzip.NewWriter(&archive)

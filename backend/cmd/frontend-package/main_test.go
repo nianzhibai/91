@@ -17,7 +17,7 @@ import (
 
 func writeArchive(t *testing.T, directory, name, version string) string {
 	t.Helper()
-	manifest := frontend.Manifest{FormatVersion: 1, Name: name, Version: version, APIMin: "1.0.0", APIMax: "2.0.0"}
+	manifest := frontend.Manifest{FormatVersion: 1, Name: name, Version: version, APIMin: "2.0.0", APIMax: "3.0.0"}
 	metadata, _ := json.Marshal(manifest)
 	var buffer bytes.Buffer
 	gz := gzip.NewWriter(&buffer)

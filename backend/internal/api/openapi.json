@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "91 client API",
-    "version": "1.0.0",
+    "version": "2.0.0",
     "description": "The official and custom frontends use this contract. API versioning is reported by /api/server; current resource paths remain /api, /admin/api and /p. Page routing belongs to the client. Setup is public only until the first administrator is created. Management endpoints always verify administrator permissions. See docs/CUSTOM_FRONTEND.md for deployment, playback and task workflows."
   },
   "servers": [

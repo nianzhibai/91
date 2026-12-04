@@ -110,7 +110,7 @@ docker compose -f docker-compose.yml -f compose.frontend.yml up -d
 ```bash
 npm run build:client
 npm pack ./sdk --pack-destination /tmp
-# 在自己的前端工程安装生成的 /tmp/91-client-1.0.0.tgz
+# 在自己的前端工程安装生成的 /tmp/91-client-2.0.0.tgz
 ```
 
 ```ts
@@ -118,7 +118,7 @@ import { createClient, APIResponseError } from "@91/client";
 
 const client = createClient(); // 默认同源；baseURL 可指定后端的 HTTP(S) origin
 const info = await client.server();
-if (!info.apiVersion.startsWith("1.")) throw new Error("需要 API v1");
+if (!info.apiVersion.startsWith("2.")) throw new Error("需要 API v2");
 
 await client.auth.login(username, password);
 const { items } = await client.videos.list(1, 12, { q: "搜索词" });
@@ -142,7 +142,7 @@ await client.admin.updateSettings({ theme: "light" });
 
 `GET /api/server` 返回应用版本、API 版本和入口；`GET /api/openapi.json` 提供 OpenAPI 3.1 文档。源文件为 [`openapi.json`](../backend/internal/api/openapi.json)，测试覆盖路由、SDK 列表及日志请求参数、核心响应 DTO 的字段、类型与可选性。服务间 `/peer` 协议使用单独的接收令牌，不属于浏览器管理会话接口。
 
-当前契约版本为 `1.0.0`，由 [`httpapi.Version`](../backend/internal/httpapi/version.go) 定义，独立于前端包版本。认证入口为 `/api/auth/*`，视频和设置为 `/api/*`，媒体为 `/p/*`；需要管理员的接口全部位于 `/admin/api/*`，`/api/*` 只包含公开和普通用户接口。`1.0.0` 在首个包含独立前端的应用版本发布时冻结，之后破坏性契约变化需要更新 API 主版本、文档及 SDK；新增可选字段不要求客户端升级。
+当前契约版本为 `2.0.0`，由 [`httpapi.Version`](../backend/internal/httpapi/version.go) 定义，独立于前端包版本。认证入口为 `/api/auth/*`，视频和设置为 `/api/*`，媒体为 `/p/*`；需要管理员的接口全部位于 `/admin/api/*`，`/api/*` 只包含公开和普通用户接口。破坏性契约变化会递增 API 主版本，并同步更新文档、SDK 及前端兼容范围；新增可选字段不要求客户端升级。
 
 | 流程 | 约定 |
 | --- | --- |

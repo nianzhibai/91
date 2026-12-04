@@ -88,9 +88,9 @@ GitHub Release 必须同时提供 `frontend.tar.gz` 与 `frontend.tar.gz.sha256`
 {
   "formatVersion": 1,
   "name": "91-web",
-  "version": "1.0.0",
-  "apiMin": "1.0.0",
-  "apiMaxExclusive": "2.0.0"
+  "version": "2.0.0",
+  "apiMin": "2.0.0",
+  "apiMaxExclusive": "3.0.0"
 }
 ```
 

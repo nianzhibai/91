@@ -168,7 +168,7 @@ settings.onsubmit = event => {
 
 void run(async () => {
   const info = await client.server();
-  if (!info.apiVersion.startsWith("1.")) throw new Error("此客户端需要 API v1");
+  if (!info.apiVersion.startsWith("2.")) throw new Error("此客户端需要 API v2");
   const [setup, preferences] = await Promise.all([client.auth.setupStatus(), client.settings.theme()]);
   theme(preferences.theme);
   setupRequired = setup.required;

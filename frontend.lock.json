@@ -4,14 +4,14 @@
     {
       "repository": "https://github.com/nianzhibai/91-web",
       "name": "91-web",
-      "version": "v1.0.1",
-      "sha256": "f474a1d10b5abfc54e148f67453826efeea3828926ec0d737504fcbd6023c8cd"
+      "version": "v2.0.0",
+      "sha256": "be3e577437aa10e1510cdbe224d8698606ca85ac9e48a5bbc8bd7bc4eab80db0"
     },
     {
       "repository": "https://github.com/nianzhibai/91-web-nostalgic",
       "name": "91-web-nostalgic",
-      "version": "v1.0.1",
-      "sha256": "f97bdafe0298ceca6075ec1519b010214326928ed5386544c70038b9db083e72"
+      "version": "v2.0.0",
+      "sha256": "eae98b4d02cc83aa58c502984c93d677bac0793fcc511e6437ec9a4492aae9a4"
     }
   ]
 }
