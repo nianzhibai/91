@@ -70,12 +70,17 @@ type Manager struct {
 	telegramRoot string
 }
 
+// NewManager loads path read-only without mutating disk. Like other legacy
+// startup inputs (server.admin, storage.db_path, Bot API telegram), it accepts
+// previously legal logging.max_total_size_mb values via ParseStartup so startup
+// callers can run MigrateLegacyLogMaxTotalSize before SyncTemplate; live saves
+// (ReplaceYAML) and reloads (Reload) continue to enforce strict Parse.
 func NewManager(path string) (*Manager, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
-	parsed, err := Parse(data)
+	parsed, _, err := ParseStartup(data)
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +112,7 @@ func DefaultLiveSettings() LiveSettings {
 		NightlyTimezone:       DefaultNightlyTimezone,
 		GenerationConcurrency: DefaultGenerationConcurrency,
 		LogLevel:              "info",
-		LogMaxTotalSizeMB:     30,
+		LogMaxTotalSizeMB:     DefaultLogMaxTotalSizeMB,
 		LogRetentionDays:      14,
 	}
 }

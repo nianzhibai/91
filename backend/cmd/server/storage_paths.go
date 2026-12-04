@@ -30,7 +30,7 @@ func runStoragePathsCommand(args []string, out, errorOut io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("read existing configuration: %w", err)
 	}
-	cfg, err := config.Parse(data)
+	cfg, _, err := config.ParseStartup(data)
 	if err != nil {
 		return fmt.Errorf("parse configuration: %w", err)
 	}

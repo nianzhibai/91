@@ -44,7 +44,7 @@ func runFrontendCommand(args []string, out, errorOut io.Writer) error {
 	if err != nil {
 		return err
 	}
-	cfg, err := config.Parse(data)
+	cfg, _, err := config.ParseStartup(data)
 	if err != nil {
 		return err
 	}

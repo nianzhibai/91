@@ -129,13 +129,35 @@ func TestParseRejectsInvalidLoggingSettings(t *testing.T) {
 		"logging:\n  level: verbose\n",
 		"logging:\n  console_format: xml\n",
 		"logging:\n  max_total_size_mb: -1\n",
-		"logging:\n  max_total_size_mb: 10241\n",
+		"logging:\n  max_total_size_mb: 29\n",
+		"logging:\n  max_total_size_mb: 501\n",
 		"logging:\n  retention_days: -1\n",
 		"logging:\n  retention_days: 3651\n",
 	}
 	for _, data := range tests {
 		if _, err := Parse([]byte(data)); err == nil {
 			t.Fatalf("Parse(%q) succeeded, want validation error", data)
+		}
+	}
+}
+
+func TestParseAcceptsLoggingSizeBounds(t *testing.T) {
+	tests := []struct {
+		source string
+		want   int
+	}{
+		{"logging:\n  max_total_size_mb: 0\n", 30},
+		{"logging:\n  max_total_size_mb: 30\n", 30},
+		{"logging:\n  max_total_size_mb: 256\n", 256},
+		{"logging:\n  max_total_size_mb: 500\n", 500},
+	}
+	for _, tc := range tests {
+		cfg, err := Parse([]byte(tc.source))
+		if err != nil {
+			t.Fatalf("Parse(%q) failed: %v", tc.source, err)
+		}
+		if cfg.Logging.MaxTotalSizeMB != tc.want {
+			t.Fatalf("Parse(%q).Logging.MaxTotalSizeMB = %d, want %d", tc.source, cfg.Logging.MaxTotalSizeMB, tc.want)
 		}
 	}
 }

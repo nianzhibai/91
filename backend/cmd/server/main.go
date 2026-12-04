@@ -63,7 +63,7 @@ func main() {
 	if err != nil {
 		exitFatal("resolve startup directory", err)
 	}
-	fileConfig, cfg, err := loadApplicationConfig(cfgPath, workingDir)
+	fileConfig, cfg, err := loadStartupApplicationConfig(cfgPath, workingDir)
 	if err != nil {
 		exitFatal("load config", err)
 	}
@@ -83,7 +83,7 @@ func main() {
 	// rollback. The config read before ApplyPendingRestore may have belonged to
 	// the opposite side of the directory switch.
 	if appliedRestore != nil || pendingRestoreAtStartup {
-		fileConfig, cfg, err = loadApplicationConfig(cfgPath, workingDir)
+		fileConfig, cfg, err = loadStartupApplicationConfig(cfgPath, workingDir)
 		if err != nil {
 			if appliedRestore != nil {
 				if rollbackErr := backup.RollbackAppliedRestore(appliedRestore, err); rollbackErr != nil {
@@ -560,6 +560,18 @@ func loadApplicationConfig(path, workingDir string) (*config.Config, *config.Con
 	if err != nil {
 		return nil, nil, err
 	}
+	return resolveApplicationConfig(fileConfig, workingDir)
+}
+
+func loadStartupApplicationConfig(path, workingDir string) (*config.Config, *config.Config, error) {
+	fileConfig, _, err := config.LoadStartup(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	return resolveApplicationConfig(fileConfig, workingDir)
+}
+
+func resolveApplicationConfig(fileConfig *config.Config, workingDir string) (*config.Config, *config.Config, error) {
 	runtimeStorage, err := config.ResolveStoragePaths(fileConfig.Storage, workingDir)
 	if err != nil {
 		return nil, nil, err

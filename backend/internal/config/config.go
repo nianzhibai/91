@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nianzhibai/91/backend/internal/applog"
 	"github.com/nianzhibai/91/backend/internal/atomicfile"
 	"github.com/nianzhibai/91/backend/internal/localpath"
 	"github.com/nianzhibai/91/backend/internal/schedule"
@@ -21,6 +22,10 @@ const (
 	DefaultNightlyTimezone       = schedule.DefaultTimezone
 	DefaultGenerationConcurrency = 1
 	MaxGenerationConcurrency     = 5
+	// Mirrored by the admin settings range in 91-web (src/admin/settings/configYaml.ts).
+	DefaultLogMaxTotalSizeMB = applog.DefaultMaxTotalSizeBytes / (1024 * 1024)
+	MinLogMaxTotalSizeMB     = 30
+	MaxLogMaxTotalSizeMB     = 500
 )
 
 var ErrInvalidNightlyStartTime = errors.New("nightly start time must use HH:mm")
@@ -109,10 +114,15 @@ func setScalarNode(parent *yaml.Node, key, tag, value string) {
 	}
 	for i := 0; i+1 < len(parent.Content); i += 2 {
 		if parent.Content[i].Value == key {
-			parent.Content[i+1].Kind = yaml.ScalarNode
-			parent.Content[i+1].Tag = tag
-			parent.Content[i+1].Value = value
-			parent.Content[i+1].Content = nil
+			target := parent.Content[i+1]
+			if target.Kind == yaml.AliasNode || target.Tag != tag {
+				target.Style = 0
+			}
+			target.Kind = yaml.ScalarNode
+			target.Tag = tag
+			target.Value = value
+			target.Content = nil
+			target.Alias = nil
 			return
 		}
 	}
@@ -134,7 +144,7 @@ type Logging struct {
 	Level          string `yaml:"level"`
 	ConsoleFormat  string `yaml:"console_format"`
 	FileEnabled    *bool  `yaml:"file_enabled"`
-	Directory      string `yaml:"-"` // derived from storage.data_dir
+	Directory      string `yaml:"-"`                          // derived from storage.data_dir
 	MaxFileSizeMB  int    `yaml:"max_file_size_mb,omitempty"` // retired; ignored when loading legacy config
 	MaxTotalSizeMB int    `yaml:"max_total_size_mb"`
 	RetentionDays  *int   `yaml:"retention_days"`
@@ -277,6 +287,14 @@ type RemoteUpload struct {
 
 // Load 读取配置；若不存在则从 config.example.yaml 复制一份并返回
 func Load(path string) (*Config, error) {
+	b, err := readOrInitConfigFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return Parse(b)
+}
+
+func readOrInitConfigFile(path string) ([]byte, error) {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		example := filepath.Join(filepath.Dir(path), "config.example.yaml")
 		data, err := os.ReadFile(example)
@@ -292,30 +310,47 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
-	return Parse(b)
+	return b, nil
 }
 
 // Parse validates and normalizes a complete YAML configuration. Both startup
-// loading and the management API use this function, so an accepted panel save
-// is guaranteed to satisfy the same invariants as a process restart.
+// loading (after legacy migrations) and the management API use this function,
+// so an accepted panel save is guaranteed to satisfy the same invariants as a
+// process restart.
 func Parse(data []byte) (*Config, error) {
+	c, _, err := parseConfig(data, false)
+	return c, err
+}
+
+func parseConfig(data []byte, clampLegacyLogSize bool) (*Config, LogMaxTotalSizeMigration, error) {
 	c := Config{Preview: Preview{Enabled: true}}
 	if err := yaml.Unmarshal(data, &c); err != nil {
-		return nil, fmt.Errorf("parse config: %w", err)
+		return nil, LogMaxTotalSizeMigration{}, fmt.Errorf("parse config: %w", err)
 	}
 	if err := c.importLegacyDataDirectory(data); err != nil {
-		return nil, err
+		return nil, LogMaxTotalSizeMigration{}, err
 	}
 	if err := c.importLegacyTelegram(data); err != nil {
-		return nil, err
+		return nil, LogMaxTotalSizeMigration{}, err
+	}
+	var logSizeMigration LogMaxTotalSizeMigration
+	if clampLegacyLogSize {
+		if clamped, ok := clampLegacyLogMaxTotalSize(c.Logging.MaxTotalSizeMB); ok {
+			logSizeMigration = LogMaxTotalSizeMigration{
+				Migrated:   true,
+				PreviousMB: c.Logging.MaxTotalSizeMB,
+				CurrentMB:  clamped,
+			}
+			c.Logging.MaxTotalSizeMB = clamped
+		}
 	}
 	if err := c.applyDefaults(); err != nil {
-		return nil, err
+		return nil, LogMaxTotalSizeMigration{}, err
 	}
 	if err := c.Telegram.Validate(); err != nil {
-		return nil, err
+		return nil, LogMaxTotalSizeMigration{}, err
 	}
-	return &c, nil
+	return &c, logSizeMigration, nil
 }
 
 func (c *Config) applyDefaults() error {
@@ -357,10 +392,10 @@ func (c *Config) applyDefaults() error {
 	}
 	c.Logging.Directory = filepath.Join(c.Storage.DataDir, "logs")
 	if c.Logging.MaxTotalSizeMB == 0 {
-		c.Logging.MaxTotalSizeMB = 30
+		c.Logging.MaxTotalSizeMB = DefaultLogMaxTotalSizeMB
 	}
-	if c.Logging.MaxTotalSizeMB < 1 || c.Logging.MaxTotalSizeMB > 10240 {
-		return errors.New("logging.max_total_size_mb must be between 1 and 10240")
+	if c.Logging.MaxTotalSizeMB < MinLogMaxTotalSizeMB || c.Logging.MaxTotalSizeMB > MaxLogMaxTotalSizeMB {
+		return fmt.Errorf("logging.max_total_size_mb must be between %d and %d", MinLogMaxTotalSizeMB, MaxLogMaxTotalSizeMB)
 	}
 	if c.Logging.RetentionDays == nil {
 		days := 14

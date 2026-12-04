@@ -12,6 +12,18 @@ import (
 // Import legacy values before applying the template, while no runtime consumer
 // or config watcher is running. Explicit YAML values always take precedence.
 func migrateApplicationConfig(ctx context.Context, cat *catalog.Catalog, manager *config.Manager) error {
+	logSizeMigration, err := manager.MigrateLegacyLogMaxTotalSize()
+	if err != nil {
+		return fmt.Errorf("migrate legacy logging.max_total_size_mb: %w", err)
+	}
+	if logSizeMigration.Migrated {
+		applog.Warn(ctx, "clamped legacy logging.max_total_size_mb to supported range", nil,
+			"component", applog.ComponentServer,
+			"stage", "config",
+			"previousMB", logSizeMigration.PreviousMB,
+			"currentMB", logSizeMigration.CurrentMB,
+		)
+	}
 	if _, err := migrateLegacyAdmin(ctx, cat, manager); err != nil {
 		return fmt.Errorf("migrate administrator configuration: %w", err)
 	}

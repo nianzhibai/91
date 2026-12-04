@@ -23,7 +23,7 @@ logging:
   console_format: "text"
   # 是否将结构化运行日志持久化到 data/logs/logs.db
   file_enabled: true
-  # 持久化日志库总量上限（MiB）；超限后自动清理最旧日志并回收空间
+  # 持久化日志库总量上限（MiB，30-500）；超限后自动清理最旧日志并回收空间
   max_total_size_mb: 30
   # 最长保留天数；设为 0 表示仅按总量上限清理
   retention_days: 14
