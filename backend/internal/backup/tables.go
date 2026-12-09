@@ -119,7 +119,8 @@ var catalogTables = []catalogTable{
 		merge:     mergeRemoteUploadJobs,
 		sanitize: []string{
 			`DELETE FROM remote_upload_jobs WHERE completed_video_id != '' AND completed_video_id NOT IN (SELECT id FROM videos)`,
-			`UPDATE remote_upload_jobs SET source_payload = '' WHERE source_kind = 'telegram'`,
+			`UPDATE remote_upload_jobs SET source_payload = '' WHERE source_kind IN ('telegram', 'ytdlp')`,
+			`UPDATE remote_upload_jobs SET source_url = '' WHERE source_kind = 'ytdlp'`,
 		},
 		invariants: []tableInvariant{
 			{
@@ -128,7 +129,7 @@ var catalogTables = []catalogTable{
 			},
 			{
 				description: "Telegram source metadata",
-				violations:  `SELECT COUNT(*) FROM remote_upload_jobs WHERE source_kind = 'telegram' AND source_payload != ''`,
+				violations:  `SELECT COUNT(*) FROM remote_upload_jobs WHERE source_kind IN ('telegram', 'ytdlp') AND source_payload != ''`,
 				column:      "source_payload",
 			},
 		},
@@ -140,6 +141,15 @@ var catalogTables = []catalogTable{
 		invariants: []tableInvariant{{
 			description: "Telegram file mappings",
 			violations:  `SELECT COUNT(*) FROM telegram_files WHERE file_id != '' OR job_id NOT IN (SELECT id FROM remote_upload_jobs)`,
+		}},
+	},
+	{
+		name: "external_media_sources", kind: videoRows, includedWhen: selectsUploadStorage,
+		merge:    mergeExternalMediaSources,
+		sanitize: []string{`DELETE FROM external_media_sources WHERE video_id = '' OR video_id NOT IN (SELECT id FROM videos)`},
+		invariants: []tableInvariant{{
+			description: "external media source mappings",
+			violations:  `SELECT COUNT(*) FROM external_media_sources WHERE video_id = '' OR video_id NOT IN (SELECT id FROM videos)`,
 		}},
 	},
 

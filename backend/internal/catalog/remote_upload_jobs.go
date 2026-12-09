@@ -151,6 +151,53 @@ func (c *Catalog) ClaimNextRemoteUploadJob(ctx context.Context) (*RemoteUploadJo
 	return c.ClaimNextImportJob(ctx, true)
 }
 
+// ClaimNextImportJobByKind atomically takes the oldest queued job of sourceKind.
+func (c *Catalog) ClaimNextImportJobByKind(ctx context.Context, sourceKind string) (*RemoteUploadJob, error) {
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var id string
+	err = tx.QueryRowContext(ctx, `
+SELECT id
+  FROM remote_upload_jobs
+ WHERE state = ? AND cancel_requested = 0 AND next_attempt <= ?
+   AND source_kind = ?
+ ORDER BY sequence ASC
+ LIMIT 1`, RemoteUploadQueued, time.Now().UnixMilli(), sourceKind).Scan(&id)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UnixMilli()
+	res, err := tx.ExecContext(ctx, `
+UPDATE remote_upload_jobs
+   SET state = ?,
+       bytes_downloaded = 0,
+       total_bytes = 0,
+       error_message = '',
+       temp_file = '',
+       final_file = '',
+       completed_video_id = '',
+       started_at = ?,
+       updated_at = ?
+ WHERE id = ? AND state = ? AND cancel_requested = 0`,
+		RemoteUploadDownloading, now, now, id, RemoteUploadQueued)
+	if err != nil {
+		return nil, err
+	}
+	if affected, err := res.RowsAffected(); err != nil {
+		return nil, err
+	} else if affected != 1 {
+		return nil, ErrRemoteUploadInvalidTransition
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return c.GetRemoteUploadJob(ctx, id)
+}
+
 func (c *Catalog) ClaimNextImportJob(ctx context.Context, allowTelegram bool) (*RemoteUploadJob, error) {
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -287,7 +334,7 @@ SELECT state, cancel_requested, source_kind
 		if err := tx.QueryRowContext(ctx, `SELECT job_id,directory FROM telegram_local_files WHERE file_id=?`, video.FileID).Scan(&owner, &directory); err != nil {
 			return err
 		}
-		if owner != jobID || sourceKind != "telegram" {
+		if owner != jobID || (sourceKind != ImportSourceTelegram && sourceKind != ImportSourceYTDLP) {
 			return errors.New("catalog: TG file belongs to another import")
 		}
 		if directory == "" {
@@ -303,7 +350,7 @@ SELECT state, cancel_requested, source_kind
 	}
 	assignments := make([]assignment, 0, len(manualTags)+len(autoTags))
 	seen := make(map[string]struct{})
-	if sourceKind == "telegram" {
+	if sourceKind == ImportSourceTelegram || (sourceKind == ImportSourceYTDLP && video.DriveID == TelegramLocalDriveID) {
 		tag, err := ensureTelegramTagTx(ctx, tx)
 		if err != nil {
 			return err
@@ -378,24 +425,48 @@ SELECT state, cancel_requested, source_kind
 	if len(manualTags) > 0 {
 		manual = 1
 	}
+	fingerprintStatus := "pending"
+	if strings.TrimSpace(video.SampledSHA256) != "" {
+		fingerprintStatus = "ready"
+	}
+	thumbnailStatus := "pending"
+	thumbnailSource := ""
+	var thumbnailUpdatedAt int64
+	if strings.TrimSpace(video.ThumbnailURL) != "" {
+		thumbnailStatus = "ready"
+		thumbnailSource = video.ThumbnailSource
+		if thumbnailSource == "" {
+			thumbnailSource = ThumbnailProvided
+		}
+		thumbnailUpdatedAt = now.UnixMilli()
+	}
 	_, err = tx.ExecContext(ctx, `
 INSERT INTO videos (
-  id, drive_id, file_id, file_name, parent_id, dir_name, fingerprint_status,
-  title, author, tags, size_bytes, ext,
-  thumbnail_status, preview_status, tags_manual,
+  id, drive_id, file_id, file_name, parent_id, dir_name,
+  sampled_sha256, fingerprint_status,
+  title, author, tags, duration_seconds, size_bytes, ext,
+  thumbnail_url, thumbnail_updated_at, thumbnail_status, thumbnail_source,
+  preview_status, tags_manual,
   published_at, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, 'pending', 'pending', ?, ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`,
 		video.ID,
 		video.DriveID,
 		video.FileID,
 		video.FileName,
 		video.ParentID,
 		video.DirName,
+		video.SampledSHA256,
+		fingerprintStatus,
 		video.Title,
 		video.Author,
 		string(tagsJSON),
+		video.DurationSeconds,
 		video.Size,
 		video.Ext,
+		video.ThumbnailURL,
+		thumbnailUpdatedAt,
+		thumbnailStatus,
+		thumbnailSource,
 		manual,
 		video.PublishedAt.UnixMilli(),
 		video.CreatedAt.UnixMilli(),
@@ -447,6 +518,9 @@ UPDATE remote_upload_jobs
 		return ErrRemoteUploadInvalidTransition
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE telegram_files SET video_id = ? WHERE job_id = ?`, video.ID, jobID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE external_media_sources SET video_id = ?, updated_at = ? WHERE job_id = ?`, video.ID, now.UnixMilli(), jobID); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {

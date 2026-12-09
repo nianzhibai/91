@@ -32,6 +32,7 @@ func renderReceiptMessage(r catalog.TelegramReceipt) botMessage {
 		return botMessage{text: "🎬 <b>保存视频到91</b>\n\n" +
 			"直接向机器人发送或转发其他群组的视频\n" +
 			"也可发送 Telegram 消息链接，自动保存对应媒体组中的全部视频\n" +
+			"启用 yt-dlp 后，也可直接发送 YouTube / X / Pornhub 等视频链接（或使用 /dl 链接 自定义标题）\n" +
 			"视频附带的完整说明会作为标题，换行合并为空格\n\n" +
 			"/status 转存统计\n" +
 			"/id 查看当前 Telegram ID"}
@@ -62,6 +63,9 @@ func importMessageTitle(j *catalog.RemoteUploadJob) string {
 	title := strings.TrimSpace(j.ResolvedTitle)
 	if title == "" {
 		title = strings.TrimSpace(j.RequestedTitle)
+	}
+	if title == "" && j.SourceKind == catalog.ImportSourceYTDLP {
+		title = strings.TrimSpace(j.SourceLabel)
 	}
 	if title == "" {
 		title = "未命名视频"
@@ -98,21 +102,35 @@ func renderImportMessage(j *catalog.RemoteUploadJob, siteBaseURL string, bytesPe
 	default:
 		icon := "⏳"
 		if j.State == catalog.RemoteUploadDownloading && !j.CancelRequested {
-			icon = "⬇️"
+			switch j.Stage {
+			case "ytdlp_extracting":
+				icon = "🔍"
+			case "ytdlp_remuxing":
+				icon = "🔄"
+			default:
+				icon = "⬇️"
+			}
 		}
 		out.text = icon + " <b>" + importProgressText(j) + "</b>\n" + title
-		if j.State == catalog.RemoteUploadDownloading && !j.CancelRequested && j.TotalBytes > 0 {
-			downloaded := min(max(j.BytesDownloaded, 0), j.TotalBytes)
-			ratio := float64(downloaded) / float64(j.TotalBytes)
-			const width = 12
-			filled := int(ratio * width)
-			out.text += fmt.Sprintf("\n\n<code>%s%s %3d%%</code>\n%s / %s",
-				strings.Repeat("█", filled), strings.Repeat("░", width-filled), int(ratio*100),
-				formatDownloadBytes(downloaded), formatDownloadBytes(j.TotalBytes))
-			if bytesPerSecond < 0 {
-				out.text += "\n速度：测速中"
-			} else {
-				out.text += "\n速度：" + formatDownloadBytes(bytesPerSecond) + "/s"
+		if j.State == catalog.RemoteUploadDownloading && !j.CancelRequested && j.Stage != "ytdlp_extracting" && j.Stage != "ytdlp_remuxing" {
+			if j.TotalBytes > 0 {
+				downloaded := min(max(j.BytesDownloaded, 0), j.TotalBytes)
+				ratio := float64(downloaded) / float64(j.TotalBytes)
+				const width = 12
+				filled := int(ratio * width)
+				out.text += fmt.Sprintf("\n\n<code>%s%s %3d%%</code>\n%s / %s",
+					strings.Repeat("█", filled), strings.Repeat("░", width-filled), int(ratio*100),
+					formatDownloadBytes(downloaded), formatDownloadBytes(j.TotalBytes))
+				if bytesPerSecond < 0 {
+					out.text += "\n速度：测速中"
+				} else {
+					out.text += "\n速度：" + formatDownloadBytes(bytesPerSecond) + "/s"
+				}
+			} else if j.BytesDownloaded > 0 {
+				out.text += "\n\n已下载：" + formatDownloadBytes(j.BytesDownloaded)
+				if bytesPerSecond >= 0 {
+					out.text += "\n速度：" + formatDownloadBytes(bytesPerSecond) + "/s"
+				}
 			}
 		}
 	}
@@ -192,7 +210,16 @@ func importProgressText(j *catalog.RemoteUploadJob) string {
 	}
 	switch j.State {
 	case catalog.RemoteUploadDownloading:
-		return "正在从 TG 获取视频"
+		switch j.Stage {
+		case "ytdlp_extracting":
+			return "正在解析视频链接"
+		case "ytdlp_remuxing":
+			return "正在合并封装视频"
+		case "ytdlp_downloading":
+			return "正在下载外部视频"
+		default:
+			return "正在从 TG 获取视频"
+		}
 	case catalog.RemoteUploadValidating:
 		return "正在校验视频"
 	case catalog.RemoteUploadSaving:
@@ -200,6 +227,9 @@ func importProgressText(j *catalog.RemoteUploadJob) string {
 	case catalog.RemoteUploadQueued:
 		if j.Stage == "retry_wait" {
 			return "等待重试保存"
+		}
+		if j.Stage == "ytdlp_queued" {
+			return "已加入解析队列"
 		}
 	}
 	return "已加入队列"

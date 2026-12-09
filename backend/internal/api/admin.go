@@ -20,6 +20,7 @@ import (
 	"github.com/nianzhibai/91/backend/internal/preview"
 	"github.com/nianzhibai/91/backend/internal/scanjob"
 	"github.com/nianzhibai/91/backend/internal/telegram"
+	"github.com/nianzhibai/91/backend/internal/ytdlp"
 )
 
 type DriveConfigUpdateScope uint8
@@ -50,6 +51,7 @@ type DriveConfigUpdateLease interface {
 type AdminServer struct {
 	Frontend           *frontend.Manager
 	Telegram           *telegram.Integration
+	YTDLP              *ytdlp.Service
 	Imports            *mediaimport.Manager
 	Catalog            *catalog.Catalog
 	driveSnapshotsOnce sync.Once
@@ -285,6 +287,8 @@ func (a *AdminServer) Register(r chi.Router, adminRoutes ...func(chi.Router)) {
 				r.Get("/banned-ips", a.handleListBannedIPs)
 				r.Get("/telegram/availability", a.handleTelegramAvailability)
 				r.Get("/telegram/status", a.handleTelegramStatus)
+				r.Get("/ytdlp/status", a.handleYTDLPStatus)
+				r.Get("/ytdlp/update/check", a.handleYTDLPCheckUpdate)
 				r.Get("/import-jobs", a.handleImportList)
 				r.Get("/config.yaml", a.handleGetConfigYAML)
 				r.Get("/generation/gpu", a.handleGPUStatus)
@@ -364,6 +368,9 @@ func (a *AdminServer) Register(r chi.Router, adminRoutes ...func(chi.Router)) {
 			// 配置与外部集成变更
 			r.Post("/telegram/test", a.handleTelegramTest)
 			r.Post("/telegram/resume", a.handleTelegramResume)
+			r.Post("/ytdlp/update", a.handleYTDLPUpdate)
+			r.Put("/ytdlp/cookies/{domain}", a.handlePutYTDLPCookie)
+			r.Delete("/ytdlp/cookies/{domain}", a.handleDeleteYTDLPCookie)
 			r.Post("/import-jobs/{jobId}/cancel", a.handleImportCancel)
 			r.Post("/import-jobs/{jobId}/retry", a.handleImportRetry)
 			r.Put("/config.yaml", a.handlePutConfigYAML)

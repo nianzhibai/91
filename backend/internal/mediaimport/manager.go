@@ -21,6 +21,8 @@ import (
 	"github.com/nianzhibai/91/backend/internal/catalog"
 	"github.com/nianzhibai/91/backend/internal/drives/localupload"
 	"github.com/nianzhibai/91/backend/internal/drives/telegramstorage"
+	"github.com/nianzhibai/91/backend/internal/fingerprint"
+	"github.com/nianzhibai/91/backend/internal/mediaasset"
 	"github.com/nianzhibai/91/backend/internal/persistence"
 	"github.com/nianzhibai/91/backend/internal/videoname"
 )
@@ -55,17 +57,21 @@ type CreateInput struct {
 type Config struct {
 	Catalog         *catalog.Catalog
 	UploadDir       string
+	CommonThumbDir  string
 	FFprobePath     string
 	DiskReserve     int64
 	IdleTimeout     time.Duration
 	OnVideoUploaded func(*catalog.Video)
 	TelegramSource  FileSource
+	YTDLPSource     FileSource
 }
 
 type Manager struct {
+	sources         map[string]FileSource
 	telegramSource  FileSource
 	catalog         *catalog.Catalog
 	uploadDir       string
+	commonThumbDir  string
 	ffprobePath     string
 	diskReserve     int64
 	idleTimeout     time.Duration
@@ -83,10 +89,11 @@ type Manager struct {
 	cancel  context.CancelFunc
 	wake    chan struct{}
 	done    chan struct{}
+	workers sync.WaitGroup
 
-	currentMu     sync.Mutex
-	currentID     string
-	currentCancel context.CancelFunc
+	currentMu    sync.Mutex
+	activeJobs   map[string]context.CancelFunc
+	activeByKind map[string]int
 }
 
 func New(cfg Config) (*Manager, error) {
@@ -123,10 +130,19 @@ func New(cfg Config) (*Manager, error) {
 		ResponseHeaderTimeout: 30 * time.Second,
 		ExpectContinueTimeout: time.Second,
 	}
+	sources := make(map[string]FileSource, 2)
+	if cfg.TelegramSource != nil {
+		sources[catalog.ImportSourceTelegram] = cfg.TelegramSource
+	}
+	if cfg.YTDLPSource != nil {
+		sources[catalog.ImportSourceYTDLP] = cfg.YTDLPSource
+	}
 	m := &Manager{
 		catalog:         cfg.Catalog,
+		sources:         sources,
 		telegramSource:  cfg.TelegramSource,
 		uploadDir:       cfg.UploadDir,
+		commonThumbDir:  strings.TrimSpace(cfg.CommonThumbDir),
 		ffprobePath:     cfg.FFprobePath,
 		diskReserve:     cfg.DiskReserve,
 		idleTimeout:     cfg.IdleTimeout,
@@ -136,6 +152,8 @@ func New(cfg Config) (*Manager, error) {
 		done:            make(chan struct{}),
 		availableBytes:  diskAvailableBytes,
 		probeFile:       probeMediaFile,
+		activeJobs:      make(map[string]context.CancelFunc),
+		activeByKind:    make(map[string]int),
 	}
 	m.validateURL = policy.validate
 	m.client = &http.Client{
@@ -249,14 +267,14 @@ func (m *Manager) Cancel(ctx context.Context, id string) (*catalog.RemoteUploadJ
 		return nil, err
 	}
 	if job.State == catalog.RemoteUploadCanceled {
-		if err := m.discardTelegram(ctx, job); err != nil {
+		if err := m.discardSource(ctx, job); err != nil {
 			return nil, err
 		}
 	}
 	if job.CancelRequested {
 		m.currentMu.Lock()
-		if m.currentID == job.ID && m.currentCancel != nil {
-			m.currentCancel()
+		if cancelFn := m.activeJobs[job.ID]; cancelFn != nil {
+			cancelFn()
 		}
 		m.currentMu.Unlock()
 	}
@@ -271,10 +289,35 @@ func (m *Manager) signal() {
 	}
 }
 
+func (m *Manager) sourceCapacity(kind string) int {
+	if kind == catalog.ImportSourceHTTP {
+		return 1
+	}
+	src := m.sources[kind]
+	if src == nil || !src.Available() {
+		return 0
+	}
+	if concurrent, ok := src.(ConcurrentFileSource); ok {
+		if n := concurrent.Concurrency(); n > 0 {
+			return n
+		}
+	}
+	return 1
+}
+
 func (m *Manager) run() {
-	defer close(m.done)
+	defer func() {
+		m.workers.Wait()
+		close(m.done)
+	}()
 	cleanupTicker := time.NewTicker(24 * time.Hour)
 	defer cleanupTicker.Stop()
+
+	sourceKinds := []string{
+		catalog.ImportSourceHTTP,
+		catalog.ImportSourceTelegram,
+		catalog.ImportSourceYTDLP,
+	}
 
 	for {
 		if err := m.runCtx.Err(); err != nil {
@@ -289,14 +332,55 @@ func (m *Manager) run() {
 			)
 		default:
 		}
-		job, err := m.catalog.ClaimNextImportJob(m.runCtx, m.telegramSource != nil && m.telegramSource.Available())
-		if err == nil {
-			m.process(job)
+
+		claimedAny := false
+		lookupFailed := false
+		for _, kind := range sourceKinds {
+			capForKind := m.sourceCapacity(kind)
+			if capForKind <= 0 {
+				continue
+			}
+			for {
+				m.currentMu.Lock()
+				running := m.activeByKind[kind]
+				m.currentMu.Unlock()
+				if running >= capForKind {
+					break
+				}
+				job, err := m.catalog.ClaimNextImportJobByKind(m.runCtx, kind)
+				if err != nil {
+					if !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, context.Canceled) {
+						applog.Error(m.runCtx, "Remote upload queue lookup failed", err, "component", applog.ComponentUpload, "stage", "queue", "sourceKind", kind)
+						lookupFailed = true
+					}
+					break
+				}
+				claimedAny = true
+				m.currentMu.Lock()
+				m.activeByKind[kind]++
+				m.currentMu.Unlock()
+				m.workers.Add(1)
+				go func(j *catalog.RemoteUploadJob, k string) {
+					defer m.workers.Done()
+					defer func() {
+						m.currentMu.Lock()
+						m.activeByKind[k]--
+						if m.activeByKind[k] <= 0 {
+							delete(m.activeByKind, k)
+						}
+						m.currentMu.Unlock()
+						m.signal()
+					}()
+					m.process(j)
+				}(job, kind)
+			}
+		}
+		if claimedAny {
 			continue
 		}
+
 		retryDelay := 30 * time.Second
-		if !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, context.Canceled) {
-			applog.Error(m.runCtx, "Remote upload queue lookup failed", err, "component", applog.ComponentUpload, "stage", "queue")
+		if lookupFailed {
 			retryDelay = time.Second
 		}
 		retryTimer := time.NewTimer(retryDelay)
@@ -321,17 +405,13 @@ func (m *Manager) run() {
 func (m *Manager) process(job *catalog.RemoteUploadJob) {
 	jobCtx, cancel := context.WithCancel(applog.WithFields(m.runCtx, applog.Fields{Component: applog.ComponentUpload, TaskID: job.ID}))
 	m.currentMu.Lock()
-	m.currentID = job.ID
-	m.currentCancel = cancel
+	m.activeJobs[job.ID] = cancel
 	m.currentMu.Unlock()
 
 	err := m.processJob(jobCtx, job)
 	cancel()
 	m.currentMu.Lock()
-	if m.currentID == job.ID {
-		m.currentID = ""
-		m.currentCancel = nil
-	}
+	delete(m.activeJobs, job.ID)
 	m.currentMu.Unlock()
 	if err == nil {
 		return
@@ -356,7 +436,7 @@ func (m *Manager) process(job *catalog.RemoteUploadJob) {
 	if errors.Is(err, catalog.ErrRemoteUploadCanceled) ||
 		errors.Is(err, context.Canceled) ||
 		(current != nil && current.CancelRequested) {
-		_ = m.discardTelegram(cleanupCtx, job)
+		_ = m.discardSource(cleanupCtx, job)
 		if cancelErr := m.catalog.MarkRemoteUploadCanceled(cleanupCtx, job.ID); cancelErr != nil &&
 			!errors.Is(cancelErr, catalog.ErrRemoteUploadTerminal) {
 			applog.Error(jobCtx, "Cancellation cleanup failed", cancelErr, "stage", "cancel")
@@ -381,7 +461,7 @@ func (m *Manager) process(job *catalog.RemoteUploadJob) {
 		}
 		return
 	}
-	_ = m.discardTelegram(cleanupCtx, job)
+	_ = m.discardSource(cleanupCtx, job)
 	message := publicJobError(err)
 	if failErr := m.catalog.FailRemoteUploadJob(cleanupCtx, job.ID, message); failErr != nil &&
 		!errors.Is(failErr, catalog.ErrRemoteUploadTerminal) {
@@ -398,18 +478,30 @@ func (m *Manager) processJob(ctx context.Context, job *catalog.RemoteUploadJob) 
 	var source SourceFile
 	var partPath, partName string
 	var err error
-	if job.SourceKind == "telegram" {
-		if m.telegramSource == nil {
+	isExternalSource := job.SourceKind != "" && job.SourceKind != catalog.ImportSourceHTTP
+	var activeSource FileSource
+	if isExternalSource {
+		activeSource = m.sources[job.SourceKind]
+		if activeSource == nil {
+			if job.SourceKind == catalog.ImportSourceYTDLP {
+				return taskError("yt-dlp 外链解析未启用")
+			}
 			return taskError("Telegram 未启用")
 		}
-		source, err = m.telegramSource.Fetch(ctx, job, func(stage string, done, total int64) error {
+		source, err = activeSource.Fetch(ctx, job, func(stage string, done, total int64) error {
 			if err := m.catalog.SetImportStage(ctx, job.ID, stage); err != nil {
 				return err
 			}
 			return m.catalog.UpdateRemoteUploadProgress(ctx, job.ID, done, total)
 		})
+		if source.ThumbnailTempPath != "" {
+			defer os.Remove(source.ThumbnailTempPath)
+		}
 		if err != nil {
 			return err
+		}
+		if source.AlreadyResolved {
+			return nil
 		}
 		if source.DriveID != telegramstorage.DriveID || source.FileID == "" || source.Path == "" {
 			return taskError("TG 视频存储信息无效")
@@ -463,10 +555,33 @@ func (m *Manager) processJob(ctx context.Context, job *catalog.RemoteUploadJob) 
 	if err != nil {
 		return err
 	}
-	title, err := resolveTitle(job, metadata, ext)
-	if err != nil {
-		return err
+	var title string
+	if strings.TrimSpace(source.Title) != "" && videoname.ValidateUploadTitle(strings.TrimSpace(source.Title), ext) == nil {
+		title = strings.TrimSpace(source.Title)
+	} else {
+		title, err = resolveTitle(job, metadata, ext)
+		if err != nil {
+			return err
+		}
 	}
+
+	var sampledFingerprint string
+	if job.SourceKind == catalog.ImportSourceYTDLP {
+		if fp, fpErr := fingerprint.ComputeLocalFile(ctx, partPath, metadata.Size); fpErr == nil && fp != "" {
+			sampledFingerprint = fp
+			probeVideo := &catalog.Video{SampledSHA256: sampledFingerprint, Size: metadata.Size}
+			if existing, dupErr := m.catalog.FindEquivalentVideo(ctx, probeVideo); dupErr == nil && existing != nil {
+				if activeSource != nil {
+					_ = activeSource.Discard(ctx, job)
+				}
+				return m.catalog.MarkImportDuplicateVideo(ctx, job.ID, existing.ID, existing.Title)
+			}
+			if blocked, blErr := m.catalog.HasBlacklistedContent(ctx, probeVideo); blErr == nil && blocked {
+				return taskError("该视频内容已在黑名单中，已跳过入库")
+			}
+		}
+	}
+
 	if err := m.catalog.TransitionRemoteUploadJob(
 		ctx,
 		job.ID,
@@ -486,20 +601,40 @@ func (m *Manager) processJob(ctx context.Context, job *catalog.RemoteUploadJob) 
 		}
 	}()
 	var video *catalog.Video
-	if job.SourceKind == "telegram" {
-		info, statErr := os.Stat(source.Path)
-		if statErr != nil || !info.Mode().IsRegular() || info.Size() != source.Size {
+	var createdThumbPath string
+	if isExternalSource {
+		statInfo, statErr := os.Stat(source.Path)
+		if statErr != nil || !statInfo.Mode().IsRegular() || statInfo.Size() != source.Size {
 			return taskError("TG 视频文件已变化")
 		}
+		duration := source.DurationSeconds
+		if duration <= 0 {
+			duration = info.DurationSeconds
+		}
 		video = &catalog.Video{
-			ID:            telegramstorage.DriveID + "-" + job.ID,
-			DriveID:       source.DriveID,
-			FileID:        source.FileID,
-			FileName:      videoname.UploadFileName(title, ext, job.ID, false),
-			Title:         title,
-			Size:          source.Size,
-			Ext:           strings.TrimPrefix(ext, "."),
-			PreviewStatus: "pending",
+			ID:              telegramstorage.DriveID + "-" + job.ID,
+			DriveID:         source.DriveID,
+			FileID:          source.FileID,
+			FileName:        videoname.UploadFileName(title, ext, job.ID, false),
+			Title:           title,
+			Author:          strings.TrimSpace(source.Author),
+			DurationSeconds: duration,
+			Size:            source.Size,
+			Ext:             strings.TrimPrefix(ext, "."),
+			SampledSHA256:   sampledFingerprint,
+			PreviewStatus:   "pending",
+		}
+		if source.ThumbnailTempPath != "" && m.commonThumbDir != "" {
+			if err := os.MkdirAll(m.commonThumbDir, 0o755); err == nil {
+				dst := mediaasset.ThumbnailPathInDir(m.commonThumbDir, video.ID)
+				if err := mediaasset.NormalizeThumbnailJPEG(source.ThumbnailTempPath, dst); err == nil {
+					createdThumbPath = dst
+					video.ThumbnailURL = catalog.GeneratedThumbnailURL(video.ID)
+					video.ThumbnailSource = catalog.ThumbnailProvided
+				} else {
+					applog.Warn(ctx, "Normalize imported thumbnail failed", err, "stage", "thumbnail")
+				}
+			}
 		}
 	} else {
 		video, err = m.publishFile(ctx, job.ID, partName, title, ext, metadata.Size)
@@ -515,9 +650,33 @@ func (m *Manager) processJob(ctx context.Context, job *catalog.RemoteUploadJob) 
 		"",
 	)
 	if err != nil {
+		if createdThumbPath != "" {
+			_ = os.Remove(createdThumbPath)
+		}
 		return taskError("无法匹配视频标签")
 	}
+	if len(source.SourceTags) > 0 {
+		seenAuto := make(map[string]struct{}, len(autoTags))
+		for _, a := range autoTags {
+			seenAuto[strings.ToLower(strings.TrimSpace(a.Label))] = struct{}{}
+		}
+		for _, rawTag := range source.SourceTags {
+			label, ok, lookupErr := m.catalog.LookupTagLabel(ctx, rawTag)
+			if lookupErr != nil || !ok {
+				continue
+			}
+			key := strings.ToLower(strings.TrimSpace(label))
+			if _, exists := seenAuto[key]; exists {
+				continue
+			}
+			seenAuto[key] = struct{}{}
+			autoTags = append(autoTags, catalog.TagAssignment{Label: label, Source: "auto", Evidence: "来源标签"})
+		}
+	}
 	if err := m.catalog.FinalizeRemoteUpload(ctx, job.ID, video, job.Tags, autoTags); err != nil {
+		if createdThumbPath != "" {
+			_ = os.Remove(createdThumbPath)
+		}
 		return err
 	}
 	persistence.RUnlock()
@@ -532,12 +691,18 @@ func (m *Manager) processJob(ctx context.Context, job *catalog.RemoteUploadJob) 
 	return nil
 }
 
-func (m *Manager) ensureDiskSpace(nextWrite int64) error {
+// ensureDiskSpace checks that nextWrite bytes fit above the reserve after the
+// writes other imports still expect; admit also adds them to claim's pending.
+func (m *Manager) ensureDiskSpace(claim *DiskClaim, nextWrite int64, admit bool) error {
 	available, err := m.availableBytes(m.uploadDir)
 	if err != nil {
 		return taskError("无法检查上传目录可用空间")
 	}
-	if available < m.diskReserve || nextWrite > available-m.diskReserve {
+	fits := claim.Fits
+	if admit {
+		fits = claim.Admit
+	}
+	if !fits(available, nextWrite, m.diskReserve) {
 		return taskError("磁盘空间不足，无法在保留配置的安全余量后继续下载")
 	}
 	return nil
@@ -848,29 +1013,34 @@ func randomID(prefix string) (string, error) {
 	), nil
 }
 
-func (m *Manager) discardTelegram(ctx context.Context, job *catalog.RemoteUploadJob) error {
-	if job.SourceKind != "telegram" || m.telegramSource == nil {
+func (m *Manager) discardSource(ctx context.Context, job *catalog.RemoteUploadJob) error {
+	src := m.sources[job.SourceKind]
+	if src == nil {
 		return nil
 	}
 	// A queued cancellation may race a retry. Do not release an acquisition
 	// already claimed by the worker; it will resolve its own terminal state.
 	m.currentMu.Lock()
 	defer m.currentMu.Unlock()
-	if m.currentID == job.ID {
+	if _, active := m.activeJobs[job.ID]; active {
 		return nil
 	}
 	if err := persistence.RLockContext(ctx); err != nil {
 		return err
 	}
 	defer persistence.RUnlock()
-	err := m.telegramSource.Discard(ctx, job)
+	err := src.Discard(ctx, job)
 	if err != nil {
 		applog.Error(ctx, "TG 视频清理失败，将在后续维护中重试", err, "component", applog.ComponentTelegram, "stage", "cleanup")
 	}
 	return err
 }
 func (m *Manager) cleanupAbandonedTelegram(ctx context.Context) error {
-	if m.telegramSource == nil {
+	discarder := m.telegramSource
+	if discarder == nil {
+		discarder = m.sources[catalog.ImportSourceYTDLP]
+	}
+	if discarder == nil {
 		return nil
 	}
 	m.currentMu.Lock()
@@ -884,10 +1054,10 @@ func (m *Manager) cleanupAbandonedTelegram(ctx context.Context) error {
 		return err
 	}
 	for _, file := range files {
-		if file.JobID == m.currentID {
+		if _, active := m.activeJobs[file.JobID]; active {
 			continue
 		}
-		if err := m.telegramSource.Discard(ctx, &catalog.RemoteUploadJob{ID: file.JobID, SourceKind: "telegram"}); err != nil {
+		if err := discarder.Discard(ctx, &catalog.RemoteUploadJob{ID: file.JobID, SourceKind: catalog.ImportSourceTelegram}); err != nil {
 			applog.Error(ctx, "TG 视频清理失败，将在后续维护中重试", err, "component", applog.ComponentTelegram, "stage", "cleanup")
 		}
 	}

@@ -88,7 +88,10 @@ func (c *Catalog) migrateImports(ctx context.Context) error {
 	}
 	// File identities already name entries in library/. Physical placement now
 	// follows the configured storage root, including for existing acquisitions.
-	return c.dropColumnIfExists(ctx, "telegram_local_files", "root")
+	if err := c.dropColumnIfExists(ctx, "telegram_local_files", "root"); err != nil {
+		return err
+	}
+	return c.migrateExternalMediaSources(ctx)
 }
 
 type TelegramSource struct {
@@ -219,7 +222,7 @@ func admitTelegramSource(ctx context.Context, tx *sql.Tx, source *TelegramSource
 	}
 	if valid == 0 && state != RemoteUploadQueued && state != RemoteUploadDownloading && state != RemoteUploadValidating && state != RemoteUploadSaving {
 		var pending int
-		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM remote_upload_jobs WHERE source_kind='telegram' AND state IN ('queued','downloading','validating','saving')`).Scan(&pending); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM remote_upload_jobs WHERE source_kind IN ('telegram','ytdlp') AND state IN ('queued','downloading','validating','saving')`).Scan(&pending); err != nil {
 			return "", false, "", err
 		}
 		if pending >= limit {
@@ -256,7 +259,12 @@ func (c *Catalog) LatestTelegramFileID(ctx context.Context, s TelegramSource) (s
 const telegramVideoIDsSQL = `
  SELECT video_id FROM telegram_files WHERE video_id!=''
  UNION
- SELECT completed_video_id FROM remote_upload_jobs WHERE source_kind='telegram' AND state='completed'
+ SELECT completed_video_id FROM remote_upload_jobs
+ WHERE state='completed' AND completed_video_id!='' AND stage!='duplicate'
+   AND (
+     source_kind='telegram'
+     OR (source_kind='ytdlp' AND (completed_video_id LIKE 'telegram-local-%' OR source_payload LIKE '%"origin":"telegram"%'))
+   )
 `
 
 // ListLocalTelegramVideos uses durable import provenance, not editable tags.
@@ -301,8 +309,16 @@ func (c *Catalog) ListImportJobs(ctx context.Context, source, stateFilter string
 	if limit < 1 || limit > 100 {
 		limit = 30
 	}
-	query := `SELECT ` + remoteUploadJobCols + ` FROM remote_upload_jobs WHERE (?='' OR source_kind=?)`
-	args := []any{source, source}
+	query := `SELECT ` + remoteUploadJobCols + ` FROM remote_upload_jobs WHERE 1=1`
+	var args []any
+	switch source {
+	case "":
+	case ImportSourceTelegram:
+		query += ` AND (source_kind = 'telegram' OR (source_kind = 'ytdlp' AND (source_payload LIKE '%"origin":"telegram"%' OR completed_video_id LIKE 'telegram-local-%')))`
+	default:
+		query += ` AND source_kind = ?`
+		args = append(args, source)
+	}
 	switch stateFilter {
 	case "":
 	case ImportJobFilterActive:
@@ -468,7 +484,7 @@ func (c *Catalog) CompactTelegramHistory(ctx context.Context, before time.Time) 
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `UPDATE remote_upload_jobs SET source_payload='' WHERE source_kind='telegram' AND state IN ('completed','failed','canceled') AND finished_at>0 AND finished_at<?`, before.UnixMilli()); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE remote_upload_jobs SET source_payload='' WHERE source_kind IN ('telegram','ytdlp') AND state IN ('completed','failed','canceled') AND finished_at>0 AND finished_at<?`, before.UnixMilli()); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE telegram_files SET file_id='' WHERE job_id IN (SELECT id FROM remote_upload_jobs WHERE state IN ('completed','failed','canceled') AND finished_at>0 AND finished_at<?)`, before.UnixMilli()); err != nil {

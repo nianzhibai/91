@@ -23,6 +23,7 @@ type Integration struct {
 	active        *Service
 	status        Status
 	wake          func()
+	externalSpeed func(string, time.Time) int64
 	newTransport  transportFactory
 	cancel        context.CancelFunc
 	done          chan struct{}
@@ -34,6 +35,17 @@ func NewIntegration(cat *catalog.Catalog, manager *config.Manager, uploadDir str
 		status: Status{State: "disabled", Config: cfg}, newTransport: newMTProtoClient}
 }
 func (i *Integration) SetWake(wake func()) { i.mu.Lock(); i.wake = wake; i.mu.Unlock() }
+func (i *Integration) SetExternalSpeed(fn func(string, time.Time) int64) {
+	i.mu.Lock()
+	i.externalSpeed = fn
+	active := i.active
+	i.mu.Unlock()
+	if active != nil {
+		active.mu.Lock()
+		active.externalSpeed = fn
+		active.mu.Unlock()
+	}
+}
 func (i *Integration) Start(ctx context.Context) {
 	ctx, i.cancel = context.WithCancel(ctx)
 	i.done = make(chan struct{})
@@ -143,9 +155,12 @@ func (i *Integration) reconcile(ctx context.Context) {
 		// Read the live calendar timezone without restarting the receiver when
 		// scheduling settings change.
 		s.statusTimezone = func() string { return i.configManager.LiveSettings().NightlyTimezone }
+		s.ytdlpEnabled = func() bool { return i.configManager.YTDLPSettings().Enabled }
 		i.mu.RLock()
 		wake := i.wake
+		extSpeed := i.externalSpeed
 		i.mu.RUnlock()
+		s.externalSpeed = extSpeed
 		s.SetWake(wake)
 		s.setState("connecting", nil)
 		s.Start(ctx)

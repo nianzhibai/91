@@ -36,6 +36,8 @@ type Status struct {
 type Service struct {
 	wakeImports      func()
 	statusTimezone   func() string // Optional live timezone provider, assigned before Start.
+	ytdlpEnabled     func() bool
+	externalSpeed    func(string, time.Time) int64
 	cfg              config.Telegram
 	token            string
 	runCtx           context.Context
@@ -245,6 +247,13 @@ func (s *Service) accept(ctx context.Context, u update) error {
 	if m := u.Message; m != nil && m.Chat.Type == "private" && s.Allowed(m.From.ID) && videoMedia(m) == nil {
 		if link, ok := parseMessageLink(m.Text); ok {
 			return s.acceptMessageLink(ctx, u, link)
+		}
+		if rawURL, customTitle, explicitCmd, ok := parseExternalLinkMessage(m); ok {
+			if explicitCmd || s.externalLinksEnabled() {
+				return s.acceptExternalLink(ctx, u, rawURL, customTitle)
+			}
+		} else if explicitCmd {
+			return s.acceptExternalLink(ctx, u, "", "")
 		}
 	}
 	input, err := s.prepareImport(ctx, u)

@@ -530,8 +530,14 @@ test("SDK runtime requests match OpenAPI operations in both directions", async (
   await admin.testTelegram();
   await admin.resumeTelegram();
   await admin.listTelegramImports(20);
+  await admin.listImportJobs({ source: "ytdlp", limit: 20 });
   await admin.cancelImport("imp-1");
   await admin.retryImport("imp-1");
+  await admin.getYTDLPStatus();
+  await admin.checkYTDLPUpdate();
+  await admin.updateYTDLP();
+  await admin.saveYTDLPCookie("youtube.com", "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\n");
+  await admin.deleteYTDLPCookie("youtube.com");
 
   // 1. Ensure every SDK namespace method (except pure non-HTTP helpers) was exercised.
   const NON_HTTP_HELPERS = new Set(["admin.logQueryParams"]);

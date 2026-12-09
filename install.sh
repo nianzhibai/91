@@ -30,6 +30,7 @@ PACKAGE_SHA256=""
 GH_PROXY="${GH_PROXY:-}"
 CONFIGURE_UFW="${CONFIGURE_UFW:-1}"
 INSTALL_DEPS="${INSTALL_DEPS:-1}"
+INSTALL_YTDLP="${INSTALL_YTDLP:-auto}"
 SELF_UPDATE="${SELF_UPDATE:-1}"
 FORCE_UPDATE="${FORCE_UPDATE:-0}"
 INSTALL_SCRIPT_REF="${INSTALL_SCRIPT_REF:-main}"
@@ -81,6 +82,7 @@ Environment:
   VERSION=$VERSION          Release tag or latest
   GH_PROXY=$GH_PROXY
   INSTALL_DEPS=$INSTALL_DEPS          Set to 0 to skip dependency installation
+  INSTALL_YTDLP=$INSTALL_YTDLP      Install yt-dlp and deno (auto=online default, 1=force, 0=skip)
   CONFIGURE_UFW=$CONFIGURE_UFW         Set to 0 to skip UFW configuration
 EOF
       ;;
@@ -234,8 +236,79 @@ if missing:
 PY
 }
 
+# Runs in a subshell so the EXIT trap removes the download directory on every
+# path, including die, without leaving a trap behind in the installer.
+install_ytdlp_tools() (
+  local required=0
+  case "$INSTALL_YTDLP" in
+    0) return 0 ;;
+    1) required=1 ;;
+    auto)
+      [[ -z "$PACKAGE_FILE" ]] || return 0
+      ;;
+    *)
+      die "invalid INSTALL_YTDLP value: $INSTALL_YTDLP (expected auto, 1, or 0)"
+      ;;
+  esac
+  local ytdlp_asset deno_asset tmp_dir
+  case "$ARCH" in
+    amd64)
+      ytdlp_asset="yt-dlp_linux"
+      deno_asset="deno-x86_64-unknown-linux-gnu.zip"
+      ;;
+    arm64)
+      ytdlp_asset="yt-dlp_linux_aarch64"
+      deno_asset="deno-aarch64-unknown-linux-gnu.zip"
+      ;;
+    *)
+      if (( required )); then
+        die "unsupported architecture for yt-dlp: $ARCH"
+      fi
+      warn "skipping yt-dlp/deno installation: unsupported architecture $ARCH"
+      return 0
+      ;;
+  esac
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf -- "$tmp_dir"' EXIT
+  log "installing yt-dlp ($ytdlp_asset) and deno ($deno_asset)"
+  if ! download_file "${GH_PROXY}https://github.com/yt-dlp/yt-dlp/releases/latest/download/${ytdlp_asset}" "$tmp_dir/$ytdlp_asset" ||
+     ! download_file "${GH_PROXY}https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS" "$tmp_dir/yt-dlp.sha256" ||
+     ! (cd "$tmp_dir" && grep -E "  ${ytdlp_asset}\$" yt-dlp.sha256 | sha256sum -c -); then
+    if (( required )); then
+      die "yt-dlp download or checksum verification failed"
+    fi
+    warn "yt-dlp installation skipped due to download or checksum failure (retry later with INSTALL_YTDLP=1 or update from admin panel)"
+    return 0
+  fi
+  install -m 0755 "$tmp_dir/$ytdlp_asset" /usr/local/bin/yt-dlp
+
+  if ! download_file "${GH_PROXY}https://github.com/denoland/deno/releases/latest/download/${deno_asset}" "$tmp_dir/$deno_asset" ||
+     ! download_file "${GH_PROXY}https://github.com/denoland/deno/releases/latest/download/${deno_asset}.sha256sum" "$tmp_dir/${deno_asset}.sha256sum" ||
+     ! (cd "$tmp_dir" && sha256sum -c "${deno_asset}.sha256sum"); then
+    if (( required )); then
+      die "deno download or checksum verification failed"
+    fi
+    warn "deno installation skipped due to download or checksum failure (YouTube EJS may require deno)"
+    return 0
+  fi
+  if ! python3 - "$tmp_dir/$deno_asset" "$tmp_dir" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    zf.extract("deno", sys.argv[2])
+PY
+  then
+    if (( required )); then
+      die "deno extraction failed"
+    fi
+    warn "deno installation skipped due to extraction failure (YouTube EJS may require deno)"
+    return 0
+  fi
+  install -m 0755 "$tmp_dir/deno" /usr/local/bin/deno
+)
+
 install_deps() {
   if [[ "$INSTALL_DEPS" != "1" ]]; then
+    install_ytdlp_tools
     return
   fi
   if command -v apt-get >/dev/null 2>&1; then
@@ -244,10 +317,12 @@ install_deps() {
     apt-get update
     apt-get install -y ca-certificates curl tar ffmpeg iproute2 python3 python3-requests python3-bs4 python3-lxml python3-socks
     verify_runtime_deps
+    install_ytdlp_tools
     return
   fi
 
   verify_runtime_deps
+  install_ytdlp_tools
 }
 
 check_system() {

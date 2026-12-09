@@ -37,10 +37,27 @@ func (s *Service) notify(ctx context.Context) {
 		}
 	}
 }
+func (s *Service) jobSpeed(j *catalog.RemoteUploadJob, now time.Time) int64 {
+	if j != nil && j.SourceKind == catalog.ImportSourceYTDLP {
+		s.mu.RLock()
+		fn := s.externalSpeed
+		s.mu.RUnlock()
+		if fn != nil {
+			return fn(j.ID, now)
+		}
+		return -1
+	}
+	if j == nil {
+		return -1
+	}
+	return s.downloadProgress.speed(j.ID, now)
+}
+
 func (s *Service) notifyOne(ctx context.Context, c transport, r catalog.TelegramReceipt) {
 	message, state := renderReceiptMessage(r), "replied"
 	if len(r.JobIDs) > 0 {
 		jobs := make([]*catalog.RemoteUploadJob, 0, len(r.JobIDs))
+		jobByID := make(map[string]*catalog.RemoteUploadJob, len(r.JobIDs))
 		terminal := true
 		for _, id := range r.JobIDs {
 			job, err := s.cat.GetRemoteUploadJob(ctx, id)
@@ -48,10 +65,12 @@ func (s *Service) notifyOne(ctx context.Context, c transport, r catalog.Telegram
 				return
 			}
 			jobs = append(jobs, job)
+			jobByID[job.ID] = job
 			terminal = terminal && job.Terminal()
 		}
+		now := time.Now()
 		message = renderMediaGroupMessage(jobs, r.DuplicateJobIDs, s.settings().SiteBaseURL, func(id string) int64 {
-			return s.downloadProgress.speed(id, time.Now())
+			return s.jobSpeed(jobByID[id], now)
 		})
 		state = "group:terminal"
 		if !terminal {
@@ -62,7 +81,7 @@ func (s *Service) notifyOne(ctx context.Context, c transport, r catalog.Telegram
 		if err != nil {
 			return
 		}
-		message = renderImportMessage(j, s.settings().SiteBaseURL, s.downloadProgress.speed(j.ID, time.Now()))
+		message = renderImportMessage(j, s.settings().SiteBaseURL, s.jobSpeed(j, time.Now()))
 		if slices.Contains(r.DuplicateJobIDs, j.ID) {
 			message = renderDuplicateImportMessage(j, s.settings().SiteBaseURL)
 		}

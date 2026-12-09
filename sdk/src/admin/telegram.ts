@@ -13,7 +13,14 @@ export type TelegramConfig = {
   fetchTimeoutSeconds: number;
   uploadDriveId: string;
   uploadDirectory: string;
+  acceptExternalLinks?: boolean;
 };
+
+export type YTDLPConfig = Schema<"YTDLPConfig">;
+export type YTDLPCookieEntry = Schema<"YTDLPCookieEntry">;
+export type YTDLPStatus = Schema<"YTDLPStatus">;
+export type YTDLPUpdateCheck = Schema<"YTDLPUpdateCheck">;
+export type YTDLPUpdateResult = Schema<"YTDLPUpdateResult">;
 
 export type TelegramStatus = {
   enabled: boolean;
@@ -50,11 +57,42 @@ export function createAdminTelegramClient({ request }: AdminContext) {
       { signal }
     );
 
+  const listImportJobs = (
+    options: { source?: "telegram" | "http" | "ytdlp"; state?: string; limit?: number; before?: string } = {},
+    signal?: AbortSignal
+  ) => {
+    const query = new URLSearchParams();
+    if (options.source) query.set("source", options.source);
+    if (options.state) query.set("state", options.state);
+    if (options.limit !== undefined) query.set("limit", String(options.limit));
+    if (options.before) query.set("before", options.before);
+    const qs = query.toString();
+    return request<ImportJob[]>(qs ? `/import-jobs?${qs}` : "/import-jobs", { signal });
+  };
+
   const cancelImport = (id: string) =>
     request<ImportJob>(`/import-jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" });
 
   const retryImport = (id: string) =>
     request<void>(`/import-jobs/${encodeURIComponent(id)}/retry`, { method: "POST" });
+
+  const getYTDLPStatus = (signal?: AbortSignal) =>
+    request<YTDLPStatus>("/ytdlp/status", { signal });
+
+  const checkYTDLPUpdate = (signal?: AbortSignal) =>
+    request<YTDLPUpdateCheck>("/ytdlp/update/check", { signal });
+
+  const updateYTDLP = () =>
+    request<YTDLPUpdateResult>("/ytdlp/update", { method: "POST" });
+
+  const saveYTDLPCookie = (domain: string, content: string) =>
+    request<YTDLPCookieEntry>(`/ytdlp/cookies/${encodeURIComponent(domain)}`, {
+      method: "PUT",
+      body: JSON.stringify({ content }),
+    });
+
+  const deleteYTDLPCookie = (domain: string) =>
+    request<void>(`/ytdlp/cookies/${encodeURIComponent(domain)}`, { method: "DELETE" });
 
   return {
     getTelegramAvailability,
@@ -62,7 +100,13 @@ export function createAdminTelegramClient({ request }: AdminContext) {
     testTelegram,
     resumeTelegram,
     listTelegramImports,
+    listImportJobs,
     cancelImport,
     retryImport,
+    getYTDLPStatus,
+    checkYTDLPUpdate,
+    updateYTDLP,
+    saveYTDLPCookie,
+    deleteYTDLPCookie,
   };
 }

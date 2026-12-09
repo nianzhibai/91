@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"github.com/nianzhibai/91/backend/internal/catalog"
+	"github.com/nianzhibai/91/backend/internal/config"
 	"github.com/nianzhibai/91/backend/internal/drivelogin"
 	"github.com/nianzhibai/91/backend/internal/frontend"
+	"github.com/nianzhibai/91/backend/internal/ytdlp"
 )
 
 // Check the independently maintained wire definitions against the actual DTOs.
@@ -38,6 +40,9 @@ func TestOpenAPIMatchesClientDTOs(t *testing.T) {
 		"FrontendUpdate": frontend.Update{}, "FrontendUpdates": FrontendUpdates{},
 		"DriveLoginSession": drivelogin.Session{}, "DriveLoginResult": drivelogin.Result{},
 		"startDriveLoginRequest": startDriveLoginRequest{},
+		"YTDLPConfig":            config.YTDLP{}, "YTDLPCookieEntry": ytdlp.CookieEntry{},
+		"YTDLPStatus": ytdlp.Status{}, "putYTDLPCookieRequest": putYTDLPCookieRequest{},
+		"YTDLPUpdateCheck": ytdlp.UpdateCheck{}, "YTDLPUpdateResult": ytdlp.UpdateResult{},
 	} {
 		t.Run(name, func(t *testing.T) {
 			schema, ok := document.Components.Schemas[name]

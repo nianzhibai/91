@@ -4,7 +4,9 @@ package mediaimport
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -31,4 +33,19 @@ func diskAvailableBytes(path string) (int64, error) {
 		return 0, errors.New("GetDiskFreeSpaceExW failed")
 	}
 	return int64(available), nil
+}
+
+// filesystemID names the volume holding path, for DiskClaim accounting.
+func filesystemID(path string) (string, error) {
+	if _, err := os.Stat(path); err != nil {
+		return "", err
+	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if volume := filepath.VolumeName(path); volume != "" {
+		return strings.ToLower(volume), nil
+	}
+	return strings.ToLower(path), nil
 }

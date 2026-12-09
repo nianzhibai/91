@@ -358,6 +358,15 @@ func mergeTelegramFiles(ctx context.Context, tx *sql.Tx) error {
 	return err
 }
 
+func mergeExternalMediaSources(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO main.external_media_sources (extractor_key, external_id, job_id, video_id, created_at, updated_at)
+		SELECT extractor_key, external_id, job_id, video_id, created_at, updated_at
+		  FROM backup_source.external_media_sources
+		 WHERE video_id != '' AND video_id IN (SELECT id FROM main.videos)`)
+	return err
+}
+
 // mergeUsersByUsername imports only source accounts that do not already exist
 // in the target. The primary key is deliberately omitted so every imported
 // account receives a target-local ID; sessions are cleared separately.

@@ -53,3 +53,36 @@ services:
 ```
 
 将 `telegram.storage_directory` 设为 `/telegram`，运行 `docker compose up -d 91` 应用挂载。已有数据时，先停止容器、将旧目录内容复制到宿主机 `/mnt/telegram/`，再修改配置并启动；默认部署的配置文件位于宿主机 `./data/config.yaml`，旧存储目录为 `./data/telegram/`。
+
+## 外部视频链接解析（yt-dlp）
+
+启用 `ytdlp.enabled` 后，向机器人直接发送外部视频链接（支持 YouTube、X / Twitter、Pornhub、Bilibili 等 `yt-dlp` 支持的站点，也兼容手机端分享的混排文案和 `fxtwitter`/`vxtwitter` 链接，或使用 `/dl 链接 自定义标题`），后台会异步执行「元数据解析 → 去重/风控预检 → 下载封装 → 入库」，实时编辑 Telegram 进度消息，并默认存入 `telegram-local`（自动打 `TG` 标签，参与夜间云盘转存）。
+
+```yaml
+telegram:
+  accept_external_links: true
+
+ytdlp:
+  enabled: true
+  binary_path: "yt-dlp"
+  js_runtime_path: ""
+  proxy: ""
+  cookies_dir: ""
+  max_height: 1080
+  format: ""
+  max_file_size_bytes: 4294967296
+  max_duration: 14400
+  max_playlist_items: 10
+  timeout_seconds: 1800
+  concurrency: 1
+  use_source_thumbnail: true
+  impersonate: ""
+```
+
+配置与运行要点：
+
+- **Docker 与原生依赖**：Docker 镜像已内置官方独立版 `yt-dlp`（含 `yt-dlp-ejs` 与 `curl_cffi`）和 `deno`（YouTube EJS 所需 JS 运行时）。原生一键安装（`install.sh`）在在线安装时默认自动安装 `yt-dlp` 与 `deno`（离线 `--package` 或设置 `INSTALL_YTDLP=0` 时跳过）。
+- **独立检查与一键更新 `yt-dlp`**：支持调用 `GET /admin/api/ytdlp/update/check` 检查官方最新 Release，并通过 `POST /admin/api/ytdlp/update` 经 SHA-256 校验与 `--version` 自检后原子更新到 `storage.data_dir/tools/yt-dlp`（免重启 91、Docker 卷持久化生效）；当 `ytdlp.binary_path` 保持默认命令名 `yt-dlp` 时，会自动在托管路径与系统路径之间选用版本较新的二进制。
+- **按域名隔离 Cookies**：YouTube 机房 IP 风控、X 敏感推文、Bilibili 高码率或抖音链接需要登录态时，可通过管理接口 `PUT /admin/api/ytdlp/cookies/{domain}` 上传 Netscape 格式 `cookies.txt`，或直接放到 `storage.data_dir/ytdlp/cookies/<domain>.txt`（例如 `youtube.com.txt`、`x.com.txt`、`pornhub.com.txt`、`bilibili.com.txt`、`default.txt`），子域名自动按主域名匹配。Cookies 仅保存于宿主机本地，不会进入便携备份。
+- **独立代理**：`ytdlp.proxy` 与 `telegram.connection_proxy` 互不影响，可按目标站点出口需求单独配置。
+- **多视频与防误拉合集**：YouTube 单视频链接即使带有 `list=` 参数也默认只保存当前视频；X 单条多视频推文或小合集在不超过 `max_playlist_items` 时自动展开为多任务进度卡片并存入同一分组目录。

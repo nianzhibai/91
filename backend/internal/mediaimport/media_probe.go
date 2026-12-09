@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -13,8 +15,9 @@ import (
 // mediaInfo contains only the ffprobe fields needed to validate an uploaded
 // file and preserve its source container extension.
 type mediaInfo struct {
-	FormatName  string
-	VideoCodecs []string
+	FormatName      string
+	VideoCodecs     []string
+	DurationSeconds int
 }
 
 func probeMediaFile(ctx context.Context, ffprobePath, filePath string) (mediaInfo, error) {
@@ -24,7 +27,7 @@ func probeMediaFile(ctx context.Context, ffprobePath, filePath string) (mediaInf
 		probeCtx,
 		ffprobePath,
 		"-v", "error",
-		"-show_entries", "format=format_name",
+		"-show_entries", "format=format_name,duration",
 		"-show_entries", "stream=codec_type,codec_name",
 		"-of", "json",
 		filePath,
@@ -40,6 +43,7 @@ func probeMediaFile(ctx context.Context, ffprobePath, filePath string) (mediaInf
 	var parsed struct {
 		Format struct {
 			FormatName string `json:"format_name"`
+			Duration   string `json:"duration"`
 		} `json:"format"`
 		Streams []struct {
 			CodecType string `json:"codec_type"`
@@ -50,6 +54,9 @@ func probeMediaFile(ctx context.Context, ffprobePath, filePath string) (mediaInf
 		return mediaInfo{}, fmt.Errorf("remote upload probe: parse output: %w", err)
 	}
 	info := mediaInfo{FormatName: parsed.Format.FormatName}
+	if d, err := strconv.ParseFloat(strings.TrimSpace(parsed.Format.Duration), 64); err == nil && !math.IsNaN(d) && !math.IsInf(d, 0) && d > 0 {
+		info.DurationSeconds = int(math.Round(d))
+	}
 	for _, stream := range parsed.Streams {
 		if stream.CodecType == "video" {
 			info.VideoCodecs = append(info.VideoCodecs, stream.CodecName)

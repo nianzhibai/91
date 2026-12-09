@@ -305,6 +305,7 @@ func (c *mtprotoClient) normalize(ctx context.Context, input tg.UpdatesClass) ([
 		switch msg.Media.(type) {
 		case nil, *tg.MessageMediaEmpty, *tg.MessageMediaWebPage:
 			m.Text, m.Caption = msg.Message, ""
+			m.URLs = extractMessageEntityURLs(msg.Message, msg.Entities)
 		}
 		if msg.GroupedID != 0 {
 			m.MediaGroupID = strconv.FormatInt(msg.GroupedID, 10)
@@ -486,12 +487,13 @@ type message struct {
 		ID   int64  `json:"id"`
 		Type string `json:"type"`
 	} `json:"chat"`
-	Text         string  `json:"text"`
-	Caption      string  `json:"caption"`
-	MediaGroupID string  `json:"media_group_id"`
-	Photo        []media `json:"photo,omitempty"`
-	Video        *media  `json:"video"`
-	Document     *media  `json:"document"`
+	Text         string   `json:"text"`
+	Caption      string   `json:"caption"`
+	URLs         []string `json:"urls,omitempty"`
+	MediaGroupID string   `json:"media_group_id"`
+	Photo        []media  `json:"photo,omitempty"`
+	Video        *media   `json:"video"`
+	Document     *media   `json:"document"`
 }
 type update struct {
 	ID      int64    `json:"update_id"`

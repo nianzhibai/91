@@ -110,3 +110,36 @@ telegram:
   upload_directory: "Telegram"
   # 仅用于 TG 网盘转存，支持 HTTP、HTTPS、SOCKS5、SOCKS5H
   upload_proxy: ""
+  # 是否接收外部视频链接交由 yt-dlp 解析入库；需同时启用 ytdlp.enabled
+  accept_external_links: true
+
+# yt-dlp 外链解析：热更新
+ytdlp:
+  # 启用后，Telegram 机器人可将 YouTube / X / Pornhub 等外部视频链接交由 yt-dlp 解析入库
+  enabled: false
+  # yt-dlp 可执行文件名或绝对路径；填写命令名时优先使用 storage.data_dir/tools/yt-dlp
+  binary_path: "yt-dlp"
+  # JS 运行时可执行路径（如 deno，用于 YouTube EJS 解析）；留空自动检测 data_dir/tools/ 与 PATH
+  js_runtime_path: ""
+  # 解析和下载使用的代理；留空直连，支持 HTTP、HTTPS、SOCKS5、SOCKS5H
+  proxy: ""
+  # 按域名存放 Netscape cookies.txt 的目录；留空使用 storage.data_dir 下的 ytdlp/cookies/
+  cookies_dir: ""
+  # 默认最大分辨率高度（像素，如 1080 / 2160）；设为 0 表示不限
+  max_height: 1080
+  # 自定义 yt-dlp -f 格式表达式；留空时按 max_height 优先选择浏览器兼容的 H.264/AAC MP4
+  format: ""
+  # 单文件上限（字节），默认 4 GiB
+  max_file_size_bytes: 4294967296
+  # 单个视频最长时长（秒），默认 4 小时
+  max_duration: 14400
+  # 单个多视频链接（如 X 多视频推文、小合集）最多自动展开的视频数（1–50）
+  max_playlist_items: 10
+  # 单个视频解析/下载超时时间（秒）
+  timeout_seconds: 1800
+  # 同时执行的 yt-dlp 下载数（1–3）
+  concurrency: 1
+  # 优先保留原站封面（provided）；关闭后由后台从视频抽帧生成
+  use_source_thumbnail: true
+  # 浏览器 TLS 指纹伪装目标（如 chrome）；留空关闭，需 yt-dlp 具备 curl_cffi 支持
+  impersonate: ""

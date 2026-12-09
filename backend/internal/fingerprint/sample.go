@@ -60,6 +60,31 @@ func sampleRanges(size int64) []byteRange {
 	}
 }
 
+// ComputeLocalFile computes the canonical sampled SHA-256 fingerprint for a
+// durable local media file without requiring a mounted drive instance.
+func ComputeLocalFile(ctx context.Context, filePath string, size int64) (string, error) {
+	if strings.TrimSpace(filePath) == "" {
+		return "", errors.New("fingerprint: empty file path")
+	}
+	if size <= 0 {
+		return "", errors.New("fingerprint: video size is empty")
+	}
+	source := &sampleSource{link: &drives.StreamLink{URL: filePath}, size: size}
+	ranges := sampleRanges(size)
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%s\nsize=%d\nsamples=%d\n", hashDomain, size, len(ranges))
+	for _, r := range ranges {
+		data, err := source.read(ctx, r)
+		if err != nil {
+			return "", err
+		}
+		_, _ = fmt.Fprintf(h, "offset=%d length=%d\n", r.start, r.length)
+		_, _ = h.Write(data)
+		_, _ = h.Write([]byte("\n"))
+	}
+	return dedupe.SampledFingerprintPrefix + hex.EncodeToString(h.Sum(nil)), nil
+}
+
 // Compute fingerprints v's source. It takes no generation slot: a sample is a
 // few MiB of Range reads, whether the fingerprint step, an import or a
 // blacklist check asks for it.

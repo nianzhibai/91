@@ -73,10 +73,18 @@ type ImportJobDTO struct {
 
 func importDTO(j *catalog.RemoteUploadJob) ImportJobDTO {
 	dto := ImportJobDTO{RemoteUploadJobDTO: mapRemoteUploadJob(j), SourceKind: j.SourceKind, Stage: j.Stage, RetryCount: j.RetryCount, NextAttempt: j.NextAttempt, Sequence: strconv.FormatInt(j.Sequence, 10)}
-	if j.SourceKind == "telegram" {
+	switch j.SourceKind {
+	case catalog.ImportSourceTelegram:
 		if source, err := catalog.DecodeTelegramSource(j); err == nil {
 			dto.SenderID = strconv.FormatInt(source.SenderID, 10)
 			dto.CanRetry = j.State == catalog.RemoteUploadFailed || j.State == catalog.RemoteUploadCanceled
+		}
+	case catalog.ImportSourceYTDLP:
+		if source, err := catalog.DecodeYTDLPSource(j); err == nil {
+			if source.SenderID > 0 {
+				dto.SenderID = strconv.FormatInt(source.SenderID, 10)
+			}
+			dto.CanRetry = (j.State == catalog.RemoteUploadFailed || j.State == catalog.RemoteUploadCanceled) && source.URL != ""
 		}
 	}
 	return dto
@@ -84,7 +92,7 @@ func importDTO(j *catalog.RemoteUploadJob) ImportJobDTO {
 func (a *AdminServer) handleImportList(w http.ResponseWriter, r *http.Request) {
 	source := r.URL.Query().Get("source")
 	state := r.URL.Query().Get("state")
-	if source != "" && source != "telegram" && source != "http" {
+	if source != "" && source != catalog.ImportSourceTelegram && source != catalog.ImportSourceHTTP && source != catalog.ImportSourceYTDLP {
 		writeErr(w, r, 400, errors.New("无效的任务来源"))
 		return
 	}
@@ -145,14 +153,31 @@ func (a *AdminServer) handleImportCancel(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, 200, importDTO(job))
 }
 func (a *AdminServer) handleImportRetry(w http.ResponseWriter, r *http.Request) {
-	if a.Telegram == nil || a.Imports == nil || !a.Telegram.Available() {
-		writeErr(w, r, 409, errors.New("请先连接 Telegram 机器人"))
+	if a.Imports == nil {
+		writeErr(w, r, 409, errors.New("导入服务未配置"))
 		return
 	}
 	id := routeParam(r, "jobId")
 	j, err := a.Catalog.GetRemoteUploadJob(r.Context(), id)
 	if err != nil {
 		writeErr(w, r, 404, errors.New("任务不存在"))
+		return
+	}
+	if j.SourceKind == catalog.ImportSourceYTDLP {
+		if a.YTDLP == nil || !a.YTDLP.Settings().Enabled {
+			writeErr(w, r, 409, errors.New("请先启用 yt-dlp 外链解析"))
+			return
+		}
+		if err = a.Catalog.RetryYTDLPImport(r.Context(), id); err != nil {
+			writeErr(w, r, 409, err)
+			return
+		}
+		a.Imports.Wake()
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if a.Telegram == nil || !a.Telegram.Available() {
+		writeErr(w, r, 409, errors.New("请先连接 Telegram 机器人"))
 		return
 	}
 	s, err := catalog.DecodeTelegramSource(j)

@@ -5690,6 +5690,182 @@
         }
       }
     },
+    "/admin/api/ytdlp/status": {
+      "get": {
+        "operationId": "get_admin_api_ytdlp_status",
+        "summary": "yt-dlp Status",
+        "tags": [
+          "Management"
+        ],
+        "x-role": "admin",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YTDLPStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/admin/api/ytdlp/update/check": {
+      "get": {
+        "operationId": "get_admin_api_ytdlp_update_check",
+        "summary": "Check yt-dlp Update",
+        "tags": [
+          "Management"
+        ],
+        "x-role": "admin",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YTDLPUpdateCheck"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/admin/api/ytdlp/update": {
+      "post": {
+        "operationId": "post_admin_api_ytdlp_update",
+        "summary": "Update yt-dlp Binary",
+        "tags": [
+          "Management"
+        ],
+        "x-role": "admin",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YTDLPUpdateResult"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/admin/api/ytdlp/cookies/{domain}": {
+      "put": {
+        "operationId": "put_admin_api_ytdlp_cookies_domain",
+        "summary": "Save yt-dlp Domain Cookies",
+        "tags": [
+          "Management"
+        ],
+        "x-role": "admin",
+        "parameters": [
+          {
+            "name": "domain",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/putYTDLPCookieRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YTDLPCookieEntry"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_admin_api_ytdlp_cookies_domain",
+        "summary": "Delete yt-dlp Domain Cookies",
+        "tags": [
+          "Management"
+        ],
+        "x-role": "admin",
+        "parameters": [
+          {
+            "name": "domain",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted successfully; no response body"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
     "/admin/api/import-jobs": {
       "get": {
         "operationId": "get_admin_api_import_jobs",
@@ -10721,11 +10897,15 @@
           },
           "useGPU": {
             "type": "boolean"
+          },
+          "ytdlpEnabled": {
+            "type": "boolean"
           }
         },
         "required": [
           "useGPU",
           "telegramEnabled",
+          "ytdlpEnabled",
           "previewEnabled",
           "searchMatchDirectory",
           "generationConcurrency",
@@ -13045,6 +13225,206 @@
         "required": [
           "leftVideoId",
           "rightVideoId"
+        ]
+      },
+      "YTDLPConfig": {
+        "type": "object",
+        "properties": {
+          "binaryPath": {
+            "type": "string"
+          },
+          "concurrency": {
+            "type": "integer"
+          },
+          "cookiesDir": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "format": {
+            "type": "string"
+          },
+          "impersonate": {
+            "type": "string"
+          },
+          "jsRuntimePath": {
+            "type": "string"
+          },
+          "maxDurationSeconds": {
+            "type": "integer"
+          },
+          "maxFileSizeBytes": {
+            "type": "integer"
+          },
+          "maxHeight": {
+            "type": "integer"
+          },
+          "maxPlaylistItems": {
+            "type": "integer"
+          },
+          "timeoutSeconds": {
+            "type": "integer"
+          },
+          "useSourceThumbnail": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled",
+          "binaryPath",
+          "jsRuntimePath",
+          "cookiesDir",
+          "maxHeight",
+          "format",
+          "maxFileSizeBytes",
+          "maxDurationSeconds",
+          "maxPlaylistItems",
+          "timeoutSeconds",
+          "concurrency",
+          "useSourceThumbnail",
+          "impersonate"
+        ]
+      },
+      "YTDLPCookieEntry": {
+        "type": "object",
+        "properties": {
+          "domain": {
+            "type": "string"
+          },
+          "sizeBytes": {
+            "type": "integer"
+          },
+          "updatedAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "domain",
+          "sizeBytes",
+          "updatedAt"
+        ]
+      },
+      "YTDLPStatus": {
+        "type": "object",
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "binaryPath": {
+            "type": "string"
+          },
+          "config": {
+            "$ref": "#/components/schemas/YTDLPConfig"
+          },
+          "cookies": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/YTDLPCookieEntry"
+            }
+          },
+          "cookiesDir": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": "string"
+          },
+          "jsRuntime": {
+            "type": "string"
+          },
+          "jsRuntimePath": {
+            "type": "string"
+          },
+          "jsRuntimeVersion": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "enabled",
+          "available",
+          "binaryPath",
+          "version",
+          "jsRuntime",
+          "jsRuntimePath",
+          "jsRuntimeVersion",
+          "cookiesDir",
+          "cookies",
+          "config"
+        ]
+      },
+      "putYTDLPCookieRequest": {
+        "type": "object",
+        "properties": {
+          "content": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "content"
+        ]
+      },
+      "YTDLPUpdateCheck": {
+        "type": "object",
+        "properties": {
+          "assetName": {
+            "type": "string"
+          },
+          "canUpdate": {
+            "type": "boolean"
+          },
+          "checkedAt": {
+            "type": "string"
+          },
+          "currentVersion": {
+            "type": "string"
+          },
+          "hasUpdate": {
+            "type": "boolean"
+          },
+          "latestVersion": {
+            "type": "string"
+          },
+          "releaseUrl": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "currentVersion",
+          "latestVersion",
+          "hasUpdate",
+          "canUpdate",
+          "assetName",
+          "releaseUrl",
+          "checkedAt"
+        ]
+      },
+      "YTDLPUpdateResult": {
+        "type": "object",
+        "properties": {
+          "binaryPath": {
+            "type": "string"
+          },
+          "currentVersion": {
+            "type": "string"
+          },
+          "previousVersion": {
+            "type": "string"
+          },
+          "updated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "previousVersion",
+          "currentVersion",
+          "binaryPath",
+          "updated"
         ]
       }
     },

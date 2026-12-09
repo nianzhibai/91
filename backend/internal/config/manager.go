@@ -28,6 +28,7 @@ var ErrVersionConflict = errors.New("config.yaml changed since it was loaded")
 type LiveSettings struct {
 	UseGPU                bool   `json:"useGPU"`
 	TelegramEnabled       bool   `json:"telegramEnabled"`
+	YTDLPEnabled          bool   `json:"ytdlpEnabled"`
 	PreviewEnabled        bool   `json:"previewEnabled"`
 	SearchMatchDirectory  bool   `json:"searchMatchDirectory"`
 	GenerationConcurrency int    `json:"generationConcurrency"`
@@ -68,6 +69,8 @@ type Manager struct {
 
 	workingDir   string
 	telegramRoot string
+	ytdlpRoot    string
+	toolsRoot    string
 }
 
 // NewManager loads path read-only without mutating disk. Like other legacy
@@ -99,6 +102,8 @@ func NewManager(path string) (*Manager, error) {
 		observedVersion: version,
 		workingDir:      workingDir,
 		telegramRoot:    filepath.Join(storage.DataDir, "telegram"),
+		ytdlpRoot:       filepath.Join(storage.DataDir, "ytdlp"),
+		toolsRoot:       filepath.Join(storage.DataDir, "tools"),
 	}
 	return m, nil
 }
@@ -123,6 +128,7 @@ func liveSettingsFromConfig(cfg *Config) LiveSettings {
 	}
 	return LiveSettings{
 		TelegramEnabled:       cfg.Telegram.Enabled,
+		YTDLPEnabled:          cfg.YTDLP.Enabled,
 		UseGPU:                cfg.Generation.UseGPU,
 		PreviewEnabled:        cfg.Preview.Enabled,
 		SearchMatchDirectory:  cfg.Search.MatchDirectory,
@@ -488,6 +494,7 @@ func stripLiveDocumentValues(document any) any {
 		return document
 	}
 	delete(root, "telegram")
+	delete(root, "ytdlp")
 	removeNestedValue(root, "nightly", "start_time")
 	removeNestedValue(root, "nightly", "cron_hour")
 	removeNestedValue(root, "nightly", "timezone")

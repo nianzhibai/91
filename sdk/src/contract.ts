@@ -354,6 +354,7 @@ export type Schemas = {
     searchMatchDirectory: boolean;
     telegramEnabled: boolean;
     useGPU: boolean;
+    ytdlpEnabled: boolean;
   };
   configSaveResult: {
     restartRequired: boolean;
@@ -752,6 +753,9 @@ export type Schemas = {
     fallbackCount: number;
     name?: string;
     reason?: string;
+  };
+  putYTDLPCookieRequest: {
+    content: string;
   };
   Reaction: {
     likes: number;
@@ -1203,6 +1207,54 @@ export type Schemas = {
     total: number;
     page: number;
     size: number;
+  };
+  YTDLPConfig: {
+    binaryPath: string;
+    concurrency: number;
+    cookiesDir: string;
+    enabled: boolean;
+    format: string;
+    impersonate: string;
+    jsRuntimePath: string;
+    maxDurationSeconds: number;
+    maxFileSizeBytes: number;
+    maxHeight: number;
+    maxPlaylistItems: number;
+    timeoutSeconds: number;
+    useSourceThumbnail: boolean;
+  };
+  YTDLPCookieEntry: {
+    domain: string;
+    sizeBytes: number;
+    updatedAt: string;
+  };
+  YTDLPStatus: {
+    available: boolean;
+    binaryPath: string;
+    config: Schemas["YTDLPConfig"];
+    cookies: Schemas["YTDLPCookieEntry"][];
+    cookiesDir: string;
+    enabled: boolean;
+    error?: string;
+    jsRuntime: string;
+    jsRuntimePath: string;
+    jsRuntimeVersion: string;
+    version: string;
+  };
+  YTDLPUpdateCheck: {
+    assetName: string;
+    canUpdate: boolean;
+    checkedAt: string;
+    currentVersion: string;
+    hasUpdate: boolean;
+    latestVersion: string;
+    releaseUrl: string;
+  };
+  YTDLPUpdateResult: {
+    binaryPath: string;
+    currentVersion: string;
+    previousVersion: string;
+    updated: boolean;
   };
 };
 

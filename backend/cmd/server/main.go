@@ -33,6 +33,7 @@ import (
 	"github.com/nianzhibai/91/backend/internal/proxy"
 	"github.com/nianzhibai/91/backend/internal/subtitles"
 	"github.com/nianzhibai/91/backend/internal/telegram"
+	"github.com/nianzhibai/91/backend/internal/ytdlp"
 )
 
 const (
@@ -207,10 +208,19 @@ func main() {
 		_ = telegramService.Shutdown(shutdownCtx)
 	}()
 
+	ytdlpService := ytdlp.NewService(ytdlp.ServiceConfig{
+		Catalog:       cat,
+		ConfigManager: configManager,
+		FFmpegPath:    cfg.Preview.FFmpegPath,
+		DiskReserve:   cfg.RemoteUpload.DiskReserveBytes,
+	})
+
 	remoteUploader, err := mediaimport.New(mediaimport.Config{
 		TelegramSource: telegramService,
+		YTDLPSource:    ytdlpService,
 		Catalog:        cat,
 		UploadDir:      app.localUploadDir(),
+		CommonThumbDir: app.commonThumbsDir(),
 		FFprobePath:    cfg.Preview.FFprobePath,
 		DiskReserve:    cfg.RemoteUpload.DiskReserveBytes,
 		IdleTimeout:    time.Duration(cfg.RemoteUpload.IdleTimeoutSeconds) * time.Second,
@@ -224,7 +234,10 @@ func main() {
 	if err := remoteUploader.Start(ctx); err != nil {
 		exitFatal("start remote upload", err)
 	}
+	app.wakeImports = remoteUploader.Wake
+	ytdlpService.SetWake(remoteUploader.Wake)
 	telegramService.SetWake(remoteUploader.Wake)
+	telegramService.SetExternalSpeed(ytdlpService.Speed)
 	telegramService.Start(ctx)
 
 	authr := &auth.Authenticator{Catalog: cat}
@@ -296,6 +309,7 @@ func main() {
 
 	adminServer := &api.AdminServer{
 		Telegram:               telegramService,
+		YTDLP:                  ytdlpService,
 		Imports:                remoteUploader,
 		Catalog:                cat,
 		Auth:                   authr,

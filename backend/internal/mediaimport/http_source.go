@@ -70,8 +70,13 @@ func (m *Manager) download(
 	if total < 0 {
 		total = 0
 	}
+	claim, err := ClaimDisk(m.uploadDir)
+	if err != nil {
+		return downloadMetadata{}, taskError("无法检查上传目录可用空间")
+	}
+	defer claim.Release()
 	if total > 0 {
-		if err := m.ensureDiskSpace(total); err != nil {
+		if err := m.ensureDiskSpace(claim, total, true); err != nil {
 			return downloadMetadata{}, err
 		}
 	}
@@ -93,10 +98,11 @@ func (m *Manager) download(
 		n, readErr := response.Body.Read(buffer)
 		if n > 0 {
 			watchdog.Reset(m.idleTimeout)
-			if err := m.ensureDiskSpace(int64(n)); err != nil {
+			if err := m.ensureDiskSpace(claim, int64(n), false); err != nil {
 				return downloadMetadata{}, err
 			}
 			written, writeErr := dst.Write(buffer[:n])
+			claim.Wrote(int64(written))
 			if writeErr != nil || written != n {
 				if writeErr == nil {
 					writeErr = io.ErrShortWrite

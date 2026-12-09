@@ -50,6 +50,9 @@ func (a *App) applyLiveConfig(ctx context.Context, settings config.LiveSettings)
 		a.logRuntime.SetLimits(int64(settings.LogMaxTotalSizeMB)*1024*1024, settings.LogRetentionDays)
 	}
 	a.applyPreviewEnabled(ctx, settings.PreviewEnabled)
+	if settings.YTDLPEnabled && a.wakeImports != nil {
+		a.wakeImports()
+	}
 	return nil
 }
 

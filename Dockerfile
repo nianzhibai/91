@@ -14,6 +14,44 @@ RUN curl -fL --retry 3 https://github.com/MarcA711/Rockchip-FFmpeg-Builds/releas
       | sha256sum -c - \
     && chmod 755 ffmpeg ffprobe
 
+# Standalone yt-dlp (bundles yt-dlp-ejs + curl_cffi) and Deno JS runtime for
+# external video link resolution (YouTube EJS, X, Pornhub, etc.).
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS ytdlp-tools
+ARG TARGETARCH
+ARG YTDLP_VERSION=latest
+ARG DENO_VERSION=latest
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /tools
+RUN set -eux; \
+    case "$TARGETARCH" in \
+      amd64) ytdlp_asset="yt-dlp_linux"; deno_asset="deno-x86_64-unknown-linux-gnu.zip" ;; \
+      arm64) ytdlp_asset="yt-dlp_linux_aarch64"; deno_asset="deno-aarch64-unknown-linux-gnu.zip" ;; \
+      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    if [ "$YTDLP_VERSION" = "latest" ]; then \
+      ytdlp_base="https://github.com/yt-dlp/yt-dlp/releases/latest/download"; \
+    else \
+      ytdlp_base="https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}"; \
+    fi; \
+    curl -fL --retry 3 "${ytdlp_base}/${ytdlp_asset}" -o "${ytdlp_asset}"; \
+    curl -fL --retry 3 "${ytdlp_base}/SHA2-256SUMS" -o yt-dlp.sha256; \
+    grep -E "  ${ytdlp_asset}\$" yt-dlp.sha256 | sha256sum -c -; \
+    mv "${ytdlp_asset}" /tools/yt-dlp; \
+    chmod 755 /tools/yt-dlp; \
+    rm -f yt-dlp.sha256; \
+    if [ "$DENO_VERSION" = "latest" ]; then \
+      deno_base="https://github.com/denoland/deno/releases/latest/download"; \
+    else \
+      deno_base="https://github.com/denoland/deno/releases/download/${DENO_VERSION}"; \
+    fi; \
+    curl -fL --retry 3 "${deno_base}/${deno_asset}" -o "${deno_asset}"; \
+    curl -fL --retry 3 "${deno_base}/${deno_asset}.sha256sum" -o "${deno_asset}.sha256sum"; \
+    sha256sum -c "${deno_asset}.sha256sum"; \
+    unzip -q -o "${deno_asset}" deno -d /tools; \
+    chmod 755 /tools/deno; \
+    rm -f "${deno_asset}" "${deno_asset}.sha256sum"
+
 # ---- Build backend ----
 FROM --platform=$BUILDPLATFORM golang:1.27.3-bookworm AS backend
 ARG TARGETOS
@@ -75,6 +113,7 @@ WORKDIR /opt/91
 
 COPY --from=backend /out/server ./server
 COPY --from=frontend /out/frontend ./dist
+COPY --from=ytdlp-tools /tools/yt-dlp /tools/deno /usr/local/bin/
 COPY backend/config.example.yaml ./config.example.yaml
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY docker-compose.yml docker-compose.gpu-nvidia.yml docker-compose.gpu-vaapi.yml docker-compose.gpu-rockchip.yml /usr/local/share/91/deploy/

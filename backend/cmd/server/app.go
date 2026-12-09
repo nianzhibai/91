@@ -62,6 +62,8 @@ type App struct {
 	// onTagsChanged invalidates the API read cache after tag memberships change.
 	// It is installed before the HTTP server starts serving.
 	onTagsChanged func()
+	// wakeImports nudges the mediaimport worker loop after hot config reloads.
+	wakeImports func()
 
 	// crawlerUploader 把脚本爬虫保存在本地的视频上传到每个爬虫配置的目标 drive。
 	crawlerUploader crawlerUploadRunner

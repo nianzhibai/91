@@ -104,8 +104,13 @@ func (s *Service) Fetch(ctx context.Context, j *catalog.RemoteUploadJob, progres
 		}
 		return acquiredFile(source, local, destination, info.Size()), nil
 	}
+	claim, err := mediaimport.ClaimDisk(cfg.LocalFilesRoot)
+	if err != nil {
+		return out, &mediaimport.SourceError{Message: "TG 视频目录空间不足或不可用", WaitForAvailability: true}
+	}
+	defer claim.Release()
 	free, err := mediaimport.AvailableBytes(cfg.LocalFilesRoot)
-	if err != nil || free < s.reserve || size > free-s.reserve {
+	if err != nil || !claim.Admit(free, size, s.reserve) {
 		return out, &mediaimport.SourceError{Message: "TG 视频目录空间不足或不可用", WaitForAvailability: true}
 	}
 	if err = progress("telegram_download", 0, source.Size); err != nil {
@@ -135,7 +140,7 @@ func (s *Service) Fetch(ctx context.Context, j *catalog.RemoteUploadJob, progres
 	defer os.Remove(part.Name())
 	defer part.Close()
 	s.downloadProgress.start(j.ID, time.Now())
-	writer := &downloadWriter{file: part, limit: source.Size, progress: func(stage string, done, total int64) error {
+	writer := &downloadWriter{file: part, limit: source.Size, disk: claim, progress: func(stage string, done, total int64) error {
 		if !s.Allowed(source.SenderID) {
 			return &mediaimport.SourceError{Message: "发送者已不在允许用户列表中"}
 		}
@@ -220,6 +225,7 @@ func (e *localError) Unwrap() error { return e.cause }
 type downloadWriter struct {
 	mu          sync.Mutex
 	file        io.WriterAt
+	disk        *mediaimport.DiskClaim
 	done, limit int64
 	progress    func(string, int64, int64) error
 	last        time.Time
@@ -233,6 +239,7 @@ func (w *downloadWriter) WriteAt(data []byte, offset int64) (int, error) {
 	}
 	n, err := w.file.WriteAt(data, offset)
 	w.done += int64(n)
+	w.disk.Wrote(int64(n))
 	if err == nil && n < len(data) {
 		err = io.ErrShortWrite
 	}

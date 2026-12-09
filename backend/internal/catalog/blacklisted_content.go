@@ -148,6 +148,19 @@ func blacklistFingerprintedContentTx(ctx context.Context, tx *sql.Tx, id string)
 	return err == nil, err
 }
 
+// HasBlacklistedContent reports whether an active blacklist entry blocks v's content.
+func (c *Catalog) HasBlacklistedContent(ctx context.Context, v *Video) (bool, error) {
+	if v == nil {
+		return false, nil
+	}
+	match, err := findBlacklistedContent(ctx, c.db, &Video{
+		ContentHash:   v.ContentHash,
+		SampledSHA256: v.SampledSHA256,
+		Size:          v.Size,
+	})
+	return match != "", err
+}
+
 // SkipBlacklistedCrawlerSource remembers a downloaded crawler source whose
 // content is blacklisted, so it is neither imported nor downloaded again.
 func (c *Catalog) SkipBlacklistedCrawlerSource(ctx context.Context, v *Video, seen CrawlerSourceSeen) (bool, error) {

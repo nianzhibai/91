@@ -18,6 +18,20 @@ type SourceFile struct {
 	Name, MIME            string
 	Path, DriveID, FileID string
 	Size                  int64
+	Title                 string
+	Author                string
+	DurationSeconds       int
+	ThumbnailTempPath     string
+	SourceTags            []string
+	// AlreadyResolved indicates the source completed or deduplicated the job
+	// atomically without needing local file validation or video insertion.
+	AlreadyResolved bool
+}
+
+// ConcurrentFileSource optionally reports the desired worker concurrency for a source kind.
+type ConcurrentFileSource interface {
+	FileSource
+	Concurrency() int
 }
 
 // SourceError contains a safe user-facing message; it never wraps credentials.

@@ -46,6 +46,8 @@ type Config struct {
 	RemoteUpload RemoteUpload `yaml:"remote_upload"`
 	// Telegram configuration is persisted in YAML and applied without restarting.
 	Telegram Telegram `yaml:"telegram"`
+	// YTDLP configuration is persisted in YAML and applied without restarting.
+	YTDLP YTDLP `yaml:"ytdlp"`
 }
 
 type Server struct {
@@ -348,6 +350,9 @@ func parseConfig(data []byte, clampLegacyLogSize bool) (*Config, LogMaxTotalSize
 		return nil, LogMaxTotalSizeMigration{}, err
 	}
 	if err := c.Telegram.Validate(); err != nil {
+		return nil, LogMaxTotalSizeMigration{}, err
+	}
+	if err := c.YTDLP.Validate(); err != nil {
 		return nil, LogMaxTotalSizeMigration{}, err
 	}
 	return &c, logSizeMigration, nil

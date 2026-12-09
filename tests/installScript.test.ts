@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -119,4 +120,93 @@ test("Docker password reset bypasses configuration and version writes", (t) => {
       assert.equal(existsSync(join(root, "version")), false);
     }
   }
+});
+
+// Runs install_ytdlp_tools from a nested function, as install_deps does, with
+// downloads served from fixtures and installs redirected to a test directory.
+const runYTDLPToolsInstall = (root: string, fixtures: string, mode: string) => {
+  const temp = join(root, "tmp");
+  const dest = join(root, "bin");
+  mkdirSync(temp, { recursive: true });
+  mkdirSync(dest, { recursive: true });
+  const script = `source "$1" help >/dev/null
+download_file() { cp -- "$FIXTURES/$(basename "$1")" "$2" 2>/dev/null; }
+install() { cp -- "\${@: -2:1}" "$DEST/$(basename "\${@: -1}")"; }
+ARCH=amd64
+PACKAGE_FILE=""
+outer() { install_ytdlp_tools; }
+outer
+echo after-install`;
+  const installer = fileURLToPath(new URL("../install.sh", import.meta.url));
+  const result = spawnSync("bash", ["-c", script, "bash", installer], {
+    encoding: "utf8",
+    env: { ...process.env, TMPDIR: temp, FIXTURES: fixtures, DEST: dest, INSTALL_YTDLP: mode },
+  });
+  return { result, leftovers: readdirSync(temp), installed: readdirSync(dest).sort() };
+};
+
+test("optional yt-dlp install failure does not abort the installer", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "91-ytdlp-optional-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { result, leftovers, installed } = runYTDLPToolsInstall(root, join(root, "missing"), "auto");
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /after-install/);
+  assert.match(result.stderr, /yt-dlp installation skipped/);
+  assert.deepEqual(leftovers, []);
+  assert.deepEqual(installed, []);
+});
+
+test("required yt-dlp install failure stops the installer and cleans up", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "91-ytdlp-required-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { result, leftovers } = runYTDLPToolsInstall(root, join(root, "missing"), "1");
+  assert.notEqual(result.status, 0);
+  assert.doesNotMatch(result.stdout, /after-install/);
+  assert.match(result.stderr, /yt-dlp download or checksum verification failed/);
+  assert.deepEqual(leftovers, []);
+});
+
+test("verified yt-dlp and deno downloads are installed", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "91-ytdlp-success-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const fixtures = join(root, "fixtures");
+  mkdirSync(fixtures);
+  const sha256 = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+  writeFileSync(join(fixtures, "yt-dlp_linux"), "fake yt-dlp\n");
+  writeFileSync(join(fixtures, "SHA2-256SUMS"), `${sha256(join(fixtures, "yt-dlp_linux"))}  yt-dlp_linux\n`);
+  const denoZip = join(fixtures, "deno-x86_64-unknown-linux-gnu.zip");
+  const zip = spawnSync("python3", ["-c", "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], 'w') as z: z.writestr('deno', 'fake deno\\n')", denoZip], { encoding: "utf8" });
+  assert.equal(zip.status, 0, zip.stderr);
+  writeFileSync(`${denoZip}.sha256sum`, `${sha256(denoZip)}  deno-x86_64-unknown-linux-gnu.zip\n`);
+  const { result, leftovers, installed } = runYTDLPToolsInstall(root, fixtures, "auto");
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /after-install/);
+  assert.deepEqual(installed, ["deno", "yt-dlp"]);
+  assert.deepEqual(leftovers, []);
+});
+
+test("deno extraction failure skips in auto mode and stops when required", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "91-ytdlp-deno-extract-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const fixtures = join(root, "fixtures");
+  mkdirSync(fixtures);
+  const sha256 = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+  writeFileSync(join(fixtures, "yt-dlp_linux"), "fake yt-dlp\n");
+  writeFileSync(join(fixtures, "SHA2-256SUMS"), `${sha256(join(fixtures, "yt-dlp_linux"))}  yt-dlp_linux\n`);
+  const denoZip = join(fixtures, "deno-x86_64-unknown-linux-gnu.zip");
+  writeFileSync(denoZip, "not-a-zip-archive");
+  writeFileSync(`${denoZip}.sha256sum`, `${sha256(denoZip)}  deno-x86_64-unknown-linux-gnu.zip\n`);
+
+  const optionalRun = runYTDLPToolsInstall(join(root, "auto"), fixtures, "auto");
+  assert.equal(optionalRun.result.status, 0, optionalRun.result.stderr);
+  assert.match(optionalRun.result.stdout, /after-install/);
+  assert.match(optionalRun.result.stderr, /deno installation skipped due to extraction failure/);
+  assert.deepEqual(optionalRun.installed, ["yt-dlp"]);
+  assert.deepEqual(optionalRun.leftovers, []);
+
+  const requiredRun = runYTDLPToolsInstall(join(root, "required"), fixtures, "1");
+  assert.notEqual(requiredRun.result.status, 0);
+  assert.doesNotMatch(requiredRun.result.stdout, /after-install/);
+  assert.match(requiredRun.result.stderr, /deno extraction failed/);
+  assert.deepEqual(requiredRun.leftovers, []);
 });
