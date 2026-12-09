@@ -738,6 +738,29 @@ func (r *ExecRunner) Download(
 		return nil, &mediaimport.SourceError{Message: "视频超过配置的单文件大小限制"}
 	}
 
+	finalSize, err := normalizeMP4Faststart(
+		ctx,
+		runCtx,
+		ffmpegPath,
+		resolvedOut,
+		tempDir,
+		info.Size(),
+		cfg.MaxFileSizeBytes,
+		req.CheckDisk,
+		func() {
+			if onProgress != nil {
+				onProgress(Progress{
+					Status:          "finished",
+					DownloadedBytes: info.Size(),
+					TotalBytes:      info.Size(),
+				})
+			}
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+
 	thumbPath := ""
 	if cfg.UsesSourceThumbnail() {
 		thumbPath = findDownloadedThumbnail(tempDir)
@@ -747,7 +770,7 @@ func (r *ExecRunner) Download(
 	return &DownloadResult{
 		FilePath:      resolvedOut,
 		ThumbnailPath: thumbPath,
-		Size:          info.Size(),
+		Size:          finalSize,
 		TempDir:       tempDir,
 	}, nil
 }
