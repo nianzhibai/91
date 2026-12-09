@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -103,5 +105,104 @@ func TestExecRunnerUsesPrivateCookieCopyAndCleansUp(t *testing.T) {
 	leftovers, err := os.ReadDir(cfg.WorkRoot)
 	if err != nil || len(leftovers) != 0 {
 		t.Fatalf("run directories left behind: %v, %v", leftovers, err)
+	}
+}
+
+func TestExecRunnerEmitsProgressAndRemuxesDownloadedVideo(t *testing.T) {
+	requireYTDLP(t)
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+
+	fixturePath := filepath.Join(t.TempDir(), "fragmented.mp4")
+	if out, err := exec.Command(
+		"ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "color=c=green:s=64x64:d=0.5",
+		"-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo:d=0.5",
+		"-c:v", "libx264", "-pix_fmt", "yuv420p",
+		"-c:a", "aac", "-shortest",
+		"-movflags", "+frag_keyframe+empty_moov",
+		fixturePath,
+	).CombinedOutput(); err != nil {
+		t.Fatalf("generate fragmented mp4 fixture: %v\n%s", err, out)
+	}
+	payload, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		http.ServeContent(w, r, "video.mp4", time.Unix(1700000000, 0), bytes.NewReader(payload))
+	}))
+	defer srv.Close()
+
+	cfg := execRunnerConfig(t)
+	runner := &ExecRunner{}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	var (
+		sawDownloading bool
+		sawFinished    bool
+		maxDownloaded  int64
+		maxTotal       int64
+	)
+	res, err := runner.Download(ctx, cfg, "ffmpeg", DownloadRequest{
+		JobID: "progress-test",
+		URL:   srv.URL + "/video.mp4",
+	}, func(p Progress) {
+		if p.Status == "downloading" {
+			sawDownloading = true
+		}
+		if p.Status == "finished" {
+			sawFinished = true
+		}
+		if p.DownloadedBytes > maxDownloaded {
+			maxDownloaded = p.DownloadedBytes
+		}
+		if p.TotalBytes > maxTotal {
+			maxTotal = p.TotalBytes
+		}
+	})
+	if err != nil {
+		t.Fatalf("ExecRunner.Download failed: %v", err)
+	}
+	defer os.RemoveAll(res.TempDir)
+
+	if !sawDownloading || !sawFinished || maxDownloaded <= 0 || maxTotal <= 0 {
+		t.Fatalf("expected yt-dlp progress callbacks, got downloading=%v finished=%v maxDownloaded=%d maxTotal=%d",
+			sawDownloading, sawFinished, maxDownloaded, maxTotal)
+	}
+	stillNeedsRemux, err := mp4NeedsFaststartRemux(res.FilePath)
+	if err != nil || stillNeedsRemux {
+		t.Fatalf("expected downloaded fMP4 to be normalized to faststart: stillNeeds=%v err=%v", stillNeedsRemux, err)
+	}
+}
+
+func TestResolveFFmpegLocationForYTDLP(t *testing.T) {
+	if got := resolveFFmpegLocation(""); got != "" {
+		t.Fatalf("expected empty location for empty input, got %q", got)
+	}
+	missing := filepath.Join(t.TempDir(), "missing-ffmpeg")
+	if got := resolveFFmpegLocation(missing); got != "" {
+		t.Fatalf("expected empty location for missing path, got %q", got)
+	}
+	argsWithoutFFmpeg := commonYTDLPArgs(config.YTDLP{}, missing, "")
+	for _, arg := range argsWithoutFFmpeg {
+		if arg == "--ffmpeg-location" {
+			t.Fatalf("expected --ffmpeg-location to be omitted when path is missing: %q", argsWithoutFFmpeg)
+		}
+	}
+
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	got := resolveFFmpegLocation("ffmpeg")
+	if !filepath.IsAbs(got) {
+		t.Fatalf("expected bare ffmpeg command to resolve to an absolute path, got %q", got)
+	}
+	if _, err := os.Stat(got); err != nil {
+		t.Fatalf("resolved ffmpeg path %q does not exist: %v", got, err)
 	}
 }

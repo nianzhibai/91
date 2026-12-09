@@ -267,6 +267,36 @@ func workRoot(cfg config.YTDLP) string {
 	return filepath.Join(os.TempDir(), "91-ytdlp")
 }
 
+// resolveFFmpegLocation turns a configured ffmpeg binary name or path into an
+// absolute filesystem path accepted by yt-dlp's --ffmpeg-location flag. yt-dlp
+// checks os.path.exists on --ffmpeg-location and skips merging when given a
+// bare command name like "ffmpeg", so bare names must be resolved via PATH (or
+// omitted when absent so yt-dlp can still fall back to its own PATH lookup).
+func resolveFFmpegLocation(ffmpegPath string) string {
+	raw := strings.TrimSpace(ffmpegPath)
+	if raw == "" {
+		return ""
+	}
+	if strings.ContainsAny(raw, `/\`) || filepath.Base(raw) != raw {
+		abs, err := filepath.Abs(raw)
+		if err != nil {
+			return ""
+		}
+		if _, err := os.Stat(abs); err != nil {
+			return ""
+		}
+		return abs
+	}
+	resolved, err := exec.LookPath(raw)
+	if err != nil {
+		return ""
+	}
+	if abs, err := filepath.Abs(resolved); err == nil {
+		return abs
+	}
+	return resolved
+}
+
 // cookieFile is the run's private copy from copyCookieFile, or "".
 func commonYTDLPArgs(cfg config.YTDLP, ffmpegPath, cookieFile string) []string {
 	args := []string{
@@ -276,8 +306,8 @@ func commonYTDLPArgs(cfg config.YTDLP, ffmpegPath, cookieFile string) []string {
 		"--no-colors",
 		"--no-warnings",
 	}
-	if strings.TrimSpace(ffmpegPath) != "" {
-		args = append(args, "--ffmpeg-location", strings.TrimSpace(ffmpegPath))
+	if ffLoc := resolveFFmpegLocation(ffmpegPath); ffLoc != "" {
+		args = append(args, "--ffmpeg-location", ffLoc)
 	}
 	if strings.TrimSpace(cfg.Proxy) != "" {
 		args = append(args, "--proxy", strings.TrimSpace(cfg.Proxy))
@@ -395,7 +425,9 @@ func probeArgs(cfg config.YTDLP, ffmpegPath, targetURL, cookieFile string) []str
 
 func downloadArgs(cfg config.YTDLP, ffmpegPath string, req DownloadRequest, runDir, cookieFile string) []string {
 	args := commonYTDLPArgs(cfg, ffmpegPath, cookieFile)
-	args = append(args, "--newline")
+	// --print implies --quiet in yt-dlp, which silences --progress-template unless
+	// --progress is passed explicitly.
+	args = append(args, "--newline", "--progress")
 	if req.PlaylistItem > 0 {
 		args = append(args, "--playlist-items", strconv.Itoa(req.PlaylistItem))
 	} else {
