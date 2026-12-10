@@ -192,7 +192,7 @@ func TestPlaybackMetadataPrioritizesDriveInitializationErrors(t *testing.T) {
 		name, code, message string
 		err                 error
 	}{
-		{"authorization", "drive_auth_failed", "联通网盘登录或授权已失效，请联系管理员重新登录", errors.New("request failed with rsp_code: 1001,rep_desc: 无效的令牌！")},
+		{"authorization", "drive_auth_failed", "联通网盘登录或授权已失效，请联系管理员处理", errors.New("request failed with rsp_code: 1001,rep_desc: 无效的令牌！")},
 		{"unavailable", "drive_upstream_unavailable", "联通网盘上游服务暂时不可用，请稍后重试", &drives.ProviderError{Kind: drives.ProviderErrorUnavailable, Err: errors.New("connection failed")}},
 		{"throttled", "drive_rate_limited", "联通网盘当前正在限流，请稍后重试", &drives.RateLimitError{Provider: "wopan", RetryAfter: time.Minute, Err: errors.New("rate limited")}},
 	} {

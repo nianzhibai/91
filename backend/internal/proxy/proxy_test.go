@@ -51,7 +51,7 @@ func TestServeStreamLinkFailureReturnsStructuredErrorAndReportsStatus(t *testing
 	if payload.Code != "drive_auth_failed" {
 		t.Fatalf("code = %q, want drive_auth_failed", payload.Code)
 	}
-	if payload.Message != "115 网盘登录或授权已失效，请联系管理员重新登录" {
+	if payload.Message != "115 网盘登录或授权已失效，请联系管理员处理" {
 		t.Fatalf("message = %q", payload.Message)
 	}
 	if len(updates) != 1 || updates[0].driveID != "115" || updates[0].status != "error" || updates[0].lastError == "" {
@@ -219,39 +219,56 @@ func TestServeStreamUsesProviderFailureClassification(t *testing.T) {
 				if tt.kind == drives.ProviderErrorUnavailable && payload.Message != "光鸭网盘上游服务暂时不可用，请稍后重试" {
 					t.Fatalf("temporary failure message = %q", payload.Message)
 				}
+				if tt.kind == drives.ProviderErrorOther && payload.Message != "光鸭网盘获取播放地址失败，请稍后重试" {
+					t.Fatalf("generic failure message = %q", payload.Message)
+				}
 			})
 		}
 	}
 }
 
 func TestServeStreamMissingFileDoesNotMarkWholeDriveUnhealthy(t *testing.T) {
-	reg := NewRegistry()
-	reg.Set("local", &proxyResultDrive{
-		kind:    "localstorage",
-		results: []proxyDriveResult{{err: os.ErrNotExist}},
-	})
-	p := New(reg)
-	var update proxyStatusUpdate
-	p.SetStreamStatusReporter(func(driveID, status, lastError string) {
-		update = proxyStatusUpdate{driveID, status, lastError}
-	})
+	for _, tc := range []struct {
+		driveID string
+		kind    string
+		message string
+	}{
+		{"local", "localstorage", "本地存储中的视频文件不存在或已失效"},
+		{"115", "p115", "115 网盘中的视频文件不存在或已失效"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			reg := NewRegistry()
+			reg.Set(tc.driveID, &proxyResultDrive{
+				kind:    tc.kind,
+				results: []proxyDriveResult{{err: os.ErrNotExist}},
+			})
+			p := New(reg)
+			var update proxyStatusUpdate
+			p.SetStreamStatusReporter(func(driveID, status, lastError string) {
+				update = proxyStatusUpdate{driveID, status, lastError}
+			})
 
-	req := httptest.NewRequest(http.MethodGet, "/p/stream/local/missing.mp4", nil)
-	rr := httptest.NewRecorder()
-	p.ServeStream(rr, req, "local", "missing.mp4")
+			req := httptest.NewRequest(http.MethodGet, "/p/stream/"+tc.driveID+"/missing.mp4", nil)
+			rr := httptest.NewRecorder()
+			p.ServeStream(rr, req, tc.driveID, "missing.mp4")
 
-	if rr.Code != http.StatusFailedDependency {
-		t.Fatalf("status = %d, want %d", rr.Code, http.StatusFailedDependency)
-	}
-	var payload streamErrorResponse
-	if err := json.Unmarshal(rr.Body.Bytes(), &payload); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-	if payload.Code != "drive_source_not_found" {
-		t.Fatalf("code = %q, want drive_source_not_found", payload.Code)
-	}
-	if update.status != "ok" || update.lastError != "" {
-		t.Fatalf("status update = %#v, missing file must not mark drive error", update)
+			if rr.Code != http.StatusFailedDependency {
+				t.Fatalf("status = %d, want %d", rr.Code, http.StatusFailedDependency)
+			}
+			var payload streamErrorResponse
+			if err := json.Unmarshal(rr.Body.Bytes(), &payload); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if payload.Code != "drive_source_not_found" {
+				t.Fatalf("code = %q, want drive_source_not_found", payload.Code)
+			}
+			if payload.Message != tc.message {
+				t.Fatalf("message = %q, want %q", payload.Message, tc.message)
+			}
+			if update.status != "ok" || update.lastError != "" {
+				t.Fatalf("status update = %#v, missing file must not mark drive error", update)
+			}
+		})
 	}
 }
 
