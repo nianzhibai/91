@@ -110,8 +110,6 @@ telegram:
   upload_directory: "Telegram"
   # 仅用于 TG 网盘转存，支持 HTTP、HTTPS、SOCKS5、SOCKS5H
   upload_proxy: ""
-  # 是否接收外部视频链接交由 yt-dlp 解析入库；需同时启用 ytdlp.enabled
-  accept_external_links: true
 
 # yt-dlp 外链解析：热更新
 ytdlp:

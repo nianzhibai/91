@@ -13,7 +13,6 @@ export type TelegramConfig = {
   fetchTimeoutSeconds: number;
   uploadDriveId: string;
   uploadDirectory: string;
-  acceptExternalLinks?: boolean;
 };
 
 export type YTDLPConfig = Schema<"YTDLPConfig">;

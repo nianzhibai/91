@@ -29,14 +29,9 @@ type Telegram struct {
 	UploadDirectory     string  `yaml:"upload_directory" json:"uploadDirectory"`
 	UploadProxy         string  `yaml:"upload_proxy" json:"-"`
 	StorageDirectory    string  `yaml:"storage_directory" json:"storageDirectory"`
-	AcceptExternalLinks *bool   `yaml:"accept_external_links" json:"acceptExternalLinks"`
 
 	// Resolved against the process working directory, like storage.data_dir.
 	LocalFilesRoot string `yaml:"-" json:"-"`
-}
-
-func (t Telegram) AllowsExternalLinks() bool {
-	return t.AcceptExternalLinks == nil || *t.AcceptExternalLinks
 }
 
 var telegramTokenPattern = regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]+$`)
@@ -118,10 +113,6 @@ func (t *Telegram) Validate() error {
 	if t.AllowedUserIDs == nil {
 		t.AllowedUserIDs = []int64{}
 	}
-	if t.AcceptExternalLinks == nil {
-		enabled := true
-		t.AcceptExternalLinks = &enabled
-	}
 	connectionProxy, err := tcpproxy.Normalize(t.ConnectionProxy)
 	if err != nil {
 		return errors.New("telegram.connection_proxy 必须为有效的 HTTP、HTTPS、SOCKS5 或 SOCKS5H 代理地址")
@@ -202,9 +193,5 @@ func (m *Manager) TelegramSettings() Telegram {
 	}
 	cfg.LocalFilesRoot = filepath.Clean(root)
 	cfg.AllowedUserIDs = append([]int64{}, cfg.AllowedUserIDs...)
-	if cfg.AcceptExternalLinks != nil {
-		v := *cfg.AcceptExternalLinks
-		cfg.AcceptExternalLinks = &v
-	}
 	return cfg
 }

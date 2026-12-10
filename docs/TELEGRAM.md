@@ -59,9 +59,6 @@ services:
 启用 `ytdlp.enabled` 后，向机器人直接发送外部视频链接（支持 YouTube、X / Twitter、Pornhub、Bilibili 等 `yt-dlp` 支持的站点，也兼容手机端分享的混排文案和 `fxtwitter`/`vxtwitter` 链接，或使用 `/dl 链接 自定义标题`），后台会异步执行「元数据解析 → 去重/风控预检 → 下载封装 → 入库」，实时编辑 Telegram 进度消息，并默认存入 `telegram-local`（自动打 `TG` 标签，参与夜间云盘转存）。
 
 ```yaml
-telegram:
-  accept_external_links: true
-
 ytdlp:
   enabled: true
   binary_path: "yt-dlp"

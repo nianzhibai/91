@@ -45,9 +45,6 @@ func parseExternalLinkMessage(m *message) (rawURL, customTitle string, explicitC
 }
 
 func (s *Service) externalLinksEnabled() bool {
-	if !s.settings().AllowsExternalLinks() {
-		return false
-	}
 	return s.ytdlpEnabled != nil && s.ytdlpEnabled()
 }
 
