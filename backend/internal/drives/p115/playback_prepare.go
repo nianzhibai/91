@@ -45,6 +45,7 @@ func (i playbackVideoInfo) needsTranscode(fileID string) bool {
 
 func (d *Driver) playbackVideoInfo(ctx context.Context, fileID string, inspectOnly bool) (playbackVideoInfo, error) {
 	pickCode := d.rememberedPickCode(fileID)
+	cachedPickCode := pickCode != ""
 	if pickCode == "" {
 		var err error
 		pickCode, err = d.lookupPickCode(ctx, fileID)
@@ -58,6 +59,9 @@ func (d *Driver) playbackVideoInfo(ctx context.Context, fileID string, inspectOn
 	}
 	var info playbackVideoInfo
 	err := d.playbackRequest(ctx, http.MethodGet, "https://webapi.115.com/files/video?"+query.Encode(), nil, &info)
+	if err != nil && cachedPickCode && is115NotFoundError(err) {
+		d.forgetPickCode(fileID)
+	}
 	info.pickCode = pickCode
 	info.SHA1 = strings.ToUpper(strings.TrimSpace(info.SHA1))
 	return info, err
@@ -176,21 +180,23 @@ func (d *Driver) playbackRequest(ctx context.Context, method, endpoint string, f
 	if len(data) > p115HLSMaxPlaylist {
 		return errors.New("115 playback: response too large")
 	}
-	var status sdk.BasicResp
+	var status p115StatusPayload
 	if err := json.Unmarshal(data, &status); err != nil {
 		return errors.New("115 playback: invalid provider response")
 	}
-	if !status.State {
-		if int(status.Errno) == 429 || status.ErrNo == 429 || int(status.Errno) == 405 || status.ErrNo == 405 {
+	if status.State == nil || !*status.State {
+		if status.hasCode(http.StatusTooManyRequests, http.StatusMethodNotAllowed) {
 			return wrap115StreamTransientError("115 playback", errors.New("status=429"))
 		}
-		reason := strings.TrimSpace(status.Error + " " + status.Msg)
-		reason = applog.Redact(reason)
+		if status.hasNotFoundCode() {
+			return fmt.Errorf("115 playback: %w", os.ErrNotExist)
+		}
+		reason := applog.Redact(status.reason())
 		if len(reason) > 256 {
 			reason = reason[:256]
 		}
-		err := status.Err()
-		if errors.Is(err, sdk.ErrDownloadFileNotExistOrHasDeleted) || errors.Is(err, sdk.ErrPickCodeNotExist) || errors.Is(err, sdk.ErrPickCodeIsNotExistOrHasDeleted) {
+		err := sdk.GetErr(status.errorCode())
+		if is115NotFoundError(err) {
 			return fmt.Errorf("115 playback: %w", os.ErrNotExist)
 		}
 		return fmt.Errorf("115 playback: %s: %w", reason, err)

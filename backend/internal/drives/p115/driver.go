@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -429,7 +430,7 @@ func (d *Driver) Stat(ctx context.Context, fileID string) (*drives.Entry, error)
 		return nil, fmt.Errorf("115 stat: %w", err)
 	}
 	if f == nil {
-		return nil, errors.New("115 stat: not found")
+		return nil, fmt.Errorf("115 stat: %w", os.ErrNotExist)
 	}
 	d.rememberPickCode(f.FileID, f.PickCode)
 	e := fileToEntry(f, f.ParentID)
@@ -474,21 +475,27 @@ func (d *Driver) streamURLWithUA(ctx context.Context, fileID string, ua string) 
 		var err error
 		pickCode, err = d.lookupPickCode(ctx, fileID)
 		if err != nil {
-			return nil, wrap115StreamTransientError("115 get file", err)
+			return nil, wrap115StreamError("115 get file", err)
 		}
 	}
 	info, ua, err := d.downloadInfo(ctx, pickCode, ua)
-	if cachedPickCode && errors.Is(err, sdk.ErrPickCodeNotExist) {
+	if cachedPickCode && is115PickCodeNotExistError(err) {
 		// Refresh only an explicitly rejected cached pick code. Authentication,
 		// throttling and transport failures must not cause extra file lookups.
 		pickCode, err = d.lookupPickCode(ctx, fileID)
 		if err != nil {
-			return nil, wrap115StreamTransientError("115 get file", err)
+			if is115NotFoundError(err) {
+				d.forgetPickCode(fileID)
+			}
+			return nil, wrap115StreamError("115 get file", err)
 		}
 		info, ua, err = d.downloadInfo(ctx, pickCode, ua)
 	}
 	if err != nil {
-		return nil, wrap115StreamTransientError("115 download url", err)
+		if cachedPickCode && is115NotFoundError(err) {
+			d.forgetPickCode(fileID)
+		}
+		return nil, wrap115StreamError("115 download url", err)
 	}
 	if info == nil || info.Url.Url == "" {
 		return nil, errors.New("115 download url: empty")
@@ -617,13 +624,14 @@ func (d *Driver) resolveGenerationStream(ctx context.Context, fileID string) (*d
 // owns caching and availability, so a scan's rejection cannot disable playback.
 func (d *Driver) fetchHLSMaster(ctx context.Context, fileID string) (string, []byte, error) {
 	pickCode := d.rememberedPickCode(fileID)
+	cachedPickCode := pickCode != ""
 	if pickCode == "" {
 		if d.client == nil {
 			return "", nil, fmt.Errorf("115 hls get file: %w", drives.ErrGenerationStreamUnavailable)
 		}
 		f, err := d.getFile(ctx, fileID)
 		if err != nil {
-			return "", nil, wrap115StreamTransientError("115 hls get file", err)
+			return "", nil, wrap115StreamError("115 hls get file", err)
 		}
 		if f != nil {
 			pickCode = strings.TrimSpace(f.PickCode)
@@ -679,20 +687,15 @@ func (d *Driver) fetchHLSMaster(ctx context.Context, fileID string) (string, []b
 	}
 	// This endpoint can return HTTP 200 with a JSON business error instead
 	// of a playlist. Keep that reason while allowing the original source.
-	var failure struct {
-		State   *bool  `json:"state"`
-		Error   string `json:"error"`
-		Message string `json:"message"`
-		Msg     string `json:"msg"`
-	}
+	var failure p115StatusPayload
 	if json.Unmarshal(body, &failure) == nil && failure.State != nil && !*failure.State {
-		reason := strings.TrimSpace(failure.Error)
-		if reason == "" {
-			reason = strings.TrimSpace(failure.Message)
+		if failure.hasNotFoundCode() {
+			if cachedPickCode {
+				d.forgetPickCode(fileID)
+			}
+			return "", nil, fmt.Errorf("115 hls: %w", os.ErrNotExist)
 		}
-		if reason == "" {
-			reason = strings.TrimSpace(failure.Msg)
-		}
+		reason := failure.reason()
 		if reason == "" {
 			reason = "provider rejected online playback"
 		}
@@ -808,6 +811,16 @@ func (d *Driver) rememberedPickCode(fileID string) string {
 	d.generationMu.Lock()
 	defer d.generationMu.Unlock()
 	return d.pickCodes[fileID]
+}
+
+func (d *Driver) forgetPickCode(fileID string) {
+	fileID = strings.TrimSpace(fileID)
+	if fileID == "" {
+		return
+	}
+	d.generationMu.Lock()
+	delete(d.pickCodes, fileID)
+	d.generationMu.Unlock()
 }
 
 func (d *Driver) pruneGenerationCacheLocked(now time.Time) {

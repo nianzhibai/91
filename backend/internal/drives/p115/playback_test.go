@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -323,4 +324,132 @@ func TestStreamReadDeadlineStopsRequestAndRetry(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestMissingFileErrorsMapToNotExist(t *testing.T) {
+	t.Run("get_info missing responses map across stat stream and playback", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"code 20018", `{"state":false,"code":20018,"message":"文件不存在或已删除。"}`},
+			{"string code 20018", `{"state":false,"code":"20018","message":"文件不存在或已删除。"}`},
+			{"empty data", `{"state":true,"data":[]}`},
+			{"errno 70005", `{"state":false,"errno":70005}`},
+			{"errno 231011", `{"state":false,"errno":231011}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				d := newP115ListTestDriver(p115RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					return playbackJSONResponse(r, tc.body), nil
+				}))
+				if _, err := d.Stat(context.Background(), "gone"); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("Stat err = %v, want os.ErrNotExist", err)
+				}
+				if _, err := d.StreamURLWithHeader(context.Background(), "gone", http.Header{"User-Agent": {"browser"}}); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("StreamURLWithHeader err = %v, want os.ErrNotExist", err)
+				}
+				if _, err := d.PlaybackSources(context.Background(), "gone"); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("PlaybackSources err = %v, want os.ErrNotExist", err)
+				}
+			})
+		}
+	})
+
+	t.Run("cached pickcode refresh hitting deleted file maps to not exist and evicts cache", func(t *testing.T) {
+		lookups, downloads := 0, 0
+		d := newP115ListTestDriver(p115RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/files/get_info" {
+				lookups++
+				return playbackJSONResponse(r, `{"state":false,"code":20018,"message":"文件不存在或已删除。"}`), nil
+			}
+			downloads++
+			return playbackJSONResponse(r, `{"state":false,"errno":50003}`), nil
+		}))
+		d.rememberPickCode("gone", "stale-pick")
+		_, err := d.StreamURLWithHeader(context.Background(), "gone", http.Header{"User-Agent": {"browser"}})
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("err = %v, want os.ErrNotExist", err)
+		}
+		if lookups != 1 || downloads != 1 {
+			t.Fatalf("lookups=%d downloads=%d, want 1 and 1", lookups, downloads)
+		}
+		if got := d.rememberedPickCode("gone"); got != "" {
+			t.Fatalf("cached pickCode = %q, want evicted", got)
+		}
+	})
+
+	t.Run("downurl deleted errors map to not exist without extra get_info", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"errno 70005", `{"state":false,"errno":70005}`},
+			{"errno 231011", `{"state":false,"errno":231011}`},
+			{"errno 50015", `{"state":false,"errno":50015}`},
+			{"code 20018", `{"state":false,"code":20018,"message":"文件不存在或已删除。"}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				lookups, downloads := 0, 0
+				d := newP115ListTestDriver(p115RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == "/files/get_info" {
+						lookups++
+					} else {
+						downloads++
+					}
+					return playbackJSONResponse(r, tc.body), nil
+				}))
+				d.rememberPickCode("gone", "stale-pick")
+				_, err := d.StreamURL(context.Background(), "gone")
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("err = %v, want os.ErrNotExist", err)
+				}
+				if lookups != 0 || downloads != 1 {
+					t.Fatalf("lookups=%d downloads=%d, want 0 and 1", lookups, downloads)
+				}
+				if got := d.rememberedPickCode("gone"); got != "" {
+					t.Fatalf("cached pickCode = %q, want evicted", got)
+				}
+			})
+		}
+	})
+
+	t.Run("hls master deleted error maps to not exist without disabling generation session", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "gone-pick") {
+				io.WriteString(w, `{"state":false,"code":20018,"message":"文件不存在或已删除。"}`)
+				return
+			}
+			io.WriteString(w, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\nhttps://cpats01.115.com/ok.m3u8\n")
+		}))
+		defer server.Close()
+		d := New(Config{ID: "115", Cookie: "UID=u;CID=c;SEID=s"})
+		d.hlsClient, d.hlsMasterBaseURL = server.Client(), server.URL
+		d.rememberPickCode("gone", "gone-pick")
+		d.rememberPickCode("alive", "alive-pick")
+
+		if _, err := d.GenerationStreamURL(context.Background(), "gone", false); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("GenerationStreamURL(gone) = %v, want os.ErrNotExist", err)
+		}
+		if got := d.rememberedPickCode("gone"); got != "" {
+			t.Fatalf("cached pickCode = %q, want evicted", got)
+		}
+		if link, err := d.GenerationStreamURL(context.Background(), "alive", false); err != nil || link == nil {
+			t.Fatalf("GenerationStreamURL(alive) = %v, %v; missing file must not disable HLS session", link, err)
+		}
+
+		d.rememberPickCode("gone", "gone-pick")
+		if _, err := d.PlaybackSources(context.Background(), "gone"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("PlaybackSources(gone) = %v, want os.ErrNotExist", err)
+		}
+	})
+
+	t.Run("auth failure is not misclassified as not exist", func(t *testing.T) {
+		d := newP115ListTestDriver(p115RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return playbackJSONResponse(r, `{"state":false,"errno":99,"error":"登录超时，请重新登录"}`), nil
+		}))
+		_, err := d.StreamURL(context.Background(), "file")
+		if err == nil || errors.Is(err, os.ErrNotExist) || !errors.Is(err, sdk.ErrNotLogin) {
+			t.Fatalf("err = %v, want sdk.ErrNotLogin without os.ErrNotExist", err)
+		}
+	})
 }

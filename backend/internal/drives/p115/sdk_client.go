@@ -3,7 +3,10 @@ package p115
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"os"
+	"strings"
 	"time"
 
 	sdk "github.com/SheltonZhu/115driver/pkg/driver"
@@ -40,7 +43,17 @@ func (d *Driver) getFile(ctx context.Context, fileID string) (*sdk.File, error) 
 	defer cancel()
 	// Keep read retries outside Resty: its zero-delay callback selects default
 	// backoff rather than the immediate first retry required by our policy.
-	return readretry.Do(ctx, func() (*sdk.File, error) {
+	f, err := readretry.Do(ctx, func() (*sdk.File, error) {
 		return d.newSDKClient(ctx).GetFile(fileID)
 	}, readretry.Options{})
+	if err != nil {
+		if is115NotFoundError(err) {
+			return nil, fmt.Errorf("%w: %w", os.ErrNotExist, err)
+		}
+		return nil, err
+	}
+	if f == nil || (strings.TrimSpace(f.FileID) == "" && strings.TrimSpace(f.PickCode) == "") {
+		return nil, fmt.Errorf("%w: %w", os.ErrNotExist, sdk.ErrNotExist)
+	}
+	return f, nil
 }

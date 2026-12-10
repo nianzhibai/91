@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -107,16 +108,18 @@ func TestPreparationChecksProviderStateAfterRestart(t *testing.T) {
 
 func TestPreparationNeverSubmitsForUnconfirmedOrRejectedFiles(t *testing.T) {
 	for _, tc := range []struct {
-		name, info string
-		wantError  bool
+		name, info  string
+		wantError   bool
+		wantNotFound bool
 	}{
-		{"expired login", `{"state":false,"errno":99,"error":"登录超时，请重新登录"}`, true},
-		{"missing file", `{"state":false,"errno":70005}`, true},
-		{"invalid JSON", `<html>upstream error</html>`, true},
-		{"missing status", `{"state":true}`, false},
-		{"wrong file", `{"state":true,"file_id":"other","file_status":0,"sha1":"` + playbackTestSHA1 + `"}`, false},
-		{"invalid SHA1", `{"state":true,"file_id":"file","file_status":0,"sha1":"invalid"}`, false},
-		{"already transcoded", `{"state":true,"file_id":"file","file_status":1}`, false},
+		{"expired login", `{"state":false,"errno":99,"error":"登录超时，请重新登录"}`, true, false},
+		{"missing file", `{"state":false,"errno":70005}`, true, true},
+		{"missing file code 20018", `{"state":false,"code":20018,"message":"文件不存在或已删除。"}`, true, true},
+		{"invalid JSON", `<html>upstream error</html>`, true, false},
+		{"missing status", `{"state":true}`, false, false},
+		{"wrong file", `{"state":true,"file_id":"other","file_status":0,"sha1":"` + playbackTestSHA1 + `"}`, false, false},
+		{"invalid SHA1", `{"state":true,"file_id":"file","file_status":0,"sha1":"invalid"}`, false, false},
+		{"already transcoded", `{"state":true,"file_id":"file","file_status":1}`, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := newPreparingPlaybackDrive(t, func() string { return tc.info }, func(r *http.Request) (*http.Response, error) {
@@ -126,6 +129,12 @@ func TestPreparationNeverSubmitsForUnconfirmedOrRejectedFiles(t *testing.T) {
 			sources, err := d.PreparePlayback(context.Background(), "file")
 			if (err != nil) != tc.wantError {
 				t.Fatalf("sources=%+v err=%v", sources, err)
+			}
+			if errors.Is(err, os.ErrNotExist) != tc.wantNotFound {
+				t.Fatalf("err=%v, want os.ErrNotExist=%v", err, tc.wantNotFound)
+			}
+			if tc.wantNotFound && d.rememberedPickCode("file") != "" {
+				t.Fatalf("stale cached pickCode was not evicted")
 			}
 			if !tc.wantError && (len(sources) != 1 || sources[0].Status != "unavailable") {
 				t.Fatalf("unconfirmed status advertised as processing: %+v", sources)
