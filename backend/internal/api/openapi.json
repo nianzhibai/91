@@ -5462,7 +5462,8 @@
                 "type": "object",
                 "properties": {
                   "password": {
-                    "type": "string"
+                    "type": "string",
+                    "description": "8–64 characters, at most 72 UTF-8 bytes."
                   }
                 },
                 "required": [
@@ -11317,7 +11318,8 @@
       "createUserReq": {
         "properties": {
           "password": {
-            "type": "string"
+            "type": "string",
+            "description": "8–64 characters, at most 72 UTF-8 bytes."
           },
           "role": {
             "type": "string"
@@ -11843,7 +11845,7 @@
         "properties": {
           "password": {
             "type": "string",
-            "description": "6–72 UTF-8 bytes."
+            "description": "8–64 characters, at most 72 UTF-8 bytes."
           },
           "username": {
             "type": "string"

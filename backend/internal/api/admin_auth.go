@@ -76,8 +76,8 @@ func (a *AdminServer) handleSetup(w http.ResponseWriter, r *http.Request) {
 		httpapi.Error(w, "username is required", http.StatusBadRequest)
 		return
 	}
-	if len(password) < 6 || len(password) > 72 {
-		httpapi.Error(w, "password must be between 6 and 72 bytes", http.StatusBadRequest)
+	if err := auth.ValidatePassword(password); err != nil {
+		httpapi.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	hashed, err := auth.HashPassword(password)

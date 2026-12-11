@@ -57,8 +57,8 @@ func (a *AdminServer) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		httpapi.Error(w, "username is required", http.StatusBadRequest)
 		return
 	}
-	if len(body.Password) < 6 {
-		httpapi.Error(w, "password must be at least 6 characters", http.StatusBadRequest)
+	if err := auth.ValidatePassword(body.Password); err != nil {
+		httpapi.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	role := body.Role
@@ -210,8 +210,8 @@ func (a *AdminServer) handleResetPassword(w http.ResponseWriter, r *http.Request
 		writeErr(w, r, http.StatusBadRequest, err)
 		return
 	}
-	if len(body.Password) < 6 {
-		httpapi.Error(w, "password must be at least 6 characters", http.StatusBadRequest)
+	if err := auth.ValidatePassword(body.Password); err != nil {
+		httpapi.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	hashed, err := auth.HashPassword(body.Password)

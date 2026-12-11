@@ -646,8 +646,8 @@ func runHashPasswordCommand(r io.Reader, w io.Writer) error {
 		return fmt.Errorf("read password: %w", err)
 	}
 	password := strings.TrimRight(string(data), "\r\n")
-	if len(password) < 6 {
-		return fmt.Errorf("password must be at least 6 characters")
+	if err := auth.ValidatePassword(password); err != nil {
+		return err
 	}
 	hashed, err := auth.HashPassword(password)
 	if err != nil {

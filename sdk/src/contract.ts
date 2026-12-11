@@ -461,6 +461,7 @@ export type Schemas = {
     label?: string;
   };
   createUserReq: {
+    /** 8–64 characters, at most 72 UTF-8 bytes. */
     password?: string;
     role?: string;
     username?: string;
@@ -859,7 +860,7 @@ export type Schemas = {
     theme: string;
   };
   setupReq: {
-    /** 6–72 UTF-8 bytes. */
+    /** 8–64 characters, at most 72 UTF-8 bytes. */
     password: string;
     username: string;
   };

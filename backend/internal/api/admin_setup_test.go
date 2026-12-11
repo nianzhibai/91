@@ -125,7 +125,7 @@ func TestSetupRejectsInvalidPasswordWithoutInitializing(t *testing.T) {
 	}
 	defer cat.Close()
 	server := &AdminServer{Catalog: cat, Auth: &auth.Authenticator{Catalog: cat}}
-	for _, password := range []string{"short", strings.Repeat("x", 73)} {
+	for _, password := range []string{"short", "seven77", strings.Repeat("x", 65), strings.Repeat("密", 25)} {
 		res := httptest.NewRecorder()
 		server.handleSetup(res, httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(`{"username":"owner","password":"`+password+`"}`)))
 		if res.Code != http.StatusBadRequest {
@@ -162,5 +162,21 @@ func TestConcurrentSetupRequestsReturnOneSuccess(t *testing.T) {
 	}
 	if statuses[http.StatusOK] != 1 || statuses[http.StatusConflict] != 1 {
 		t.Fatalf("setup statuses=%v", statuses)
+	}
+}
+
+func TestCreateUserRejectsInvalidPasswordAsBadRequest(t *testing.T) {
+	cat, err := catalog.Open(filepath.Join(t.TempDir(), "catalog.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	server := &AdminServer{Catalog: cat, Auth: &auth.Authenticator{Catalog: cat}}
+	for _, password := range []string{"seven77", strings.Repeat("密", 25)} {
+		res := httptest.NewRecorder()
+		server.handleCreateUser(res, httptest.NewRequest(http.MethodPost, "/admin/api/users", strings.NewReader(`{"username":"viewer","password":"`+password+`"}`)))
+		if res.Code != http.StatusBadRequest {
+			t.Fatalf("password %q: status=%d body=%s", password, res.Code, res.Body.String())
+		}
 	}
 }
