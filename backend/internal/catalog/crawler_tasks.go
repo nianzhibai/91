@@ -67,7 +67,17 @@ func (c *Catalog) ListCrawlerTasks(ctx context.Context, driveID string, limit in
 	return out, rows.Err()
 }
 func (c *Catalog) LatestCrawlerTasks(ctx context.Context) (map[string]crawljob.Result, error) {
-	rows, err := c.db.QueryContext(ctx, `SELECT result FROM crawler_tasks t WHERE rowid=(SELECT rowid FROM crawler_tasks WHERE drive_id=t.drive_id ORDER BY accepted_at DESC,rowid DESC LIMIT 1)`)
+	rows, err := c.db.QueryContext(ctx, `
+SELECT t.result
+  FROM (SELECT DISTINCT drive_id FROM crawler_tasks) d
+  JOIN crawler_tasks t
+    ON t.rowid = (
+        SELECT rowid
+          FROM crawler_tasks
+         WHERE drive_id = d.drive_id
+         ORDER BY accepted_at DESC, rowid DESC
+         LIMIT 1
+    )`)
 	if err != nil {
 		return nil, err
 	}

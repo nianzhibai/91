@@ -95,12 +95,13 @@ func (c *Catalog) videoIDPrefixExists(ctx context.Context, prefix string) (bool,
 	if prefix == "" {
 		return false, errors.New("video id prefix is required")
 	}
+	cond, args := crawlerPrefixMatchSQL("videos.id", prefix, "")
 	var n int
 	err := c.db.QueryRowContext(ctx, `
 SELECT 1
   FROM videos
- WHERE id LIKE ? || '%'
- LIMIT 1`, prefix).Scan(&n)
+ WHERE `+cond+`
+ LIMIT 1`, args...).Scan(&n)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -112,17 +113,19 @@ func (c *Catalog) addTagForVideoIDPrefix(ctx context.Context, prefix string, tag
 	if prefix == "" {
 		return 0, errors.New("video id prefix is required")
 	}
+	cond, args := crawlerPrefixMatchSQL("v.id", prefix, "")
+	args = append(args, tag.ID)
 	rows, err := c.db.QueryContext(ctx, `
 SELECT v.id
   FROM videos v
- WHERE v.id LIKE ? || '%'
+ WHERE `+cond+`
    AND NOT EXISTS (
 	 SELECT 1
 	   FROM video_tags vt
 	  WHERE vt.video_id = v.id
 	    AND vt.tag_id = ?
    )
- ORDER BY v.id ASC`, prefix, tag.ID)
+ ORDER BY v.id ASC`, args...)
 	if err != nil {
 		return 0, err
 	}

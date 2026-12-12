@@ -17,6 +17,7 @@ import (
 
 	"github.com/nianzhibai/91/backend/internal/dedupe"
 	"github.com/nianzhibai/91/backend/internal/driveevents"
+	"github.com/nianzhibai/91/backend/internal/mediasig"
 	"github.com/nianzhibai/91/backend/internal/tagging"
 )
 
@@ -1292,14 +1293,30 @@ func (c *Catalog) ListCrawlerSourceIDs(ctx context.Context, kind, driveID string
 		return nil, nil
 	}
 	prefix := kind + "-" + driveID + "-"
+	suffixStart := len([]rune(prefix)) + 1
+	videoCond, videoArgs := crawlerPrefixMatchSQL("v.id", prefix, driveID)
+	args := make([]any, 0, len(videoArgs)*2+10)
+	args = append(args, suffixStart)
+	args = append(args, videoArgs...)
+	args = append(args, suffixStart, kind)
+	args = append(args, suffixStart)
+	args = append(args, videoArgs...)
+	args = append(args, suffixStart, kind)
+	args = append(args, kind, driveID)
 	rows, err := c.db.QueryContext(ctx,
-		`SELECT SUBSTR(id, ?) FROM videos v WHERE substr(id,1,length(?))=? AND instr(substr(v.id,?), 'v3~')!=1 AND NOT EXISTS(SELECT 1 FROM crawler_seen_sources s WHERE s.canonical_video_id=v.id AND s.kind=? AND s.drive_id=?)
- UNION
- SELECT SUBSTR(id, ?) FROM (SELECT id FROM deleted_videos UNION ALL SELECT video_id AS id FROM merged_videos) v WHERE substr(id,1,length(?))=? AND instr(substr(v.id,?), 'v3~')!=1 AND NOT EXISTS(SELECT 1 FROM crawler_seen_sources s WHERE s.canonical_video_id=v.id AND s.kind=? AND s.drive_id=?)
+		`SELECT SUBSTR(v.id, ?) FROM videos v
+		  WHERE `+videoCond+`
+		    AND substr(v.id, ?, 3) != 'v3~'
+		    AND NOT EXISTS(SELECT 1 FROM crawler_seen_sources s WHERE s.canonical_video_id = v.id AND s.kind = ? AND s.status = 'imported')
+		 UNION
+		 SELECT SUBSTR(v.id, ?) FROM (SELECT id FROM deleted_videos UNION ALL SELECT video_id AS id FROM merged_videos) v
+		  WHERE `+videoCond+`
+		    AND substr(v.id, ?, 3) != 'v3~'
+		    AND NOT EXISTS(SELECT 1 FROM crawler_seen_sources s WHERE s.canonical_video_id = v.id AND s.kind = ? AND s.status = 'imported')
 		 UNION
 		 SELECT source_id FROM crawler_seen_sources
 		  WHERE kind = ? AND drive_id = ? AND status IN ('imported', 'duplicate', 'blacklisted')`,
-		len([]rune(prefix))+1, prefix, prefix, len([]rune(prefix))+1, kind, driveID, len([]rune(prefix))+1, prefix, prefix, len([]rune(prefix))+1, kind, driveID, kind, driveID)
+		args...)
 	if err != nil {
 		return nil, err
 	}
@@ -2297,6 +2314,14 @@ func isDeletedVideoCandidate(ctx context.Context, q deletedVideoRestoreQuerier, 
 // same content as source by strong hash or sampled fingerprint, regardless of
 // which drive currently owns it.
 func (c *Catalog) FindEquivalentVideo(ctx context.Context, source *Video) (*Video, error) {
+	return findEquivalentVideo(ctx, c.db, source)
+}
+
+type queryRowContexter interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func findEquivalentVideo(ctx context.Context, q queryRowContexter, source *Video) (*Video, error) {
 	if source == nil {
 		return nil, sql.ErrNoRows
 	}
@@ -2305,7 +2330,7 @@ func (c *Catalog) FindEquivalentVideo(ctx context.Context, source *Video) (*Vide
 		return nil, sql.ErrNoRows
 	}
 	args = append([]any{source.ID}, args...)
-	row := c.db.QueryRowContext(ctx,
+	row := q.QueryRowContext(ctx,
 		`SELECT `+allVideoCols+` FROM videos
 		 WHERE id != ?
 		   AND `+duplicateLookupScope+`
@@ -2313,6 +2338,14 @@ func (c *Catalog) FindEquivalentVideo(ctx context.Context, source *Video) (*Vide
 		 ORDER BY created_at ASC, id ASC
 		 LIMIT 1`, args...)
 	return scanVideo(row)
+}
+
+// SignedNearDuplicateCandidate carries the metadata snapshot required for
+// duplicate evidence together with the decoded perceptual signature loaded in
+// a single indexed duration query.
+type SignedNearDuplicateCandidate struct {
+	Video     *Video
+	Signature *mediasig.Signature
 }
 
 // ListSignedVideosNearDuration returns visible, content-verified videos with a
@@ -2334,7 +2367,7 @@ func (c *Catalog) ListSignedVideosNearDuration(ctx context.Context, source *Vide
 		   AND `+duplicateLookupScope+`
 		   AND `+contentVerifiedWhere+`
 		   AND `+currentSignatureWhere+`
-		   AND COALESCE(duration_seconds, 0) BETWEEN ? AND ?
+		   AND duration_seconds BETWEEN ? AND ?
 		 ORDER BY ABS(duration_seconds - ?) ASC, created_at ASC, id ASC
 		 LIMIT ?`,
 		source.ID, minDuration, maxDuration, source.DurationSeconds, limit)
@@ -2349,6 +2382,69 @@ func (c *Catalog) ListSignedVideosNearDuration(ctx context.Context, source *Vide
 			return nil, err
 		}
 		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// ListSignedNearDuplicateCandidates performs one indexed duration query that
+// projects only the metadata required for duplicate evidence along with the
+// decoded perceptual signature, avoiding full-row scans and a second roundtrip.
+func (c *Catalog) ListSignedNearDuplicateCandidates(ctx context.Context, source *Video, durationToleranceSeconds, limit int) ([]SignedNearDuplicateCandidate, error) {
+	if source == nil || source.DurationSeconds <= 0 {
+		return nil, nil
+	}
+	durationToleranceSeconds = max(durationToleranceSeconds, 0)
+	if limit <= 0 {
+		limit = 200
+	}
+	minDuration := max(source.DurationSeconds-durationToleranceSeconds, 1)
+	maxDuration := source.DurationSeconds + durationToleranceSeconds
+	rows, err := c.db.QueryContext(ctx,
+		`SELECT id, drive_id, file_id, COALESCE(file_name, ''),
+		        COALESCE(parent_id, ''), COALESCE(dir_name, ''),
+		        COALESCE(ancestor_dir_ids, ''), COALESCE(ancestor_dir_names, ''),
+		        title, COALESCE(size_bytes, 0), COALESCE(duration_seconds, 0),
+		        COALESCE(content_hash, ''), COALESCE(sampled_sha256, ''),
+		        content_signature
+		   FROM videos
+		  WHERE id != ?
+		    AND `+duplicateLookupScope+`
+		    AND `+contentVerifiedWhere+`
+		    AND `+currentSignatureWhere+`
+		    AND duration_seconds BETWEEN ? AND ?
+		  ORDER BY ABS(duration_seconds - ?) ASC, created_at ASC, id ASC
+		  LIMIT ?`,
+		source.ID, minDuration, maxDuration, source.DurationSeconds, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SignedNearDuplicateCandidate
+	for rows.Next() {
+		v := &Video{}
+		var ancestorIDsJSON, ancestorNamesJSON string
+		var sigBytes []byte
+		if err := rows.Scan(
+			&v.ID, &v.DriveID, &v.FileID, &v.FileName,
+			&v.ParentID, &v.DirName,
+			&ancestorIDsJSON, &ancestorNamesJSON,
+			&v.Title, &v.Size, &v.DurationSeconds,
+			&v.ContentHash, &v.SampledSHA256,
+			&sigBytes,
+		); err != nil {
+			return nil, err
+		}
+		if ancestorIDsJSON != "" {
+			_ = json.Unmarshal([]byte(ancestorIDsJSON), &v.AncestorDirIDs)
+		}
+		if ancestorNamesJSON != "" {
+			_ = json.Unmarshal([]byte(ancestorNamesJSON), &v.AncestorDirNames)
+		}
+		sig := &mediasig.Signature{}
+		if err := sig.UnmarshalBinary(sigBytes); err != nil {
+			return nil, fmt.Errorf("catalog: decode signature of %s: %w", v.ID, err)
+		}
+		out = append(out, SignedNearDuplicateCandidate{Video: v, Signature: sig})
 	}
 	return out, rows.Err()
 }
@@ -3142,64 +3238,67 @@ func (c *Catalog) CountCrawlerAssets(ctx context.Context, crawlerID string, pref
 	}
 
 	where := make([]string, 0, len(prefixes))
-	args := make([]any, 0, 2+len(prefixes))
-	args = append(args, crawlerID, crawlerID)
-	for range prefixes {
-		where = append(where, "id LIKE ? ESCAPE '\\'")
-	}
+	whereArgs := make([]any, 0, len(prefixes)*6)
 	for _, prefix := range prefixes {
-		args = append(args, escapeSQLLike(prefix)+"%")
+		cond, condArgs := crawlerPrefixMatchSQL("videos.id", prefix, crawlerID)
+		where = append(where, cond)
+		whereArgs = append(whereArgs, condArgs...)
 	}
-	query := `SELECT
-		        COUNT(*) AS total_count,
-		        COUNT(CASE WHEN drive_id = ? THEN 1 END) AS local_count,
-		        COUNT(CASE WHEN drive_id != ? THEN 1 END) AS migrated_count,
-		        COUNT(CASE WHEN EXISTS (
-		                     SELECT 1 FROM videos AS asset_dup
-		                      WHERE ` + crawlerAssetEquivalentSQL("asset_dup", "videos") + `
-		                        AND COALESCE(asset_dup.thumbnail_url, '') != ''
-		                  ) THEN 1 END) AS thumbnail_ready_count,
-		        COUNT(CASE WHEN NOT EXISTS (
-		                     SELECT 1 FROM videos AS asset_dup
-		                      WHERE ` + crawlerAssetEquivalentSQL("asset_dup", "videos") + `
-		                        AND COALESCE(asset_dup.thumbnail_url, '') != ''
-		                  )
-		                     AND COALESCE(thumbnail_url, '') = ''
-		                     AND COALESCE(thumbnail_status, 'pending') NOT IN ('failed', 'skipped') THEN 1 END) AS thumbnail_pending_count,
-		        COUNT(CASE WHEN NOT EXISTS (
-		                     SELECT 1 FROM videos AS asset_dup
-		                      WHERE ` + crawlerAssetEquivalentSQL("asset_dup", "videos") + `
-		                        AND COALESCE(asset_dup.thumbnail_url, '') != ''
-		                  )
-		                     AND COALESCE(thumbnail_url, '') = ''
-		                     AND COALESCE(thumbnail_status, 'pending') = 'failed' THEN 1 END) AS thumbnail_failed_count,
-		        COUNT(CASE WHEN EXISTS (
-		                     SELECT 1 FROM videos AS asset_dup
-		                      WHERE ` + crawlerAssetEquivalentSQL("asset_dup", "videos") + `
-		                        AND COALESCE(asset_dup.preview_status, 'pending') = 'ready'
-		                  ) THEN 1 END) AS teaser_ready_count,
-		        COUNT(CASE WHEN NOT EXISTS (
-		                     SELECT 1 FROM videos AS asset_dup
-		                      WHERE ` + crawlerAssetEquivalentSQL("asset_dup", "videos") + `
-		                        AND COALESCE(asset_dup.preview_status, 'pending') = 'ready'
-		                  )
-		                     AND COALESCE(preview_status, 'pending') = 'pending' THEN 1 END) AS teaser_pending_count,
-		        COUNT(CASE WHEN NOT EXISTS (
-		                     SELECT 1 FROM videos AS asset_dup
-		                      WHERE ` + crawlerAssetEquivalentSQL("asset_dup", "videos") + `
-		                        AND COALESCE(asset_dup.preview_status, 'pending') = 'ready'
-		                  )
-		                     AND COALESCE(preview_status, 'pending') = 'failed' THEN 1 END) AS teaser_failed_count,
-		        COUNT(CASE WHEN ` + currentFingerprintSQL("sampled_sha256") + `
-		                      OR COALESCE(fingerprint_status, 'pending') = 'ready' THEN 1 END) AS fingerprint_ready_count,
-		        COUNT(CASE WHEN size_bytes > 0
-		                     AND NOT ` + currentFingerprintSQL("sampled_sha256") + `
-		                     AND COALESCE(fingerprint_status, 'pending') = 'pending' THEN 1 END) AS fingerprint_pending_count,
-		        COUNT(CASE WHEN NOT ` + currentFingerprintSQL("sampled_sha256") + `
-		                     AND COALESCE(fingerprint_status, 'pending') = 'failed' THEN 1 END) AS fingerprint_failed_count
-		   FROM videos
-		  WHERE COALESCE(hidden, 0) = 0
-		    AND (` + strings.Join(where, " OR ") + `)`
+	args := make([]any, 0, len(whereArgs)+2)
+	args = append(args, whereArgs...)
+	args = append(args, crawlerID, crawlerID)
+
+	peerEquiv := crawlerPeerEquivalentSQL("asset_dup", "videos")
+	hasKey := `(COALESCE(videos.content_hash, '') != '' OR (videos.size_bytes > 0 AND ` + currentFingerprintSQL("videos.sampled_sha256") + `))`
+
+	query := `WITH scoped AS (
+		SELECT
+			drive_id,
+			size_bytes,
+			sampled_sha256,
+			COALESCE(thumbnail_status, 'pending') AS thumbnail_status,
+			COALESCE(preview_status, 'pending') AS preview_status,
+			COALESCE(fingerprint_status, 'pending') AS fingerprint_status,
+			CASE
+				WHEN COALESCE(thumbnail_url, '') != '' THEN 1
+				WHEN ` + hasKey + ` AND EXISTS (
+					SELECT 1 FROM videos AS asset_dup
+					 WHERE ` + peerEquiv + `
+					   AND COALESCE(asset_dup.thumbnail_url, '') != ''
+				) THEN 1
+				ELSE 0
+			END AS has_thumb,
+			CASE
+				WHEN COALESCE(preview_status, 'pending') = 'ready' THEN 1
+				WHEN ` + hasKey + ` AND EXISTS (
+					SELECT 1 FROM videos AS asset_dup
+					 WHERE ` + peerEquiv + `
+					   AND COALESCE(asset_dup.preview_status, 'pending') = 'ready'
+				) THEN 1
+				ELSE 0
+			END AS has_preview
+		  FROM videos
+		 WHERE COALESCE(hidden, 0) = 0
+		   AND (` + strings.Join(where, " OR ") + `)
+	)
+	SELECT
+		COUNT(*) AS total_count,
+		COUNT(CASE WHEN drive_id = ? THEN 1 END) AS local_count,
+		COUNT(CASE WHEN drive_id != ? THEN 1 END) AS migrated_count,
+		COUNT(CASE WHEN has_thumb = 1 THEN 1 END) AS thumbnail_ready_count,
+		COUNT(CASE WHEN has_thumb = 0 AND thumbnail_status NOT IN ('failed', 'skipped') THEN 1 END) AS thumbnail_pending_count,
+		COUNT(CASE WHEN has_thumb = 0 AND thumbnail_status = 'failed' THEN 1 END) AS thumbnail_failed_count,
+		COUNT(CASE WHEN has_preview = 1 THEN 1 END) AS teaser_ready_count,
+		COUNT(CASE WHEN has_preview = 0 AND preview_status = 'pending' THEN 1 END) AS teaser_pending_count,
+		COUNT(CASE WHEN has_preview = 0 AND preview_status = 'failed' THEN 1 END) AS teaser_failed_count,
+		COUNT(CASE WHEN ` + currentFingerprintSQL("sampled_sha256") + `
+		             OR fingerprint_status = 'ready' THEN 1 END) AS fingerprint_ready_count,
+		COUNT(CASE WHEN size_bytes > 0
+		            AND NOT ` + currentFingerprintSQL("sampled_sha256") + `
+		            AND fingerprint_status = 'pending' THEN 1 END) AS fingerprint_pending_count,
+		COUNT(CASE WHEN NOT ` + currentFingerprintSQL("sampled_sha256") + `
+		            AND fingerprint_status = 'failed' THEN 1 END) AS fingerprint_failed_count
+	  FROM scoped`
 	err := c.db.QueryRowContext(ctx, query, args...).Scan(
 		&out.Total,
 		&out.Local,
@@ -3217,9 +3316,8 @@ func (c *Catalog) CountCrawlerAssets(ctx context.Context, crawlerID string, pref
 	return out, err
 }
 
-func crawlerAssetEquivalentSQL(candidateAlias, sourceAlias string) string {
-	return fmt.Sprintf(`(%[1]s.id = %[2]s.id
-		OR (COALESCE(%[2]s.content_hash, '') != ''
+func crawlerPeerEquivalentSQL(candidateAlias, sourceAlias string) string {
+	return fmt.Sprintf(`((COALESCE(%[2]s.content_hash, '') != ''
 		    AND %[1]s.content_hash = %[2]s.content_hash)
 		OR (%[2]s.size_bytes > 0
 		    AND %[3]s

@@ -287,6 +287,8 @@ CREATE INDEX IF NOT EXISTS idx_crawler_seen_sources_drive
     ON crawler_seen_sources(kind, drive_id, status);
 CREATE INDEX IF NOT EXISTS idx_crawler_seen_sources_video
     ON crawler_seen_sources(kind, drive_id, status, canonical_video_id);
+CREATE INDEX IF NOT EXISTS idx_crawler_seen_canonical
+    ON crawler_seen_sources(canonical_video_id, kind, drive_id);
 
 -- 去重事务提交后待清理的本地生成资产。数据库状态先原子落地，文件清理
 -- 随后幂等执行；进程中断或文件系统临时失败时由下一轮维护继续处理。
@@ -494,3 +496,5 @@ CREATE TABLE IF NOT EXISTS crawler_upload_tasks (
     parent_task_id TEXT NOT NULL DEFAULT '',
     result TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_crawler_upload_parent ON crawler_upload_tasks(parent_task_id);
+CREATE INDEX IF NOT EXISTS idx_crawler_upload_drive ON crawler_upload_tasks(drive_id);

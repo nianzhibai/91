@@ -2,11 +2,71 @@ package catalog
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"strings"
 	"time"
 
 	"github.com/nianzhibai/91/backend/internal/uploadjob"
 )
+
+// FindVideoIDByDriveFile returns the video ID currently owning (driveID, fileID),
+// or "" when no video row references that drive file.
+func (c *Catalog) FindVideoIDByDriveFile(ctx context.Context, driveID, fileID string) (string, error) {
+	if strings.TrimSpace(driveID) == "" || strings.TrimSpace(fileID) == "" {
+		return "", nil
+	}
+	var id string
+	err := c.db.QueryRowContext(ctx,
+		`SELECT id FROM videos WHERE drive_id = ? AND file_id = ? LIMIT 1`,
+		driveID, fileID,
+	).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+// GetVideoDriveIDs looks up the current owning drive_id for a batch of video
+// IDs in chunked queries. Missing IDs are omitted from the returned map.
+func (c *Catalog) GetVideoDriveIDs(ctx context.Context, ids []string) (map[string]string, error) {
+	out := make(map[string]string, len(ids))
+	const chunkSize = 500
+	for start := 0; start < len(ids); start += chunkSize {
+		chunk := ids[start:min(start+chunkSize, len(ids))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := c.db.QueryContext(ctx,
+			`SELECT id, drive_id FROM videos WHERE id IN (`+strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")+`)`,
+			args...,
+		)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id, driveID string
+			if err := rows.Scan(&id, &driveID); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[id] = driveID
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
 
 // CrawlerUploadScope fixes the insertion boundary for one sweep. Updating a
 // video's drive after upload cannot shift subsequent pages, and newly crawled

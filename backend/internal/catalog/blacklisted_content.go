@@ -167,12 +167,18 @@ func (c *Catalog) SkipBlacklistedCrawlerSource(ctx context.Context, v *Video, se
 	if v == nil || seen.Kind == "" || seen.DriveID == "" || seen.SourceID == "" {
 		return false, errors.New("catalog: blacklisted crawler source requires video and seen identity")
 	}
+	probe := &Video{ContentHash: v.ContentHash, SampledSHA256: v.SampledSHA256, Size: v.Size}
+	// Fast read-only check avoids opening an immediate write transaction on the
+	// common non-blacklisted path. Re-verify inside the transaction on hit.
+	if match, err := findBlacklistedContent(ctx, c.db, probe); err != nil || match == "" {
+		return false, err
+	}
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
-	match, err := findBlacklistedContent(ctx, tx, &Video{ContentHash: v.ContentHash, SampledSHA256: v.SampledSHA256, Size: v.Size})
+	match, err := findBlacklistedContent(ctx, tx, probe)
 	if err != nil || match == "" {
 		return false, err
 	}

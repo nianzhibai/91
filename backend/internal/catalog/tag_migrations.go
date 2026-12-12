@@ -361,6 +361,21 @@ CREATE TABLE IF NOT EXISTS deleted_videos (
 	if _, err := c.alignCrawlerPublishedAtWithCreatedAtOnce(ctx); err != nil {
 		return err
 	}
+	if _, err := c.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_crawler_seen_canonical ON crawler_seen_sources(canonical_video_id, kind, drive_id)`); err != nil {
+		return err
+	}
+	if _, err := c.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_crawler_upload_parent ON crawler_upload_tasks(parent_task_id)`); err != nil {
+		return err
+	}
+	if _, err := c.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_crawler_upload_drive ON crawler_upload_tasks(drive_id)`); err != nil {
+		return err
+	}
+	if _, err := c.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_videos_crawler_upload ON videos(drive_id, id) WHERE COALESCE(hidden, 0) = 0`); err != nil {
+		return err
+	}
+	if _, err := c.repairCollidingCrawlerSeenSourcesOnce(ctx); err != nil {
+		return err
+	}
 	// admin_sessions.user_id：关联到 users 表，用于区分管理员/普通用户 session
 	if err := c.addColumnIfMissing(ctx, "admin_sessions", "user_id", "INTEGER DEFAULT 0"); err != nil {
 		return err

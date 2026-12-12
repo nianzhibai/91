@@ -181,6 +181,60 @@ func (c *Catalog) LookupTagLabel(ctx context.Context, label string) (string, boo
 	return tag.Label, true, nil
 }
 
+// LookupTagLabels resolves a batch of candidate tag labels (case-insensitive)
+// against existing tags in one chunked query, returning lower(label) -> canonical label.
+func (c *Catalog) LookupTagLabels(ctx context.Context, labels []string) (map[string]string, error) {
+	out := make(map[string]string)
+	cleaned := make([]string, 0, len(labels))
+	seen := make(map[string]struct{}, len(labels))
+	for _, raw := range labels {
+		label := cleanTagLabel(raw)
+		if label == "" {
+			continue
+		}
+		key := strings.ToLower(label)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		cleaned = append(cleaned, label)
+	}
+	if len(cleaned) == 0 {
+		return out, nil
+	}
+	const chunkSize = 500
+	for start := 0; start < len(cleaned); start += chunkSize {
+		chunk := cleaned[start:min(start+chunkSize, len(cleaned))]
+		args := make([]any, len(chunk))
+		for i, label := range chunk {
+			args[i] = label
+		}
+		rows, err := c.db.QueryContext(ctx,
+			`SELECT label FROM tags WHERE label COLLATE NOCASE IN (`+strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")+`)`,
+			args...,
+		)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var canonical string
+			if err := rows.Scan(&canonical); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[strings.ToLower(cleanTagLabel(canonical))] = canonical
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // LookupUserSelectableTagLabel resolves a label that may be assigned explicitly
 // by a user. Generated provenance tags are maintained by their import pipelines.
 func (c *Catalog) LookupUserSelectableTagLabel(ctx context.Context, label string) (string, bool, error) {
