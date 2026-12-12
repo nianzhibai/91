@@ -12,7 +12,7 @@
 - **低带宽播放** — 部分网盘支持直链播放，降低服务器带宽占用
 - **短视频模式** — 一键切换抖音风格，沉浸刷片
 - **视频分享** — 视频支持一次性分享，"看完即焚"
-- **爬虫脚本** — 支持导入自定义脚本，可参考 [SpiderFor91](https://github.com/Just-Spider/SpiderFor91)
+- **爬虫脚本** — 支持导入自定义脚本，爬虫协议见 [crawler.v3](docs/CRAWLER_PROTOCOL.md)
 - **接入TG** — 支持接入 Telegram，具体可查看 [接入指南](docs/TELEGRAM.md)
 
 ## 预览图
