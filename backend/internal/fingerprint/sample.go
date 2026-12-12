@@ -69,17 +69,49 @@ func ComputeLocalFile(ctx context.Context, filePath string, size int64) (string,
 	if size <= 0 {
 		return "", errors.New("fingerprint: video size is empty")
 	}
-	source := &sampleSource{link: &drives.StreamLink{URL: filePath}, size: size}
+	return hashLocalFile(ctx, filePath, size)
+}
+
+func hashLocalFile(ctx context.Context, filePath string, size int64) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", fmt.Errorf("fingerprint: open local stream: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("fingerprint: stat local stream: %w", err)
+	}
+	if info.Size() != size {
+		return "", fmt.Errorf("fingerprint: local file is %d bytes, catalog recorded %d: %w", info.Size(), size, errSizeChanged)
+	}
 	ranges := sampleRanges(size)
+	maxLen := int64(0)
+	for _, r := range ranges {
+		if r.length > maxLen {
+			maxLen = r.length
+		}
+	}
+	buf := make([]byte, maxLen)
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "%s\nsize=%d\nsamples=%d\n", hashDomain, size, len(ranges))
 	for _, r := range ranges {
-		data, err := source.read(ctx, r)
-		if err != nil {
+		if err := ctx.Err(); err != nil {
 			return "", err
 		}
+		slice := buf[:r.length]
+		n, err := f.ReadAt(slice, r.start)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", fmt.Errorf("fingerprint: read local sample: %w", err)
+		}
+		if int64(n) != r.length {
+			return "", fmt.Errorf("fingerprint: short sample at %d: got %d want %d", r.start, n, r.length)
+		}
 		_, _ = fmt.Fprintf(h, "offset=%d length=%d\n", r.start, r.length)
-		_, _ = h.Write(data)
+		_, _ = h.Write(slice[:n])
 		_, _ = h.Write([]byte("\n"))
 	}
 	return dedupe.SampledFingerprintPrefix + hex.EncodeToString(h.Sum(nil)), nil
@@ -108,6 +140,9 @@ func Compute(ctx context.Context, drv drives.Drive, v *catalog.Video, cfg Config
 	link, err := streamLink(ctx, drv, v.FileID)
 	if err != nil {
 		return "", err
+	}
+	if localPath, ok := localStreamPath(link.URL); ok {
+		return hashLocalFile(ctx, localPath, v.Size)
 	}
 	source := &sampleSource{hc: hc, link: link, size: v.Size, stall: stall}
 	ranges := sampleRanges(v.Size)
@@ -146,6 +181,17 @@ func streamLink(ctx context.Context, drv drives.Drive, fileID string) (*drives.S
 		return nil, errors.New("fingerprint: empty stream url")
 	}
 	return link, nil
+}
+
+func localStreamPath(raw string) (string, bool) {
+	u, err := url.Parse(raw)
+	if err == nil && (u.Scheme == "http" || u.Scheme == "https") {
+		return "", false
+	}
+	if err == nil && u.Scheme == "file" {
+		return u.Path, true
+	}
+	return raw, true
 }
 
 // sampleSource reads byte ranges of one source and verifies that the source

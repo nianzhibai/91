@@ -70,12 +70,16 @@ type ThumbnailGenerator interface {
 	GenerateThumbnail(ctx context.Context, link *drives.StreamLink, videoID string, duration float64) (string, error)
 }
 
-// MediaRequest selects what a media job produces besides the perceptual
-// signature, which is always sampled from the segments.
+// MediaRequest selects what a media job produces. By default the perceptual
+// signature is sampled alongside the teaser segments unless SkipSignature is
+// set (for example when a complete signature was already persisted at ingress).
 type MediaRequest struct {
 	Teaser bool
 	// Thumbnail selects a cover from the segments read.
 	Thumbnail bool
+	// SkipSignature omits perceptual signature sampling when the caller already
+	// has a current signature persisted.
+	SkipSignature bool
 }
 
 // Media is the result of one pass over a video's teaser segments. Paths are
@@ -435,23 +439,9 @@ func thumbnailOffsetFallbackAllowed(err error) bool {
 
 // --- 时长 ---
 
-const (
-	durationSanityMinFileSize       = int64(1 << 20)
-	minimumMediaBytesPerSecond      = 16.0
-	maximumAcceptedMediaDurationSec = 10 * 365 * 24 * 60 * 60
-)
-
-// plausibleMediaDuration intentionally uses an extremely permissive minimum
-// bitrate. Its purpose is to reject unit/corruption mistakes (for example a
-// 24 MB file recorded as several million seconds), not to judge media quality.
+// plausibleMediaDuration delegates to mediaasset.PlausibleMediaDuration.
 func plausibleMediaDuration(size int64, duration float64) bool {
-	if duration <= 0 || math.IsNaN(duration) || math.IsInf(duration, 0) || duration > maximumAcceptedMediaDurationSec {
-		return false
-	}
-	if size < durationSanityMinFileSize {
-		return true
-	}
-	return float64(size)/duration >= minimumMediaBytesPerSecond
+	return mediaasset.PlausibleMediaDuration(size, duration)
 }
 
 func normalizedStoredDuration(ctx context.Context, cat *catalog.Catalog, v *catalog.Video) (float64, error) {
@@ -477,13 +467,16 @@ func normalizedStoredDuration(ctx context.Context, cat *catalog.Catalog, v *cata
 }
 
 func storeProbedDuration(ctx context.Context, cat *catalog.Catalog, v *catalog.Video, duration float64) (float64, error) {
-	if v == nil || !plausibleMediaDuration(v.Size, duration) {
+	seconds, ok := mediaasset.StoredDurationSeconds(0, duration)
+	if v != nil {
+		seconds, ok = mediaasset.StoredDurationSeconds(v.Size, duration)
+	}
+	if v == nil || !ok {
 		if v != nil && duration > 0 {
 			applog.Warn(ctx, "Ignore implausible probed duration", nil, "component", applog.ComponentMedia, "asset", "preview", "videoId", v.ID, "size", v.Size, "duration", duration)
 		}
 		return 0, errDurationUnavailable
 	}
-	seconds := max(1, int(duration))
 	if cat != nil {
 		if err := cat.UpdateVideoMeta(ctx, v.ID, catalog.VideoMetaPatch{ExpectedSource: v, DurationSeconds: seconds}); err != nil {
 			return 0, fmt.Errorf("save duration: %w", err)
@@ -540,23 +533,7 @@ func (g *Generator) Probe(ctx context.Context, link *drives.StreamLink) (float64
 // representation of the source video. Containers without a usable video
 // duration retain the format-level fallback used previously.
 func preferredSourceDuration(probe localMediaProbe) float64 {
-	var videoDuration float64
-	for _, stream := range probe.Streams {
-		if !strings.EqualFold(stream.CodecType, "video") {
-			continue
-		}
-		if duration := parseProbeDuration(stream.Duration); duration > videoDuration {
-			videoDuration = duration
-		}
-	}
-	if videoDuration > 0 {
-		return videoDuration
-	}
-	formatDuration := parseProbeDuration(probe.Format.Duration)
-	if formatDuration > 0 {
-		return formatDuration
-	}
-	return 0
+	return mediaasset.PreferredSourceDuration(probe)
 }
 
 // --- 预览视频 ---
@@ -639,7 +616,7 @@ func (g *Generator) generateSerialWithRefresh(
 	var colorRepair sourceColorRepair
 	// Only segments read at the planned starts are comparable with other
 	// videos; fallback segments fill the teaser alone.
-	sampleSignature := secondsDuration(duration) >= mediasig.MinDuration
+	sampleSignature := !request.SkipSignature && secondsDuration(duration) >= mediasig.MinDuration
 	segmentRead := func(ctx context.Context, candidate teaserSegmentCandidate, link *drives.StreamLink) (segmentFiles, error) {
 		return g.generateSingleSegment(ctx, candidate.index, candidate.start, eachSec, fadeSegments, segmentOutputs{
 			thumbnail: request.Thumbnail,
@@ -743,7 +720,9 @@ segmentLoop:
 		segmentPaths[i] = result.path
 	}
 	media := Media{}
-	media.Signature, media.SignatureComplete = plannedSignature(duration, starts, segmentResults, eachSec)
+	if sampleSignature {
+		media.Signature, media.SignatureComplete = plannedSignature(duration, starts, segmentResults, eachSec)
+	}
 	covers := make([]coverCandidate, 0, len(segmentResults))
 	for _, result := range segmentResults {
 		if result.thumbnail != "" {
@@ -1083,16 +1062,7 @@ func directMediaLinkRefreshAllowed(err error) bool {
 	return false
 }
 
-type localMediaProbe struct {
-	Streams []struct {
-		CodecType string `json:"codec_type"`
-		Duration  string `json:"duration"`
-	} `json:"streams"`
-	Format struct {
-		Duration  string `json:"duration"`
-		StartTime string `json:"start_time"`
-	} `json:"format"`
-}
+type localMediaProbe = mediaasset.MediaProbe
 
 func (g *Generator) validateGeneratedTeaser(ctx context.Context, path string) error {
 	info, err := os.Stat(path)
@@ -1149,15 +1119,7 @@ func (g *Generator) validateGeneratedTeaser(ctx context.Context, path string) er
 }
 
 func parseProbeDuration(raw string) float64 {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || raw == "N/A" {
-		return 0
-	}
-	d, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsNaN(d) || math.IsInf(d, 0) {
-		return 0
-	}
-	return d
+	return mediaasset.ParseProbeDuration(raw)
 }
 
 func escapeConcatPath(path string) string {
@@ -1632,7 +1594,11 @@ func (w *MediaJob) Run(ctx context.Context, v *catalog.Video) generation.StepOut
 	}
 
 	// The job owns covers it generated and renews them with every read.
-	request := MediaRequest{Teaser: wants.Teaser, Thumbnail: v.GeneratesThumbnail()}
+	request := MediaRequest{
+		Teaser:        wants.Teaser,
+		Thumbnail:     v.GeneratesThumbnail(),
+		SkipSignature: !wants.Signature,
+	}
 	media, err := w.generateMedia(ctx, v, input, duration, request)
 	if err != nil {
 		if ctx.Err() != nil {

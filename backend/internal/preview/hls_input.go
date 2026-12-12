@@ -4,11 +4,10 @@ import (
 	"context"
 	"os"
 	"os/exec"
-	"strings"
 	"sync"
-	"time"
 
 	"github.com/nianzhibai/91/backend/internal/drives"
+	"github.com/nianzhibai/91/backend/internal/hlsplaylist"
 )
 
 // Distributions backport HLS extension checks independently of FFmpeg versions.
@@ -16,8 +15,8 @@ import (
 var hlsInputCapabilities sync.Map
 
 type hlsInputCapability struct {
-	once    sync.Once
-	options []string
+	once sync.Once
+	caps hlsplaylist.FFmpegHLSCapabilities
 }
 
 func mediaInputOptions(ctx context.Context, executable string, link *drives.StreamLink) []string {
@@ -28,27 +27,16 @@ func mediaInputOptions(ctx context.Context, executable string, link *drives.Stre
 	value, _ := hlsInputCapabilities.LoadOrStore(executable, &hlsInputCapability{})
 	capability := value.(*hlsInputCapability)
 	capability.once.Do(func() {
-		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hlsplaylist.DefaultFFmpegProbeTimeout)
 		defer cancel()
-		help, err := exec.CommandContext(probeCtx, executable, "-hide_banner", "-h", "demuxer=hls").CombinedOutput()
+		caps, _, err := hlsplaylist.ProbeFFmpegHLSCapabilities(probeCtx, executable)
 		if err != nil {
 			return
 		}
-		for _, line := range strings.Split(string(help), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) == 0 {
-				continue
-			}
-			switch fields[0] {
-			case "-allowed_segment_extensions":
-				capability.options = append(capability.options, "-allowed_segment_extensions", "ALL")
-			case "-extension_picky":
-				capability.options = append(capability.options, "-extension_picky", "0")
-			}
-		}
+		capability.caps = caps
 	})
-	options = append(options, "-f", "hls", "-protocol_whitelist", "http,https,tcp,tls,crypto", "-allowed_extensions", "ALL")
-	return append(options, capability.options...)
+	options = append(options, "-f", "hls")
+	return append(options, hlsplaylist.FFmpegHLSInputOptions(capability.caps)...)
 }
 
 func mediaInputCommand(ctx context.Context, executable string, link *drives.StreamLink, args ...string) *exec.Cmd {

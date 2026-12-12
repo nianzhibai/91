@@ -17,7 +17,8 @@ const (
 	// SampleInterval is the spacing of sampled frames inside a window.
 	SampleInterval = 500 * time.Millisecond
 
-	extractTimeout = 2 * time.Minute
+	extractTimeout  = 2 * time.Minute
+	maxStderrBytes  = 64 * 1024
 )
 
 // Clip is a local media file holding the source window Window. Offset is the
@@ -34,6 +35,12 @@ type Clip struct {
 // no frames, for example a window past the end of the file, only contributes
 // nothing; an unreadable file fails the extraction.
 func Extract(ctx context.Context, ffmpegPath string, duration time.Duration, clips []Clip) (*Signature, error) {
+	return ExtractWithThreads(ctx, ffmpegPath, 0, duration, clips)
+}
+
+// ExtractWithThreads behaves like Extract while bounding FFmpeg decoding
+// threads when threads > 0.
+func ExtractWithThreads(ctx context.Context, ffmpegPath string, threads int, duration time.Duration, clips []Clip) (*Signature, error) {
 	if len(clips) == 0 {
 		return nil, errors.New("mediasig: no clips")
 	}
@@ -44,9 +51,15 @@ func Extract(ctx context.Context, ffmpegPath string, duration time.Duration, cli
 	defer os.RemoveAll(dir)
 
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin"}
+	if threads > 0 {
+		args = append(args, "-threads", strconv.Itoa(threads))
+	}
 	filters := make([]string, 0, len(clips))
 	outputs := make([]string, 0, len(clips)*6)
 	for i, clip := range clips {
+		if threads > 0 {
+			args = append(args, "-threads", strconv.Itoa(threads))
+		}
 		args = append(args,
 			"-ss", seconds(clip.Offset),
 			"-t", seconds(clip.Window.Duration),
@@ -56,6 +69,9 @@ func Extract(ctx context.Context, ffmpegPath string, duration time.Duration, cli
 		outputs = append(outputs, "-map", fmt.Sprintf("[s%d]", i), "-f", "rawvideo", clipOutputPath(dir, i))
 	}
 	args = append(args, "-filter_complex", strings.Join(filters, ";"))
+	if threads > 0 {
+		args = append(args, "-filter_complex_threads", strconv.Itoa(threads))
+	}
 	args = append(args, outputs...)
 	if err := runFFmpeg(ctx, ffmpegPath, args, nil); err != nil {
 		return nil, err
@@ -122,6 +138,23 @@ func seconds(d time.Duration) string {
 	return strconv.FormatFloat(d.Seconds(), 'f', 3, 64)
 }
 
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	remaining := b.max - b.buf.Len()
+	if remaining > 0 {
+		if len(p) > remaining {
+			_, _ = b.buf.Write(p[:remaining])
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
 func runFFmpeg(ctx context.Context, ffmpegPath string, args []string, stdout *bytes.Buffer) error {
 	if strings.TrimSpace(ffmpegPath) == "" {
 		ffmpegPath = "ffmpeg"
@@ -129,13 +162,13 @@ func runFFmpeg(ctx context.Context, ffmpegPath string, args []string, stdout *by
 	ctx, cancel := context.WithTimeout(ctx, extractTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
-	var stderr bytes.Buffer
+	stderr := &limitedBuffer{max: maxStderrBytes}
 	if stdout != nil {
 		cmd.Stdout = stdout
 	}
-	cmd.Stderr = &stderr
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
-		message := strings.TrimSpace(stderr.String())
+		message := strings.TrimSpace(stderr.buf.String())
 		if len(message) > 300 {
 			message = message[:300] + "..."
 		}
