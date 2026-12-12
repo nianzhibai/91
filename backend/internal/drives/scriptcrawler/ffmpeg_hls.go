@@ -2,18 +2,13 @@ package scriptcrawler
 
 import (
 	"context"
-	"os/exec"
-	"strings"
-	"time"
 
 	"github.com/nianzhibai/91/backend/internal/applog"
+	"github.com/nianzhibai/91/backend/internal/hlsplaylist"
 )
 
-const ffmpegHLSCapabilityProbeTimeout = 5 * time.Second
+const ffmpegHLSCapabilityProbeTimeout = hlsplaylist.DefaultFFmpegProbeTimeout
 
-// ffmpegHLSCapabilities describes optional HLS demuxer flags. These flags
-// cannot be selected by FFmpeg's version number: distributions backport them
-// independently, including between patch releases of the same FFmpeg series.
 type ffmpegHLSCapabilities struct {
 	allowedSegmentExtensions bool
 	extensionPicky           bool
@@ -37,41 +32,27 @@ func (c *Importer) ffmpegHLSInputOptions(ctx context.Context) []string {
 }
 
 func probeFFmpegHLSCapabilities(ctx context.Context, ffmpegPath string) (ffmpegHLSCapabilities, error) {
-	out, err := exec.CommandContext(ctx, ffmpegPath, "-hide_banner", "-h", "demuxer=hls").CombinedOutput()
+	caps, out, err := hlsplaylist.ProbeFFmpegHLSCapabilities(ctx, ffmpegPath)
 	if err != nil {
 		return ffmpegHLSCapabilities{}, mediaCommandError("ffmpeg hls capability probe", err, out)
 	}
-	return parseFFmpegHLSCapabilities(string(out)), nil
+	return ffmpegHLSCapabilities{
+		allowedSegmentExtensions: caps.AllowedSegmentExtensions,
+		extensionPicky:           caps.ExtensionPicky,
+	}, nil
 }
 
 func parseFFmpegHLSCapabilities(help string) ffmpegHLSCapabilities {
+	caps := hlsplaylist.ParseFFmpegHLSCapabilities(help)
 	return ffmpegHLSCapabilities{
-		allowedSegmentExtensions: ffmpegHelpHasOption(help, "allowed_segment_extensions"),
-		extensionPicky:           ffmpegHelpHasOption(help, "extension_picky"),
+		allowedSegmentExtensions: caps.AllowedSegmentExtensions,
+		extensionPicky:           caps.ExtensionPicky,
 	}
-}
-
-func ffmpegHelpHasOption(help, name string) bool {
-	want := "-" + name
-	for _, line := range strings.Split(help, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) > 0 && fields[0] == want {
-			return true
-		}
-	}
-	return false
 }
 
 func buildFFmpegHLSInputOptions(caps ffmpegHLSCapabilities) []string {
-	args := []string{
-		"-protocol_whitelist", "http,https,tcp,tls,crypto",
-		"-allowed_extensions", "ALL",
-	}
-	if caps.allowedSegmentExtensions {
-		args = append(args, "-allowed_segment_extensions", "ALL")
-	}
-	if caps.extensionPicky {
-		args = append(args, "-extension_picky", "0")
-	}
-	return args
+	return hlsplaylist.FFmpegHLSInputOptions(hlsplaylist.FFmpegHLSCapabilities{
+		AllowedSegmentExtensions: caps.allowedSegmentExtensions,
+		ExtensionPicky:           caps.extensionPicky,
+	})
 }

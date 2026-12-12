@@ -62,3 +62,12 @@ func TestCrawlerIdentityAndTasksRespectBackupSelection(t *testing.T) {
 		})
 	}
 }
+
+func TestBackupExcludesCrawlWorkspaceDir(t *testing.T) {
+	if !excludedBackupDir(".crawl") {
+		t.Fatal(".crawl must be excluded from backups")
+	}
+	if excludedBackupDir("videos") {
+		t.Fatal("videos must not be excluded from backups")
+	}
+}

@@ -164,12 +164,14 @@ func (d *Driver) Remove(ctx context.Context, fileID string) error {
 	return nil
 }
 
+var crawlerThumbExts = []string{".jpg", ".jpeg", ".png", ".webp", ".gif"}
+
 func removeThumbCandidates(pathFor func(string) (string, error), stem string) {
 	stem = strings.TrimSpace(stem)
 	if stem == "" {
 		return
 	}
-	for _, ext := range []string{".jpg", ".jpeg", ".png", ".webp"} {
+	for _, ext := range crawlerThumbExts {
 		path, err := pathFor(stem + ext)
 		if err != nil {
 			continue

@@ -1223,21 +1223,29 @@ func (a *App) attachScriptCrawler(d *catalog.Drive, drv *scriptcrawler.Driver) {
 	}
 
 	driveID := d.ID
+	stallTimeout := time.Duration(a.cfg.RemoteUpload.IdleTimeoutSeconds) * time.Second
 	c := scriptcrawler.NewCrawler(scriptcrawler.CrawlerConfig{
-		Driver:         drv,
-		Catalog:        a.cat,
-		CrawlerName:    d.Name,
-		PythonPath:     pythonPath,
-		FFmpegPath:     a.cfg.Preview.FFmpegPath,
-		FFprobePath:    a.cfg.Preview.FFprobePath,
-		ScriptPath:     scriptPath,
-		WorkDir:        workDir,
-		CommonThumbDir: a.commonThumbsDir(),
-		ProxyURL:       proxyURL,
-		ConfigJSON:     configJSON,
-		FeedID:         d.Credentials["feed_id"],
+		Driver:               drv,
+		Catalog:              a.cat,
+		CrawlerName:          d.Name,
+		PythonPath:           pythonPath,
+		FFmpegPath:           a.cfg.Preview.FFmpegPath,
+		FFprobePath:          a.cfg.Preview.FFprobePath,
+		FFmpegThreads:        a.cfg.Preview.FFmpegThreads,
+		ScriptPath:           scriptPath,
+		WorkDir:              workDir,
+		CommonThumbDir:       a.commonThumbsDir(),
+		ProxyURL:             proxyURL,
+		ConfigJSON:           configJSON,
+		FeedID:               d.Credentials["feed_id"],
+		DownloadStallTimeout: stallTimeout,
+		DownloadConcurrency:  scriptcrawler.DefaultDownloadConcurrency,
+		ProgressSaveInterval: 1500 * time.Millisecond,
 		OnProgress: func(progress crawljob.Result) {
 			a.updateDriveScanProgress(driveID, progress.Checked, progress.NewVideos)
+		},
+		OnVideoImported: func(string) {
+			a.wakeDriveGeneration(driveID)
 		},
 	})
 

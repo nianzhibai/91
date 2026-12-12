@@ -29,13 +29,15 @@ func newScriptLogTail(maxBytes int64) *scriptLogTail {
 }
 
 func (t *scriptLogTail) Write(p []byte) (int, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	var emitted []string
+	var callback func(string)
 
+	t.mu.Lock()
 	originalLen := len(p)
 	remaining := t.maxBytes - t.totalBytes
 	if remaining <= 0 {
 		t.suppressed += int64(originalLen)
+		t.mu.Unlock()
 		return originalLen, nil
 	}
 	accepted := p
@@ -47,8 +49,17 @@ func (t *scriptLogTail) Write(p []byte) (int, error) {
 	chunk := strings.ReplaceAll(string(accepted), "\r\n", "\n")
 	parts := strings.Split(t.partial+chunk, "\n")
 	t.partial = truncateScriptLogLine(parts[len(parts)-1])
+	callback = t.onLine
 	for _, line := range parts[:len(parts)-1] {
-		t.appendLocked(line)
+		t.lines = appendScriptLogLine(t.lines, line)
+		if callback != nil {
+			emitted = append(emitted, truncateScriptLogLine(line))
+		}
+	}
+	t.mu.Unlock()
+
+	for _, line := range emitted {
+		callback(line)
 	}
 	return originalLen, nil
 }
@@ -65,13 +76,6 @@ func (t *scriptLogTail) snapshot() []string {
 		lines = appendScriptLogLine(lines, fmt.Sprintf("[stderr truncated: %d bytes suppressed]", t.suppressed))
 	}
 	return lines
-}
-
-func (t *scriptLogTail) appendLocked(line string) {
-	t.lines = appendScriptLogLine(t.lines, line)
-	if t.onLine != nil {
-		t.onLine(truncateScriptLogLine(line))
-	}
 }
 
 func appendScriptLogLine(lines []string, line string) []string {

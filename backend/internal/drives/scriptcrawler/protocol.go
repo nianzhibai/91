@@ -3,7 +3,6 @@ package scriptcrawler
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -93,10 +92,7 @@ func strictDecode(data []byte, dst any) error {
 	if !utf8.Valid(data) {
 		return protocolError("JSON must be UTF-8")
 	}
-	if err := uniqueJSONKeys(json.NewDecoder(bytes.NewReader(data))); err != nil {
-		return protocolError("invalid JSON: %v", err)
-	}
-	if err := rejectProtocolNulls(data); err != nil {
+	if err := validateStrictJSON(json.NewDecoder(bytes.NewReader(data)), false, false); err != nil {
 		return err
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -110,12 +106,19 @@ func strictDecode(data []byte, dst any) error {
 	return nil
 }
 
-// encoding/json otherwise accepts duplicate keys, which makes a response's
-// identity depend on which decoder happened to inspect it.
-func uniqueJSONKeys(dec *json.Decoder) error {
+// validateStrictJSON enforces both unique object keys and protocol null rules
+// in a single streaming token pass. encoding/json otherwise accepts duplicate
+// keys and silently coerces JSON null into Go zero values.
+func validateStrictJSON(dec *json.Decoder, allowNull, skipNullCheck bool) error {
 	token, err := dec.Token()
 	if err != nil {
-		return err
+		return protocolError("invalid JSON: %v", err)
+	}
+	if token == nil {
+		if !allowNull && !skipNullCheck {
+			return protocolError("null is only allowed for next_cursor")
+		}
+		return nil
 	}
 	delim, ok := token.(json.Delim)
 	if !ok {
@@ -127,31 +130,35 @@ func uniqueJSONKeys(dec *json.Decoder) error {
 		for dec.More() {
 			key, err := dec.Token()
 			if err != nil {
-				return err
+				return protocolError("invalid JSON: %v", err)
 			}
 			s, ok := key.(string)
 			if !ok {
-				return errors.New("invalid object key")
+				return protocolError("invalid JSON: invalid object key")
 			}
 			if keys[s] {
-				return fmt.Errorf("duplicate field %q", s)
+				return protocolError("invalid JSON: duplicate field %q", s)
 			}
 			keys[s] = true
-			if err := uniqueJSONKeys(dec); err != nil {
+			childAllowNull := s == "next_cursor"
+			childSkipNull := skipNullCheck || s == "locator" || s == "config"
+			if err := validateStrictJSON(dec, childAllowNull, childSkipNull); err != nil {
 				return err
 			}
 		}
 	case '[':
 		for dec.More() {
-			if err := uniqueJSONKeys(dec); err != nil {
+			if err := validateStrictJSON(dec, false, skipNullCheck); err != nil {
 				return err
 			}
 		}
 	default:
-		return errors.New("invalid JSON delimiter")
+		return protocolError("invalid JSON: invalid JSON delimiter")
 	}
-	_, err = dec.Token()
-	return err
+	if _, err := dec.Token(); err != nil {
+		return protocolError("invalid JSON: %v", err)
+	}
+	return nil
 }
 func validIdentity(s string) bool {
 	if len(s) == 0 || len(s) > 512 || strings.TrimSpace(s) != s || !utf8.ValidString(s) {
@@ -235,47 +242,6 @@ func validateMedia(ref MediaRef) error {
 		for _, ch := range k {
 			if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || strings.ContainsRune("!#$%&'*+-.^_`|~", ch)) {
 				return protocolError("invalid media header name")
-			}
-		}
-	}
-	return nil
-}
-
-// JSON null is not a string, integer, boolean, object or array. encoding/json
-// silently accepts it for most Go values, so enforce the protocol's types here.
-func rejectProtocolNulls(data []byte) error {
-	raw := bytes.TrimSpace(data)
-	if bytes.Equal(raw, []byte("null")) {
-		return protocolError("null is only allowed for next_cursor")
-	}
-	if len(raw) == 0 {
-		return protocolError("empty JSON")
-	}
-	switch raw[0] {
-	case '{':
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &fields); err != nil {
-			return err
-		}
-		for key, value := range fields {
-			if key == "locator" || key == "config" {
-				continue
-			}
-			if key == "next_cursor" && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-				continue
-			}
-			if err := rejectProtocolNulls(value); err != nil {
-				return err
-			}
-		}
-	case '[':
-		var items []json.RawMessage
-		if err := json.Unmarshal(raw, &items); err != nil {
-			return err
-		}
-		for _, value := range items {
-			if err := rejectProtocolNulls(value); err != nil {
-				return err
 			}
 		}
 	}

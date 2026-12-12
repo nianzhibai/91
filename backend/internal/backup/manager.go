@@ -474,7 +474,7 @@ func scanSource(ctx context.Context, root string) (int, int64, error) {
 func excludedBackupDir(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "backups", "upload-tmp", "transcode-tmp", ".backup-snapshots",
-		".restore-staging", ".uploads", "__pycache__", ".cache", "cache",
+		".restore-staging", ".uploads", ".crawl", "__pycache__", ".cache", "cache",
 		"node_modules":
 		return true
 	default:

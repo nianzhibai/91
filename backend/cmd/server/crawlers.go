@@ -292,7 +292,7 @@ func (a *App) restoreScriptCrawlerVideos(ctx context.Context, driveID string) er
 	if crawler == nil {
 		return nil
 	}
-	restored, err := crawler.RestoreRequestedVideos(ctx)
+	restored, err := crawler.RestoreVideos(ctx, requests)
 	if restored > 0 {
 		a.wakeDriveGeneration(driveID)
 	}

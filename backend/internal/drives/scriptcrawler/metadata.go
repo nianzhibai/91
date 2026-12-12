@@ -6,11 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 const (
 	maxCrawlerNameRunes      = 80
 	maxMetadataPreambleLines = 200
+	maxMetadataCacheEntries  = 256
 )
 
 const (
@@ -23,6 +25,25 @@ type Metadata struct {
 	Feeds    []Feed `json:"feeds"`
 }
 
+func (m Metadata) clone() Metadata {
+	out := m
+	if m.Feeds != nil {
+		out.Feeds = append([]Feed(nil), m.Feeds...)
+	}
+	return out
+}
+
+type cachedScriptMetadata struct {
+	size        int64
+	modTimeNano int64
+	meta        Metadata
+}
+
+var (
+	metadataCacheMu sync.RWMutex
+	metadataCache   = make(map[string]cachedScriptMetadata)
+)
+
 func ReadMetadata(scriptPath string) (Metadata, error) {
 	scriptPath = strings.TrimSpace(scriptPath)
 	if scriptPath == "" {
@@ -30,6 +51,39 @@ func ReadMetadata(scriptPath string) (Metadata, error) {
 	}
 	if filepath.Ext(scriptPath) != ".py" {
 		return Metadata{}, errors.New("目前只支持 .py 爬虫脚本")
+	}
+	absPath, absErr := filepath.Abs(scriptPath)
+	if absErr != nil {
+		absPath = scriptPath
+	}
+	if info, statErr := os.Stat(scriptPath); statErr == nil && info.Mode().IsRegular() {
+		modNano := info.ModTime().UnixNano()
+		size := info.Size()
+		metadataCacheMu.RLock()
+		cached, ok := metadataCache[absPath]
+		metadataCacheMu.RUnlock()
+		if ok && cached.size == size && cached.modTimeNano == modNano {
+			return cached.meta.clone(), nil
+		}
+		data, err := os.ReadFile(scriptPath)
+		if err != nil {
+			return Metadata{}, fmt.Errorf("读取脚本失败: %w", err)
+		}
+		meta, err := ExtractMetadata(string(data))
+		if err != nil {
+			return Metadata{}, err
+		}
+		metadataCacheMu.Lock()
+		if len(metadataCache) >= maxMetadataCacheEntries {
+			clear(metadataCache)
+		}
+		metadataCache[absPath] = cachedScriptMetadata{
+			size:        size,
+			modTimeNano: modNano,
+			meta:        meta.clone(),
+		}
+		metadataCacheMu.Unlock()
+		return meta, nil
 	}
 	data, err := os.ReadFile(scriptPath)
 	if err != nil {

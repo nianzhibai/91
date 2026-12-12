@@ -183,6 +183,26 @@ func main() {
 			"removedVideos", legacyCrawlerStats.RemovedVideos,
 		)
 	}
+	orphanStats, err := app.cleanupOrphanCrawlerArtifacts(ctx)
+	if err != nil {
+		applog.Warn(ctx, "orphan crawler artifact cleanup incomplete", err,
+			"component", applog.ComponentCrawler,
+			"stage", "maintenance",
+			"reconciledPartFiles", orphanStats.ReconciledPartFiles,
+			"removedWorkspaces", orphanStats.RemovedWorkspaces,
+			"removedPartFiles", orphanStats.RemovedPartFiles,
+			"removedScriptImports", orphanStats.RemovedScriptImports,
+		)
+	} else if orphanStats.ReconciledPartFiles > 0 || orphanStats.RemovedWorkspaces > 0 || orphanStats.RemovedPartFiles > 0 || orphanStats.RemovedScriptImports > 0 {
+		applog.Info(ctx, "cleaned orphan crawler artifacts",
+			"component", applog.ComponentCrawler,
+			"stage", "maintenance",
+			"reconciledPartFiles", orphanStats.ReconciledPartFiles,
+			"removedWorkspaces", orphanStats.RemovedWorkspaces,
+			"removedPartFiles", orphanStats.RemovedPartFiles,
+			"removedScriptImports", orphanStats.RemovedScriptImports,
+		)
+	}
 	app.loadTheme(ctx)
 	if orphans, err := app.cat.ListVideosWithMissingDrive(ctx); err != nil {
 		applog.Warn(ctx, "inspect orphan drive videos failed", err, "component", applog.ComponentCatalog, "stage", "maintenance")
@@ -466,6 +486,7 @@ func main() {
 		RunScan:                     app.runScan,
 		ListCrawlerDrives:           app.listCrawlerDriveIDs,
 		RunCrawlerCrawl:             app.runScriptCrawlerCrawl,
+		CrawlerConcurrency:          2,
 		WaitGenerationIdle:          app.waitAllGenerationIdle,
 		RunLocalAssetReconciliation: app.reconcileLocalGeneratedAssets,
 

@@ -116,3 +116,98 @@ func TestCleanupLegacyDeletedCrawlersRemovesOnlyUnconfiguredSources(t *testing.T
 		t.Fatalf("repeat cleanup stats = %+v, want zero", second)
 	}
 }
+
+func TestCleanupOrphanCrawlerArtifactsRemovesTempOnly(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	previewDir := filepath.Join(root, "previews")
+	cat, err := catalog.Open(filepath.Join(root, "catalog.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cat.Close() })
+
+	// Prepare active crawler with an imported script revision, orphan import dir,
+	// abandoned .crawl workspace, leftover .part files, and real committed files.
+	scriptRoot := filepath.Join(root, "crawler-scripts")
+	activeImportDir := filepath.Join(scriptRoot, "import-active")
+	orphanImportDir := filepath.Join(scriptRoot, "import-orphan")
+	if err := os.MkdirAll(activeImportDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(orphanImportDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(activeImportDir, "active.py"), []byte("active"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(orphanImportDir, "stale.py"), []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.UpsertDrive(ctx, &catalog.Drive{
+		ID: "crawler-1", Kind: scriptcrawler.Kind, Name: "Active", RootID: "/",
+		Credentials: map[string]string{"script_file": "import-active/active.py"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	driveDir := filepath.Join(root, "scriptcrawlers", "crawler-1")
+	orphanWorkspace := filepath.Join(driveDir, ".crawl", "task-crashed")
+	if err := os.MkdirAll(orphanWorkspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(orphanWorkspace, "job.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []string{"videos", "thumbs"} {
+		if err := os.MkdirAll(filepath.Join(driveDir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keepVideo := filepath.Join(driveDir, "videos", "committed.mp4")
+	orphanVideoPart := filepath.Join(driveDir, "videos", "aborted.mp4.part")
+	pendingVideoPart := filepath.Join(driveDir, "videos", "pending-publish.mp4.part")
+	pendingVideoFinal := filepath.Join(driveDir, "videos", "pending-publish.mp4")
+	keepThumb := filepath.Join(driveDir, "thumbs", "committed.jpg")
+	orphanThumbPart := filepath.Join(driveDir, "thumbs", "aborted.jpg.part")
+	commonThumbsDir := filepath.Join(previewDir, "thumbs")
+	if err := os.MkdirAll(commonThumbsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pendingVideoID := scriptcrawler.BuildVideoID("crawler-1", "pending-publish")
+	now := time.Now()
+	if err := cat.UpsertVideo(ctx, &catalog.Video{
+		ID: pendingVideoID, DriveID: "crawler-1", FileID: "pending-publish.mp4", FileName: "pending-publish.mp4",
+		Title: "Committed Before Crash", Size: 7, PublishedAt: now, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pendingCommonThumbPart := filepath.Join(commonThumbsDir, pendingVideoID+".jpg.part")
+	pendingCommonThumbFinal := filepath.Join(commonThumbsDir, pendingVideoID+".jpg")
+	orphanCommonThumbPart := filepath.Join(commonThumbsDir, "nonexistent-video.jpg.part")
+
+	for _, f := range []string{keepVideo, orphanVideoPart, pendingVideoPart, keepThumb, orphanThumbPart, pendingCommonThumbPart, orphanCommonThumbPart} {
+		if err := os.WriteFile(f, []byte("payload"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	app := &App{cat: cat, cfg: &config.Config{Storage: config.Storage{LocalPreviewDir: previewDir}}}
+	stats, err := app.cleanupOrphanCrawlerArtifacts(ctx)
+	if err != nil {
+		t.Fatalf("cleanup orphan artifacts: %v", err)
+	}
+	if stats.ReconciledPartFiles != 2 || stats.RemovedWorkspaces != 1 || stats.RemovedPartFiles != 3 || stats.RemovedScriptImports != 1 {
+		t.Fatalf("stats = %+v, want reconciled=2 workspaces=1 parts=3 imports=1", stats)
+	}
+	for _, gone := range []string{orphanWorkspace, orphanVideoPart, orphanThumbPart, orphanCommonThumbPart, pendingVideoPart, pendingCommonThumbPart, orphanImportDir} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("expected %s removed/promoted, stat err=%v", gone, err)
+		}
+	}
+	for _, kept := range []string{keepVideo, keepThumb, pendingVideoFinal, pendingCommonThumbFinal, filepath.Join(activeImportDir, "active.py")} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s preserved/reconciled, stat err=%v", kept, err)
+		}
+	}
+}

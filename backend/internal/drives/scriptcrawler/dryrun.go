@@ -2,7 +2,6 @@ package scriptcrawler
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -75,64 +74,25 @@ func DryRun(ctx context.Context, cfg DryRunConfig) *DryRunResult {
 	started := time.Now()
 	result := &DryRunResult{Items: []DryRunItem{}, Validated: []string{}}
 	defer func() { result.DurationMs = time.Since(started).Milliseconds() }()
-	source, err := os.ReadFile(cfg.ScriptPath)
-	if err != nil {
-		result.Error = err.Error()
-		return result
-	}
-	meta, err := ExtractMetadata(string(source))
-	if err != nil {
-		result.Error = err.Error()
-		return result
-	}
-	result.Protocol = meta.Protocol
-	feed, err := meta.ResolveFeed(cfg.FeedID)
-	if err != nil {
-		result.Error = err.Error()
-		return result
-	}
-	result.FeedID, result.FeedLabel = feed.ID, feed.Label
 	dir, err := os.MkdirTemp("", "crawler-dryrun-")
 	if err != nil {
 		result.Error = err.Error()
 		return result
 	}
 	defer os.RemoveAll(dir)
-	workDir := filepath.Join(dir, "work")
-	if err = os.Mkdir(workDir, 0o700); err != nil {
-		result.Error = err.Error()
-		return result
-	}
-	scriptPath := filepath.Join(dir, "crawler.py")
-	if err = os.WriteFile(scriptPath, source, 0o600); err != nil {
-		result.Error = err.Error()
-		return result
-	}
-	config := json.RawMessage(cfg.ConfigJSON)
-	if len(config) == 0 {
-		config = json.RawMessage(`{}`)
-	}
-	if !json.Valid(config) || !strings.HasPrefix(strings.TrimSpace(string(config)), "{") {
-		result.Error = "config_json must be a JSON object"
-		return result
-	}
-	job := Job{Protocol: ProtocolV3, TaskID: "dryrun", CrawlerID: "dryrun", FeedID: feed.ID, WorkDir: workDir, Config: config, Network: JobNetwork{ProxyURL: cfg.ProxyURL}}
-	data, err := json.Marshal(job)
+	ws, err := prepareWorkspace(cfg.ScriptPath, cfg.FeedID, cfg.ConfigJSON, cfg.ProxyURL, "dryrun", "dryrun", dir)
 	if err != nil {
 		result.Error = err.Error()
 		return result
 	}
-	jobPath := filepath.Join(dir, "job.json")
-	if err = os.WriteFile(jobPath, data, 0o600); err != nil {
-		result.Error = err.Error()
-		return result
-	}
+	result.Protocol = ws.meta.Protocol
+	result.FeedID, result.FeedLabel = ws.feed.ID, ws.feed.Label
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = defaultDryRunTimeout
 	}
 	runCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
-	session, err := startSession(runCtx, sessionConfig{PythonPath: cfg.PythonPath, ScriptPath: scriptPath, WorkDir: filepath.Dir(cfg.ScriptPath), JobPath: jobPath, ProxyURL: cfg.ProxyURL, OperationTimeout: cfg.OperationTimeout, StopGrace: cfg.StopGrace, MaxStdoutBytes: cfg.MaxStdoutBytes, MaxStderrBytes: cfg.MaxStderrBytes})
+	session, err := startSession(runCtx, sessionConfig{PythonPath: cfg.PythonPath, ScriptPath: ws.scriptPath, WorkDir: filepath.Dir(cfg.ScriptPath), JobPath: ws.jobPath, ProxyURL: cfg.ProxyURL, OperationTimeout: cfg.OperationTimeout, StopGrace: cfg.StopGrace, MaxStdoutBytes: cfg.MaxStdoutBytes, MaxStderrBytes: cfg.MaxStderrBytes})
 	if err != nil {
 		result.Error = err.Error()
 		return result

@@ -2,16 +2,15 @@ package scriptcrawler
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -27,20 +26,30 @@ const DefaultTargetNew = 10
 var errCrawlTimeLimit = errors.New("crawler time limit reached")
 
 type CrawlerConfig struct {
-	Driver          *Driver
-	Catalog         *catalog.Catalog
-	CrawlerName     string
-	PythonPath      string
-	FFmpegPath      string
-	FFprobePath     string
-	ScriptPath      string
-	WorkDir         string
-	CommonThumbDir  string
-	ProxyURL        string
-	ConfigJSON      string
-	FeedID          string
-	HTTPClient      *http.Client
-	DownloadTimeout time.Duration
+	Driver               *Driver
+	Catalog              *catalog.Catalog
+	CrawlerName          string
+	PythonPath           string
+	FFmpegPath           string
+	FFprobePath          string
+	FFmpegThreads        int
+	ScriptPath           string
+	WorkDir              string
+	CommonThumbDir       string
+	ProxyURL             string
+	ConfigJSON           string
+	FeedID               string
+	HTTPClient           *http.Client
+	DownloadTimeout      time.Duration
+	DownloadStallTimeout time.Duration
+	// DownloadConcurrency bounds concurrent media downloads per crawler while
+	// keeping strict target_new accounting and serial crawler.v3 IPC.
+	// Zero or 1 runs strictly serially (baseline); production uses DefaultDownloadConcurrency.
+	DownloadConcurrency int
+	// ProgressSaveInterval throttles intermediate in-loop progress writes to
+	// SQLite while always saving stage transitions, page checkpoints, retries,
+	// and terminal results immediately. Zero persists every transition immediately.
+	ProgressSaveInterval time.Duration
 	// RunTimeout bounds discovery and downloads, not processing completed media.
 	RunTimeout       time.Duration
 	OperationTimeout time.Duration
@@ -48,10 +57,12 @@ type CrawlerConfig struct {
 	MaxStdoutBytes   int64
 	MaxStderrBytes   int64
 	// Zero uses the default retry budget; a negative value disables retries.
-	MaxRetries int
-	PageSize   int
-	OnProgress func(crawljob.Result)
+	MaxRetries      int
+	PageSize        int
+	OnProgress      func(crawljob.Result)
+	OnVideoImported func(videoID string)
 }
+
 type Crawler struct {
 	*Importer
 	cfg     CrawlerConfig
@@ -73,6 +84,9 @@ func NewCrawler(cfg CrawlerConfig) *Crawler {
 	if cfg.DownloadTimeout <= 0 {
 		cfg.DownloadTimeout = 30 * time.Minute
 	}
+	if cfg.DownloadConcurrency <= 0 {
+		cfg.DownloadConcurrency = 1
+	}
 	if cfg.RunTimeout <= 0 {
 		cfg.RunTimeout = 3 * time.Hour
 	}
@@ -91,11 +105,30 @@ func NewCrawler(cfg CrawlerConfig) *Crawler {
 		cfg.PageSize = 24
 	}
 	if cfg.HTTPClient == nil {
-		transport := &http.Transport{Proxy: http.ProxyFromEnvironment, ResponseHeaderTimeout: 60 * time.Second, MaxIdleConns: 10, IdleConnTimeout: 90 * time.Second}
+		transport := &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			ResponseHeaderTimeout: 60 * time.Second,
+			MaxIdleConns:          32,
+			MaxIdleConnsPerHost:   8,
+			IdleConnTimeout:       90 * time.Second,
+		}
 		_ = configureExplicitProxy(transport, cfg.ProxyURL)
 		cfg.HTTPClient = &http.Client{Transport: transport}
 	}
-	importer := &Importer{cfg: ImporterConfig{Driver: cfg.Driver, Catalog: cfg.Catalog, CrawlerName: cfg.CrawlerName, FFmpegPath: cfg.FFmpegPath, FFprobePath: cfg.FFprobePath, CommonThumbDir: cfg.CommonThumbDir, HTTPClient: cfg.HTTPClient, DownloadTimeout: cfg.DownloadTimeout}}
+	importer := &Importer{cfg: ImporterConfig{
+		Driver:               cfg.Driver,
+		Catalog:              cfg.Catalog,
+		CrawlerName:          cfg.CrawlerName,
+		FFmpegPath:           cfg.FFmpegPath,
+		FFprobePath:          cfg.FFprobePath,
+		FFmpegThreads:        cfg.FFmpegThreads,
+		CommonThumbDir:       cfg.CommonThumbDir,
+		HTTPClient:           cfg.HTTPClient,
+		DownloadTimeout:      cfg.DownloadTimeout,
+		DownloadStallTimeout: cfg.DownloadStallTimeout,
+		OnVideoImported:      cfg.OnVideoImported,
+	}}
 	return &Crawler{cfg: cfg, Importer: importer}
 }
 
@@ -106,6 +139,7 @@ type Task struct {
 	dir, scriptPath, jobPath string
 	crawler                  *Crawler
 	stageStarted             time.Time
+	lastSaved                time.Time
 	executed                 bool
 	context                  context.Context
 	cancel                   context.CancelFunc
@@ -117,25 +151,6 @@ func (c *Crawler) Prepare(ctx context.Context, targetNew int, parentTaskID strin
 	}
 	if err := configureExplicitProxy(&http.Transport{}, c.cfg.ProxyURL); err != nil {
 		return nil, err
-	}
-	source, err := os.ReadFile(c.cfg.ScriptPath)
-	if err != nil {
-		return nil, err
-	}
-	meta, err := ExtractMetadata(string(source))
-	if err != nil {
-		return nil, err
-	}
-	feed, err := meta.ResolveFeed(c.cfg.FeedID)
-	if err != nil {
-		return nil, err
-	}
-	config := json.RawMessage(c.cfg.ConfigJSON)
-	if len(config) == 0 {
-		config = json.RawMessage(`{}`)
-	}
-	if !json.Valid(config) || !strings.HasPrefix(strings.TrimSpace(string(config)), "{") {
-		return nil, errors.New("config_json must be a JSON object")
 	}
 	if targetNew <= 0 {
 		targetNew = DefaultTargetNew
@@ -149,7 +164,8 @@ func (c *Crawler) Prepare(ctx context.Context, targetNew int, parentTaskID strin
 	}
 	id := uuid.NewString()
 	dir := filepath.Join(root, id)
-	if err = os.MkdirAll(dir, 0o700); err != nil {
+	ws, err := prepareWorkspace(c.cfg.ScriptPath, c.cfg.FeedID, c.cfg.ConfigJSON, c.cfg.ProxyURL, id, c.cfg.Driver.ID(), dir)
+	if err != nil {
 		return nil, err
 	}
 	defer func() {
@@ -157,26 +173,25 @@ func (c *Crawler) Prepare(ctx context.Context, targetNew int, parentTaskID strin
 			_ = os.RemoveAll(dir)
 		}
 	}()
-	workDir := filepath.Join(dir, "work")
-	if err = os.Mkdir(workDir, 0o700); err != nil {
-		return nil, err
-	}
-	hash := sha256.Sum256(source)
-	task := &Task{crawler: c, dir: dir, scriptPath: filepath.Join(dir, "crawler.py"), jobPath: filepath.Join(dir, "job.json"), Result: crawljob.Result{
-		FeedID: feed.ID, FeedLabel: feed.Label,
-		TaskID: id, ParentTaskID: parentTaskID, DriveID: c.cfg.Driver.ID(), ScriptVersion: hex.EncodeToString(hash[:]), State: "queued", Stage: "queued", AcceptedAt: time.Now(), TargetNew: targetNew, StageMillis: map[string]int64{},
-		Budget: crawljob.Budget{Retries: c.cfg.MaxRetries, RuntimeSeconds: int(c.cfg.RunTimeout / time.Second)},
-	}}
-	if err = os.WriteFile(task.scriptPath, source, 0o600); err != nil {
-		return nil, err
-	}
-	job := Job{Protocol: ProtocolV3, TaskID: id, CrawlerID: c.cfg.Driver.ID(), FeedID: feed.ID, WorkDir: workDir, Config: config, Network: JobNetwork{ProxyURL: c.cfg.ProxyURL}}
-	data, err := json.Marshal(job)
-	if err != nil {
-		return nil, err
-	}
-	if err = os.WriteFile(task.jobPath, data, 0o600); err != nil {
-		return nil, err
+	task := &Task{
+		crawler:    c,
+		dir:        ws.dir,
+		scriptPath: ws.scriptPath,
+		jobPath:    ws.jobPath,
+		Result: crawljob.Result{
+			FeedID:        ws.feed.ID,
+			FeedLabel:     ws.feed.Label,
+			TaskID:        id,
+			ParentTaskID:  parentTaskID,
+			DriveID:       c.cfg.Driver.ID(),
+			ScriptVersion: ws.scriptVersion,
+			State:         "queued",
+			Stage:         "queued",
+			AcceptedAt:    time.Now(),
+			TargetNew:     targetNew,
+			StageMillis:   map[string]int64{},
+			Budget:        crawljob.Budget{Retries: c.cfg.MaxRetries, RuntimeSeconds: int(c.cfg.RunTimeout / time.Second)},
+		},
 	}
 	if err = persistence.RLockContext(ctx); err != nil {
 		return nil, err
@@ -186,6 +201,7 @@ func (c *Crawler) Prepare(ctx context.Context, targetNew int, parentTaskID strin
 	if err != nil {
 		return nil, err
 	}
+	task.lastSaved = time.Now()
 	task.context, task.cancel = context.WithCancel(ctx)
 	c.tasksMu.Lock()
 	if c.tasks == nil {
@@ -230,6 +246,22 @@ func (t *Task) save(ctx context.Context) error {
 	if err := t.crawler.cfg.Catalog.SaveCrawlerTask(ctx, t.Result); err != nil {
 		return err
 	}
+	t.lastSaved = time.Now()
+	if fn := t.crawler.cfg.OnProgress; fn != nil {
+		fn(t.Result)
+	}
+	return nil
+}
+
+// saveThrottled persists intermediate progress at most once per
+// ProgressSaveInterval while always invoking OnProgress immediately.
+func (t *Task) saveThrottled(ctx context.Context) error {
+	interval := t.crawler.cfg.ProgressSaveInterval
+	if interval <= 0 || time.Since(t.lastSaved) >= interval {
+		return t.save(ctx)
+	}
+	t.Result.TargetReached = t.Result.NewVideos >= t.Result.TargetNew
+	t.Result.StopRequested = t.context != nil && t.context.Err() != nil
 	if fn := t.crawler.cfg.OnProgress; fn != nil {
 		fn(t.Result)
 	}
@@ -239,31 +271,50 @@ func (t *Task) save(ctx context.Context) error {
 // Terminal persistence is part of task execution. Keep its workspace and
 // admission until the commit succeeds, including after business cancellation.
 // Each attempt has its own deadline so a blocked snapshot or SQLite write can
-// recover without leaving an abandoned active-task row behind.
+// recover without leaving an abandoned active-task row behind, while permanent
+// catalog errors (deleted task row or closed DB) exit cleanly instead of
+// deadlocking runMu forever.
 func (t *Task) saveTerminal(ctx context.Context) {
-	ctx = context.WithoutCancel(ctx)
+	saveBase := context.WithoutCancel(ctx)
 	delay := 100 * time.Millisecond
 	for {
-		saveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		saveCtx, cancel := context.WithTimeout(saveBase, 5*time.Second)
 		err := t.save(saveCtx)
 		cancel()
 		if err == nil {
 			return
 		}
-		applog.Error(ctx, "保存爬虫任务结果失败，将重试", err, "stage", "save_result")
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, sql.ErrConnDone) {
+			applog.Warn(saveBase, "爬虫任务行已删除或数据库已关闭，停止终态重试", err, "stage", "save_result")
+			return
+		}
+		applog.Error(saveBase, "保存爬虫任务结果失败，将重试", err, "stage", "save_result")
 		time.Sleep(delay)
 		delay = min(delay*2, 5*time.Second)
 	}
 }
 
-func (t *Task) stage(ctx context.Context, stage string) error {
+func (t *Task) advanceStage(stage string) {
 	now := time.Now()
 	if !t.stageStarted.IsZero() {
 		t.Result.StageMillis[t.Result.Stage] += now.Sub(t.stageStarted).Milliseconds()
 	}
 	t.Result.Stage = stage
 	t.stageStarted = now
+}
+
+func (t *Task) stage(ctx context.Context, stage string) error {
+	t.advanceStage(stage)
 	return t.save(ctx)
+}
+
+func (t *Task) stageThrottled(ctx context.Context, stage string) error {
+	changed := t.Result.Stage != stage
+	t.advanceStage(stage)
+	if changed {
+		return t.save(ctx)
+	}
+	return t.saveThrottled(ctx)
 }
 
 // RunStage lets application wiring supply resource generation/upload while the
@@ -287,6 +338,7 @@ func (t *Task) RunStage(ctx context.Context, stage string, run func(context.Cont
 	}
 	return nil
 }
+
 func (c *Crawler) RunOnce(ctx context.Context, targetNew int) (*crawljob.Result, error) {
 	t, err := c.Prepare(ctx, targetNew, applog.ContextFields(ctx).TaskID)
 	if err != nil {
@@ -294,6 +346,7 @@ func (c *Crawler) RunOnce(ctx context.Context, targetNew int) (*crawljob.Result,
 	}
 	return c.RunTask(ctx, t, nil)
 }
+
 func (c *Crawler) RunTask(ctx context.Context, t *Task, followUp func(context.Context, *Task) error) (_ *crawljob.Result, runErr error) {
 	c.runMu.Lock()
 	defer c.runMu.Unlock()
@@ -441,43 +494,121 @@ func (c *Crawler) RunTask(ctx context.Context, t *Task, followUp func(context.Co
 	}
 	return &t.Result, nil
 }
+
 func (c *Crawler) crawl(ctx, processingCtx context.Context, t *Task) error {
-	s, err := startSession(ctx, sessionConfig{PythonPath: c.cfg.PythonPath, ScriptPath: t.scriptPath, WorkDir: c.cfg.WorkDir, JobPath: t.jobPath, ProxyURL: c.cfg.ProxyURL, OperationTimeout: c.cfg.OperationTimeout, StopGrace: c.cfg.StopGrace, MaxStdoutBytes: c.cfg.MaxStdoutBytes, MaxStderrBytes: c.cfg.MaxStderrBytes, Diagnostic: func(line string) {
-		var diagnostic struct {
-			Level   string `json:"level"`
-			Message string `json:"message"`
-		}
-		if json.Unmarshal([]byte(line), &diagnostic) != nil || diagnostic.Message == "" {
-			diagnostic.Message = line
-		}
-		switch diagnostic.Level {
-		case "error":
-			applog.Error(ctx, diagnostic.Message, nil, "component", applog.ComponentCrawler, "stage", "script")
-		case "warning":
-			applog.Warn(ctx, diagnostic.Message, nil, "component", applog.ComponentCrawler, "stage", "script")
-		default:
-			applog.Info(ctx, diagnostic.Message, "component", applog.ComponentCrawler, "stage", "script")
-		}
-	}})
+	s, err := startSession(ctx, sessionConfig{
+		PythonPath:       c.cfg.PythonPath,
+		ScriptPath:       t.scriptPath,
+		WorkDir:          c.cfg.WorkDir,
+		JobPath:          t.jobPath,
+		ProxyURL:         c.cfg.ProxyURL,
+		OperationTimeout: c.cfg.OperationTimeout,
+		StopGrace:        c.cfg.StopGrace,
+		MaxStdoutBytes:   c.cfg.MaxStdoutBytes,
+		MaxStderrBytes:   c.cfg.MaxStderrBytes,
+		Diagnostic: func(line string) {
+			var diagnostic struct {
+				Level   string `json:"level"`
+				Message string `json:"message"`
+			}
+			if json.Unmarshal([]byte(line), &diagnostic) != nil || diagnostic.Message == "" {
+				diagnostic.Message = line
+			}
+			switch diagnostic.Level {
+			case "error":
+				applog.Error(ctx, diagnostic.Message, nil, "component", applog.ComponentCrawler, "stage", "script")
+			case "warning":
+				applog.Warn(ctx, diagnostic.Message, nil, "component", applog.ComponentCrawler, "stage", "script")
+			default:
+				applog.Info(ctx, diagnostic.Message, "component", applog.ComponentCrawler, "stage", "script")
+			}
+		},
+	})
 	if err != nil {
 		return err
 	}
 	defer s.Close()
 
+	if c.cfg.DownloadConcurrency > 1 && t.Result.TargetNew > 1 {
+		return c.crawlConcurrent(ctx, processingCtx, t, s, c.cfg.DownloadConcurrency)
+	}
+	return c.crawlSerial(ctx, processingCtx, t, s)
+}
+
+func (c *Crawler) filterDiscoveryPage(
+	ctx context.Context,
+	r *crawljob.Result,
+	page *pageResponse,
+	pages, cursors, candidates map[string]bool,
+) ([]Candidate, error) {
+	r.Pages++
+	r.Checked += len(page.Items)
+	// Page identity ignores volatile locator tokens and ordering.
+	keys := make([]string, 0, len(page.Items))
+	for _, candidate := range page.Items {
+		keys = append(keys, candidate.DiscoveryKey)
+	}
+	sort.Strings(keys)
+	signature, _ := json.Marshal(keys)
+	if len(keys) > 0 && pages[string(signature)] {
+		return nil, protocolError("repeated discovery page")
+	}
+	pages[string(signature)] = true
+	if page.NextCursor != nil {
+		if cursors[*page.NextCursor] {
+			return nil, protocolError("repeated next_cursor")
+		}
+		cursors[*page.NextCursor] = true
+	}
+	identities := make([]catalog.CrawlerIdentity, len(page.Items))
+	for i, candidate := range page.Items {
+		identities[i] = catalog.CrawlerIdentity{DiscoveryKey: candidate.DiscoveryKey, SourceID: candidate.SourceID}
+	}
+	known, err := c.cfg.Catalog.KnownCrawlerCandidates(ctx, r.DriveID, identities)
+	if err != nil {
+		return nil, err
+	}
+	var toBind []catalog.CrawlerIdentity
+	pending := make([]Candidate, 0, len(page.Items))
+	for _, candidate := range page.Items {
+		if candidates[candidate.DiscoveryKey] {
+			r.Repeated++
+			continue
+		}
+		candidates[candidate.DiscoveryKey] = true
+		if known[candidate.DiscoveryKey] {
+			r.Known++
+			if candidate.SourceID != "" {
+				toBind = append(toBind, catalog.CrawlerIdentity{DiscoveryKey: candidate.DiscoveryKey, SourceID: candidate.SourceID})
+			}
+			continue
+		}
+		pending = append(pending, candidate)
+	}
+	if len(toBind) > 0 {
+		if err := c.cfg.Catalog.BindCrawlerDiscoveries(ctx, r.DriveID, toBind); err != nil {
+			return nil, err
+		}
+	}
+	return pending, nil
+}
+
+func (c *Crawler) crawlSerial(ctx, processingCtx context.Context, t *Task, s *scriptSession) error {
 	r := &t.Result
 	var cursor *string
 	cursors := map[string]bool{}
 	pages := map[string]bool{}
 	candidates := map[string]bool{}
+	seenSources := map[string]bool{}
 	for r.NewVideos < r.TargetNew {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := t.stage(ctx, "discover"); err != nil {
+		if err := t.stageThrottled(ctx, "discover"); err != nil {
 			return err
 		}
 		var page *pageResponse
-		err = t.operation(ctx, func() error {
+		err := t.operation(ctx, func() error {
 			r.DiscoverCalls++
 			var err error
 			page, err = s.Discover(ctx, cursor, c.cfg.PageSize)
@@ -486,50 +617,9 @@ func (c *Crawler) crawl(ctx, processingCtx context.Context, t *Task) error {
 		if err != nil {
 			return err
 		}
-		r.Pages++
-		r.Checked += len(page.Items)
-		// Page identity ignores volatile locator tokens and ordering.
-		keys := make([]string, 0, len(page.Items))
-		for _, candidate := range page.Items {
-			keys = append(keys, candidate.DiscoveryKey)
-		}
-		sort.Strings(keys)
-		signature, _ := json.Marshal(keys)
-		if len(keys) > 0 && pages[string(signature)] {
-			return protocolError("repeated discovery page")
-		}
-		pages[string(signature)] = true
-		if page.NextCursor != nil {
-			if cursors[*page.NextCursor] {
-				return protocolError("repeated next_cursor")
-			}
-			cursors[*page.NextCursor] = true
-		}
-		identities := make([]catalog.CrawlerIdentity, len(page.Items))
-		for i, candidate := range page.Items {
-			identities[i] = catalog.CrawlerIdentity{DiscoveryKey: candidate.DiscoveryKey, SourceID: candidate.SourceID}
-		}
-		known, err := c.cfg.Catalog.KnownCrawlerCandidates(ctx, r.DriveID, identities)
+		pending, err := c.filterDiscoveryPage(ctx, r, page, pages, cursors, candidates)
 		if err != nil {
 			return err
-		}
-		pending := make([]Candidate, 0, len(page.Items))
-		for _, candidate := range page.Items {
-			if candidates[candidate.DiscoveryKey] {
-				r.Repeated++
-				continue
-			}
-			candidates[candidate.DiscoveryKey] = true
-			if known[candidate.DiscoveryKey] {
-				r.Known++
-				if candidate.SourceID != "" {
-					if err := c.cfg.Catalog.BindCrawlerDiscovery(ctx, r.DriveID, candidate.DiscoveryKey, candidate.SourceID); err != nil {
-						return err
-					}
-				}
-				continue
-			}
-			pending = append(pending, candidate)
 		}
 		for _, candidate := range pending {
 			if r.NewVideos >= r.TargetNew {
@@ -538,23 +628,19 @@ func (c *Crawler) crawl(ctx, processingCtx context.Context, t *Task) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			// Source IDs encountered earlier on this page may just have committed.
-			current, err := c.cfg.Catalog.KnownCrawlerCandidates(ctx, r.DriveID, []catalog.CrawlerIdentity{{DiscoveryKey: candidate.DiscoveryKey, SourceID: candidate.SourceID}})
-			if err != nil {
-				return err
-			}
-			if current[candidate.DiscoveryKey] {
+			// Source IDs encountered earlier on this page/run may just have committed.
+			if candidate.SourceID != "" && seenSources[candidate.SourceID] {
 				r.Known++
 				if err := c.cfg.Catalog.BindCrawlerDiscovery(ctx, r.DriveID, candidate.DiscoveryKey, candidate.SourceID); err != nil {
 					return err
 				}
 				continue
 			}
-			if err := t.stage(ctx, "resolve"); err != nil {
+			if err := t.stageThrottled(ctx, "resolve"); err != nil {
 				return err
 			}
 			var item Item
-			err = t.operation(ctx, func() error {
+			err := t.operation(ctx, func() error {
 				r.ResolveCalls++
 				var err error
 				item, err = s.Resolve(ctx, candidate)
@@ -572,7 +658,7 @@ func (c *Crawler) crawl(ctx, processingCtx context.Context, t *Task) error {
 			// Persist the handoff even if stop raced a successful resolve. URL
 			// acquisition still uses the original, cancelable context below.
 			stageCtx, stageCancel := context.WithTimeout(processingCtx, 5*time.Second)
-			err = t.stage(stageCtx, "import")
+			err = t.stageThrottled(stageCtx, "import")
 			stageCancel()
 			if err != nil {
 				return err
@@ -592,6 +678,7 @@ func (c *Crawler) crawl(ctx, processingCtx context.Context, t *Task) error {
 				}
 				continue
 			}
+			seenSources[item.SourceID] = true
 			switch outcome {
 			case ImportAdded:
 				r.NewVideos++
