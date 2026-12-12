@@ -247,16 +247,53 @@ func TestDocumentSiteFunctionsPreserveCandidateIdentity(t *testing.T) {
 
 func TestDocumentSiteFunctionsClassifyErrors(t *testing.T) {
 	for _, tc := range []struct {
-		name, body, code, scope string
-		discover, network       bool
+		name, body, code, scope, wantMessage string
+		status                               int
+		headers                              map[string]string
+		discover, network                    bool
 	}{
 		{name: "list_json", body: "invalid-json", code: "parse_failed", scope: "source", discover: true},
 		{name: "detail_json", body: "invalid-json", code: "parse_failed", scope: "item"},
 		{name: "wrong_video", body: `{"id":"other","title":"Other video","video_url":"https://example.com/video.mp4"}`, code: "parse_failed", scope: "item"},
 		{name: "network", code: "source_unavailable", scope: "item", network: true},
+		{
+			name:        "cloudflare_challenge_403",
+			status:      http.StatusForbidden,
+			headers:     map[string]string{"Server": "cloudflare", "Cf-Mitigated": "challenge"},
+			body:        "<html><title>Just a moment...</title></html>",
+			code:        "auth_required",
+			scope:       "source",
+			wantMessage: "Cloudflare 访问验证拦截",
+			discover:    true,
+		},
+		{
+			name:        "cloudflare_blocked_403",
+			status:      http.StatusForbidden,
+			headers:     map[string]string{"Server": "cloudflare"},
+			body:        "Access denied",
+			code:        "auth_required",
+			scope:       "source",
+			wantMessage: "Cloudflare 拒绝访问",
+			discover:    true,
+		},
+		{
+			name:        "plain_403",
+			status:      http.StatusForbidden,
+			body:        "Forbidden",
+			code:        "auth_required",
+			scope:       "source",
+			wantMessage: "HTTP 403",
+			discover:    true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				for k, v := range tc.headers {
+					w.Header().Set(k, v)
+				}
+				if tc.status != 0 {
+					w.WriteHeader(tc.status)
+				}
 				fmt.Fprint(w, tc.body)
 			}))
 			defer server.Close()
@@ -273,6 +310,9 @@ func TestDocumentSiteFunctionsClassifyErrors(t *testing.T) {
 			var failure *ScriptError
 			if !errors.As(err, &failure) || failure.Code != tc.code || failure.Scope != tc.scope || failure.Retryable != tc.network {
 				t.Fatalf("error classification: %v", err)
+			}
+			if tc.wantMessage != "" && !strings.Contains(failure.Message, tc.wantMessage) {
+				t.Fatalf("error message = %q, want substring %q", failure.Message, tc.wantMessage)
 			}
 			if err := session.Stop(context.Background(), "source_exhausted"); err != nil {
 				t.Fatal(err)

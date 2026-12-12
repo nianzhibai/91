@@ -443,7 +443,19 @@ func (c *Crawler) RunTask(ctx context.Context, t *Task, followUp func(context.Co
 		}
 		t.saveTerminal(ctx)
 		_ = os.RemoveAll(t.dir)
-		applog.Info(ctx, fmt.Sprintf("Crawler finished state=%s reason=%s target=%d pages=%d checked=%d known=%d resolved=%d new=%d duplicates=%d failed=%d limit=%s crawl_elapsed=%s total_elapsed=%s", t.Result.State, t.Result.StopReason, t.Result.TargetNew, t.Result.Pages, t.Result.Checked, t.Result.Known, t.Result.Resolved, t.Result.NewVideos, t.Result.Duplicates, t.Result.Failed, c.cfg.RunTimeout, crawlElapsed, time.Since(t.Result.StartedAt)), "stage", "complete")
+		summary := fmt.Sprintf("Crawler finished state=%s reason=%s target=%d pages=%d checked=%d known=%d resolved=%d new=%d duplicates=%d failed=%d limit=%s crawl_elapsed=%s total_elapsed=%s", t.Result.State, t.Result.StopReason, t.Result.TargetNew, t.Result.Pages, t.Result.Checked, t.Result.Known, t.Result.Resolved, t.Result.NewVideos, t.Result.Duplicates, t.Result.Failed, c.cfg.RunTimeout, crawlElapsed, time.Since(t.Result.StartedAt))
+		switch {
+		case runErr == nil:
+			applog.Info(ctx, summary, "stage", "complete")
+		case t.Result.State == "canceled":
+			applog.Warn(ctx, summary, runErr, "stage", "complete")
+		default:
+			args := []any{"stage", "complete"}
+			if t.Result.Message == "" && len(t.Result.Issues) > 0 {
+				args = append(args, "firstIssue", t.Result.Issues[0].Message)
+			}
+			applog.Error(ctx, summary, runErr, args...)
+		}
 	}()
 	crawlErr := func() error {
 		if err := runCtx.Err(); err != nil {

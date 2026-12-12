@@ -180,7 +180,7 @@ python3 crawler.py --job /absolute/path/to/job.json
 | --- | --- |
 | `not_found` | 内容不存在；不重试 |
 | `parse_failed` | 页面或响应结构无法解析 |
-| `auth_required` | 需要登录或登录已失效；停止任务，不重试 |
+| `auth_required` | 需要登录、登录已失效，或被源站/WAF（如 Cloudflare）访问验证拦截；停止任务，不重试 |
 | `rate_limited` | 源站限流 |
 | `source_unavailable` | 网络失败或源站暂时不可用 |
 
@@ -247,6 +247,28 @@ def remaining(deadline_at):
     return min(30, seconds)
 
 
+def http_error_message(error):
+    if error.code == 403:
+        headers = error.headers or {}
+        mitigated = (headers.get("Cf-Mitigated") or "").lower()
+        server = (headers.get("Server") or "").lower()
+        body = ""
+        if "challenge" not in mitigated:
+            try:
+                body = error.read(16384).decode("utf-8", errors="ignore")
+            except Exception:
+                body = ""
+        if (
+            "challenge" in mitigated
+            or ("cf-chl-" in body and "/cdn-cgi/challenge-platform/" in body)
+            or ("cloudflare" in server and "Just a moment" in body)
+        ):
+            return "源站触发 Cloudflare 访问验证拦截（HTTP 403）"
+        if "cloudflare" in server:
+            return "源站 Cloudflare 拒绝访问（HTTP 403）"
+    return "HTTP %d" % error.code
+
+
 def fetch_json(url, deadline_at, scope):
     # 使用后端提供的 HTTP(S)_PROXY；请求失败交给后端决定是否重试。
     try:
@@ -257,7 +279,9 @@ def fetch_json(url, deadline_at, scope):
         code = {401: "auth_required", 403: "auth_required",
                 404: "not_found", 429: "rate_limited"}.get(error.code, "source_unavailable")
         error_scope = "source" if code in ("auth_required", "rate_limited") else scope
-        raise SourceError(error_scope, code, "HTTP %d" % error.code,
+        message = http_error_message(error)
+        error.close()
+        raise SourceError(error_scope, code, message,
                           code in ("rate_limited", "source_unavailable")) from error
     except json.JSONDecodeError as error:
         raise SourceError(scope, "parse_failed", "源站返回的 JSON 无法解析") from error

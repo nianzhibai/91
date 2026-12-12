@@ -79,9 +79,7 @@ func (a *App) startScriptCrawlerCrawl(ctx context.Context, driveID string) (stri
 	}
 	go func() {
 		defer release()
-		if _, err := a.executeCrawlerTask(taskCtx, driveID, crawler, task); err != nil {
-			applog.Error(taskCtx, "crawler task failed", err, "component", applog.ComponentCrawler, "driveId", driveID, "taskId", task.Result.TaskID)
-		}
+		_, _ = a.executeCrawlerTask(taskCtx, driveID, crawler, task)
 	}()
 	return task.Result.TaskID, nil
 }
@@ -104,9 +102,16 @@ func (a *App) executeCrawlerTask(ctx context.Context, driveID string, crawler *s
 		}
 		return task.RunStage(ctx, "upload", func(ctx context.Context) error { return a.finishCrawlerProcessing(ctx, driveID) })
 	})
+	if result == nil && runErr != nil {
+		applog.Error(ctx, "crawler task failed", runErr, "component", applog.ComponentCrawler, "driveId", driveID, "taskId", task.Result.TaskID)
+	}
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	return result, errors.Join(runErr, a.updateScriptCrawlerRunState(saveCtx, driveID, runErr))
+	stateErr := a.updateScriptCrawlerRunState(saveCtx, driveID, runErr)
+	if stateErr != nil {
+		applog.Error(ctx, "update crawler run state failed", stateErr, "component", applog.ComponentCrawler, "driveId", driveID, "taskId", task.Result.TaskID)
+	}
+	return result, errors.Join(runErr, stateErr)
 }
 
 func (a *App) updateScriptCrawlerRunState(ctx context.Context, driveID string, runErr error) error {

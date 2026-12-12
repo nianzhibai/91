@@ -1,14 +1,19 @@
 package nightly
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nianzhibai/91/backend/internal/applog"
 	"github.com/nianzhibai/91/backend/internal/scanjob"
 	"github.com/nianzhibai/91/backend/internal/schedule"
 )
@@ -840,9 +845,38 @@ func TestTriggerScanAllAcceptsOnlyOneConcurrentRequest(t *testing.T) {
 }
 
 func TestScheduledCrawlerFailureReachesRoundResult(t *testing.T) {
+	var logs bytes.Buffer
+	rt, err := applog.OpenRuntime(applog.RuntimeConfig{
+		ConsoleWriter: &logs,
+		ConsoleFormat: applog.ConsoleFormatJSON,
+		Level:         applog.LevelInfo,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := slog.Default()
+	slog.SetDefault(rt.Logger())
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
 	r := New(Config{Settings: newStubSettings(), ListScanTargets: func(context.Context) ([]string, error) { return nil, nil }, ListCrawlerDrives: func(context.Context) []string { return []string{"crawler"} }, RunCrawlerCrawl: func(context.Context, string) error { return fmt.Errorf("source unavailable") }})
 	r.runPipeline(context.Background())
 	if len(r.issues) != 1 || r.issues[0].Stage != "crawl" {
 		t.Fatalf("crawler failure lost: %+v", r.issues)
+	}
+	var logged bool
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec applog.Record
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("invalid log JSON %q: %v", line, err)
+		}
+		if rec.Component == applog.ComponentNightly && rec.Stage == "phase 2" && rec.DriveID == "crawler" && rec.Level == applog.LevelError && rec.Error == "source unavailable" {
+			logged = true
+		}
+	}
+	if !logged {
+		t.Fatalf("crawler failure was not logged at error level: %s", logs.String())
 	}
 }

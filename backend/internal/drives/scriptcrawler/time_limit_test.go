@@ -3,6 +3,7 @@ package scriptcrawler
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -251,5 +252,73 @@ read();time.sleep(30)
 	r, err := c.RunOnce(context.Background(), 1)
 	if !errors.Is(err, errOperationTimeout) || !errors.Is(err, context.DeadlineExceeded) || r.StopReason != "operation_timeout" || r.Failed != 1 {
 		t.Fatalf("shutdown time hid the earlier operation timeout: %+v %v", r, err)
+	}
+}
+
+func TestCrawlerCompletionLogsFailureError(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		body      string
+		wantErr   string
+		wantIssue string
+	}{
+		{
+			name:    "source_error",
+			body:    "c=read();send(c,'error',scope='source',code='auth_required',message='源站触发 Cloudflare 访问验证拦截（HTTP 403）',retryable=False)\nstop()\n",
+			wantErr: "Cloudflare 访问验证拦截",
+		},
+		{
+			name: "item_error",
+			body: `c=read();send(c,'page',items=[dict(discovery_key='one',source_id='one',locator={})],next_cursor=None)
+c=read();send(c,'error',scope='item',code='not_found',message='video removed',retryable=False)
+stop()
+`,
+			wantErr:   "1 crawler items failed",
+			wantIssue: "video removed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newRuntimeTestCrawler(t, tc.body, ProtocolV3, nil)
+			var logs bytes.Buffer
+			rt, err := applog.OpenRuntime(applog.RuntimeConfig{
+				ConsoleWriter: &logs,
+				ConsoleFormat: applog.ConsoleFormatJSON,
+				Level:         applog.LevelInfo,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			previous := slog.Default()
+			slog.SetDefault(rt.Logger())
+			t.Cleanup(func() { slog.SetDefault(previous) })
+
+			r, err := c.RunOnce(context.Background(), 1)
+			if err == nil || r.State != "failed" {
+				t.Fatalf("expected failure, got %+v %v", r, err)
+			}
+			var found *applog.Record
+			for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+				if line == "" {
+					continue
+				}
+				var rec applog.Record
+				if err := json.Unmarshal([]byte(line), &rec); err != nil {
+					t.Fatalf("invalid log JSON %q: %v", line, err)
+				}
+				if rec.Component == applog.ComponentCrawler && rec.Stage == "complete" {
+					cp := rec
+					found = &cp
+				}
+			}
+			if found == nil {
+				t.Fatalf("missing completion log: %s", logs.String())
+			}
+			if found.Level != applog.LevelError || found.DriveID != r.DriveID || found.TaskID != r.TaskID || !strings.Contains(found.Error, tc.wantErr) {
+				t.Fatalf("unexpected completion log: %+v", found)
+			}
+			if tc.wantIssue != "" && found.Attrs["firstIssue"] != tc.wantIssue {
+				t.Fatalf("firstIssue = %v, want %q", found.Attrs["firstIssue"], tc.wantIssue)
+			}
+		})
 	}
 }

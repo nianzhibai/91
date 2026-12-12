@@ -613,6 +613,13 @@ func (r *Runner) runPipeline(ctx context.Context) {
 	if len(crawlerIDs) == 0 {
 		applog.Info(ctx, "Crawler phase skipped: no crawler configured", "component", applog.ComponentNightly, "stage", "phase 2")
 	} else {
+		crawlDrive := func(driveID string) {
+			applog.Info(ctx, "Crawling drive", "component", applog.ComponentNightly, "stage", "phase 2", "driveId", driveID)
+			if err := r.cfg.RunCrawlerCrawl(ctx, driveID); err != nil {
+				applog.Error(ctx, "Crawling drive failed", err, "component", applog.ComponentNightly, "stage", "phase 2", "driveId", driveID)
+				r.recordIssue("crawl", fmt.Errorf("crawler %s: %w", driveID, err))
+			}
+		}
 		concurrency := max(r.cfg.CrawlerConcurrency, 1)
 		if concurrency == 1 || len(crawlerIDs) == 1 {
 			applog.Info(ctx, "Crawling crawler drives", "component", applog.ComponentNightly, "stage", "phase 2", "count", len(crawlerIDs))
@@ -621,10 +628,7 @@ func (r *Runner) runPipeline(ctx context.Context) {
 					applog.Warn(ctx, "Crawler phase aborted", ctx.Err(), "component", applog.ComponentNightly, "stage", "phase 2")
 					return
 				}
-				applog.Info(ctx, "Crawling drive", "component", applog.ComponentNightly, "stage", "phase 2", "driveId", id)
-				if err := r.cfg.RunCrawlerCrawl(ctx, id); err != nil {
-					r.recordIssue("crawl", fmt.Errorf("crawler %s: %w", id, err))
-				}
+				crawlDrive(id)
 			}
 		} else {
 			applog.Info(ctx, "Crawling crawler drives concurrently", "component", applog.ComponentNightly, "stage", "phase 2", "count", len(crawlerIDs), "concurrency", concurrency)
@@ -654,10 +658,7 @@ func (r *Runner) runPipeline(ctx context.Context) {
 					if ctx.Err() != nil {
 						return
 					}
-					applog.Info(ctx, "Crawling drive", "component", applog.ComponentNightly, "stage", "phase 2", "driveId", driveID)
-					if err := r.cfg.RunCrawlerCrawl(ctx, driveID); err != nil {
-						r.recordIssue("crawl", fmt.Errorf("crawler %s: %w", driveID, err))
-					}
+					crawlDrive(driveID)
 				}(id)
 			}
 			wg.Wait()
