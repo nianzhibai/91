@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nianzhibai/91/backend/internal/drives"
 	"github.com/nianzhibai/91/backend/internal/scopedproxy"
 )
 
@@ -95,6 +96,15 @@ func (d *Driver) Upload(ctx context.Context, parentID, name string, r io.Reader,
 		return "", err
 	}
 	return result.FileID, nil
+}
+
+// UploadHash implements drives.HashUploader.
+func (d *Driver) UploadHash(ctx context.Context, parentID, name string, r io.Reader, size int64) (drives.UploadResult, error) {
+	res, err := d.UploadAndReportHash(ctx, parentID, name, r, size)
+	if err != nil {
+		return drives.UploadResult{}, err
+	}
+	return drives.UploadResult{FileID: res.FileID, Hash: res.Hash, Size: res.Size}, nil
 }
 
 // UploadAndReportHash implements Quark's cookie-account upload protocol:

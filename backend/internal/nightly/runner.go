@@ -99,6 +99,10 @@ type Config struct {
 	// as manual execution and returns its final error.
 	RunCrawlerCrawl func(ctx context.Context, driveID string) error
 
+	// CrawlerConcurrency bounds how many crawlers run in parallel during Phase 2.
+	// Values <= 1 run sequentially (default for standalone callers/tests).
+	CrawlerConcurrency int
+
 	// WaitGenerationIdle blocks until every drive has generated the resources
 	// due in the catalog. It must honor ctx cancellation.
 	WaitGenerationIdle func(ctx context.Context) error
@@ -609,15 +613,57 @@ func (r *Runner) runPipeline(ctx context.Context) {
 	if len(crawlerIDs) == 0 {
 		applog.Info(ctx, "Crawler phase skipped: no crawler configured", "component", applog.ComponentNightly, "stage", "phase 2")
 	} else {
-		applog.Info(ctx, "Crawling crawler drives", "component", applog.ComponentNightly, "stage", "phase 2", "count", len(crawlerIDs))
-		for _, id := range crawlerIDs {
+		concurrency := max(r.cfg.CrawlerConcurrency, 1)
+		if concurrency == 1 || len(crawlerIDs) == 1 {
+			applog.Info(ctx, "Crawling crawler drives", "component", applog.ComponentNightly, "stage", "phase 2", "count", len(crawlerIDs))
+			for _, id := range crawlerIDs {
+				if ctx.Err() != nil {
+					applog.Warn(ctx, "Crawler phase aborted", ctx.Err(), "component", applog.ComponentNightly, "stage", "phase 2")
+					return
+				}
+				applog.Info(ctx, "Crawling drive", "component", applog.ComponentNightly, "stage", "phase 2", "driveId", id)
+				if err := r.cfg.RunCrawlerCrawl(ctx, id); err != nil {
+					r.recordIssue("crawl", fmt.Errorf("crawler %s: %w", id, err))
+				}
+			}
+		} else {
+			applog.Info(ctx, "Crawling crawler drives concurrently", "component", applog.ComponentNightly, "stage", "phase 2", "count", len(crawlerIDs), "concurrency", concurrency)
+			sem := make(chan struct{}, concurrency)
+			var wg sync.WaitGroup
+			for _, id := range crawlerIDs {
+				if ctx.Err() != nil {
+					break
+				}
+				acquired := false
+				select {
+				case sem <- struct{}{}:
+					acquired = true
+				case <-ctx.Done():
+				}
+				if !acquired {
+					break
+				}
+				if ctx.Err() != nil {
+					<-sem
+					break
+				}
+				wg.Add(1)
+				go func(driveID string) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					if ctx.Err() != nil {
+						return
+					}
+					applog.Info(ctx, "Crawling drive", "component", applog.ComponentNightly, "stage", "phase 2", "driveId", driveID)
+					if err := r.cfg.RunCrawlerCrawl(ctx, driveID); err != nil {
+						r.recordIssue("crawl", fmt.Errorf("crawler %s: %w", driveID, err))
+					}
+				}(id)
+			}
+			wg.Wait()
 			if ctx.Err() != nil {
 				applog.Warn(ctx, "Crawler phase aborted", ctx.Err(), "component", applog.ComponentNightly, "stage", "phase 2")
 				return
-			}
-			applog.Info(ctx, "Crawling drive", "component", applog.ComponentNightly, "stage", "phase 2", "driveId", id)
-			if err := r.cfg.RunCrawlerCrawl(ctx, id); err != nil {
-				r.recordIssue("crawl", fmt.Errorf("crawler %s: %w", id, err))
 			}
 		}
 	}

@@ -15,7 +15,6 @@ import (
 	"github.com/nianzhibai/91/backend/internal/catalog"
 	"github.com/nianzhibai/91/backend/internal/dedupe"
 	"github.com/nianzhibai/91/backend/internal/drives"
-	"github.com/nianzhibai/91/backend/internal/drives/pikpak"
 	"github.com/nianzhibai/91/backend/internal/drives/scriptcrawler"
 	"github.com/nianzhibai/91/backend/internal/persistence"
 	"github.com/nianzhibai/91/backend/internal/readretry"
@@ -46,7 +45,7 @@ func (m *Migrator) run(ctx context.Context, driveIDs []string) error {
 	for _, id := range driveIDs {
 		result, err := m.acceptDrive(ctx, id)
 		if err == nil {
-			err = m.runDrive(ctx, id, stoppedTargets, result)
+			err = m.runDrive(ctx, id, nil, stoppedTargets, result)
 		}
 		if err != nil {
 			failures = append(failures, err)
@@ -65,7 +64,7 @@ func (m *Migrator) run(ctx context.Context, driveIDs []string) error {
 // runDrive owns the outcome of a sweep, including failures before the first
 // upload. Persist it before publishing idle and releasing task admission,
 // even after cancellation.
-func (m *Migrator) runDrive(ctx context.Context, driveID string, stoppedTargets map[string]error, result uploadjob.Result) (runErr error) {
+func (m *Migrator) runDrive(ctx context.Context, driveID string, snapshot *catalog.Drive, stoppedTargets map[string]error, result uploadjob.Result) (runErr error) {
 	ctx = applog.WithFields(ctx, applog.Fields{TaskID: result.TaskID, DriveID: driveID, Component: applog.ComponentCrawler, Stage: "upload"})
 	result.State = "running"
 	result.StartedAt = time.Now()
@@ -108,14 +107,7 @@ func (m *Migrator) runDrive(ctx context.Context, driveID string, stoppedTargets 
 		if runErr != nil {
 			result.Message = applog.Redact(runErr.Error())
 		}
-		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		saveErr := persistence.RLockContext(saveCtx)
-		if saveErr == nil {
-			saveErr = m.cfg.Catalog.SaveCrawlerUploadResult(saveCtx, result)
-			persistence.RUnlock()
-		}
-		if saveErr != nil {
+		if saveErr := m.saveTerminalResult(ctx, result); saveErr != nil {
 			applog.Error(ctx, "保存上传结果失败", saveErr, "stage", "save_result")
 			runErr = errors.Join(runErr, saveErr)
 		}
@@ -144,7 +136,7 @@ func (m *Migrator) runDrive(ctx context.Context, driveID string, stoppedTargets 
 		return err
 	}
 	result.CandidateCount = count
-	plan, err := m.migrationPlan(ctx, driveID)
+	plan, err := m.migrationPlan(ctx, driveID, snapshot)
 	if err != nil {
 		return err
 	}
@@ -182,6 +174,7 @@ func (m *Migrator) migrateCandidates(ctx context.Context, plan migrationPlan, be
 	}
 	progress("")
 	after, parent := "", ""
+	uploadedInRun := make(map[string]string)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -244,7 +237,7 @@ func (m *Migrator) migrateCandidates(ctx context.Context, plan migrationPlan, be
 				}
 			}
 			applog.Info(itemCtx, "开始上传视频到 "+plan.targetDriveID, "stage", "upload")
-			reused, err := m.uploadWithReconciliation(itemCtx, v, plan, parent)
+			reused, err := m.uploadWithReconciliation(itemCtx, v, plan, parent, uploadedInRun)
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -253,7 +246,7 @@ func (m *Migrator) migrateCandidates(ctx context.Context, plan migrationPlan, be
 				if _, limited := drives.RateLimitRetryAfter(err); limited {
 					return err
 				}
-				if pikpak.IsCaptchaError(err) {
+				if drives.IsCaptchaError(err) {
 					m.setCooldown(plan.targetDriveID, m.cfg.CaptchaCooldown)
 					return err
 				}
@@ -351,8 +344,8 @@ func (m *Migrator) assetBlockReason(ctx context.Context, v *catalog.Video) (*upl
 	return issue("preview_pending", "等待预览视频生成"), nil
 }
 
-func (m *Migrator) uploadWithReconciliation(ctx context.Context, v *catalog.Video, plan migrationPlan, parent string) (bool, error) {
-	reused, err := m.migrateOne(ctx, v, plan, parent)
+func (m *Migrator) uploadWithReconciliation(ctx context.Context, v *catalog.Video, plan migrationPlan, parent string, uploadedInRun map[string]string) (bool, error) {
+	reused, err := m.migrateOne(ctx, v, plan, parent, uploadedInRun)
 	if _, limited := drives.RateLimitRetryAfter(err); limited {
 		return reused, err
 	}
@@ -371,7 +364,7 @@ func (m *Migrator) uploadWithReconciliation(ctx context.Context, v *catalog.Vide
 	if err := readretry.Wait(ctx, time.Second); err != nil {
 		return false, err
 	}
-	return m.migrateOne(ctx, v, plan, parent)
+	return m.migrateOne(ctx, v, plan, parent, uploadedInRun)
 }
 
 // acceptDrive persists queued before an asynchronous caller reports acceptance.
@@ -385,4 +378,33 @@ func (m *Migrator) acceptDrive(ctx context.Context, driveID string) (uploadjob.R
 	}
 	defer persistence.RUnlock()
 	return result, m.cfg.Catalog.SaveCrawlerUploadResult(ctx, result)
+}
+
+// saveTerminalResult retries transient SQLite/persistence contention with
+// bounded backoff while exiting immediately on permanent catalog errors.
+func (m *Migrator) saveTerminalResult(ctx context.Context, result uploadjob.Result) error {
+	baseCtx := context.WithoutCancel(ctx)
+	delay := 100 * time.Millisecond
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		if attempt > 0 {
+			time.Sleep(delay)
+			delay = min(delay*2, 2*time.Second)
+		}
+		saveCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
+		err := persistence.RLockContext(saveCtx)
+		if err == nil {
+			err = m.cfg.Catalog.SaveCrawlerUploadResult(saveCtx, result)
+			persistence.RUnlock()
+		}
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, sql.ErrConnDone) {
+			return err
+		}
+	}
+	return lastErr
 }

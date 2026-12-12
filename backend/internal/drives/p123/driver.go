@@ -275,6 +275,15 @@ type UploadResult struct {
 	Size   int64
 }
 
+// UploadHash implements drives.HashUploader.
+func (d *Driver) UploadHash(ctx context.Context, parentID, name string, r io.Reader, size int64) (drives.UploadResult, error) {
+	res, err := d.UploadAndReportHash(ctx, parentID, name, r, size)
+	if err != nil {
+		return drives.UploadResult{}, err
+	}
+	return drives.UploadResult{FileID: res.FileID, Hash: res.Hash, Size: res.Size}, nil
+}
+
 // UploadAndReportHash 把 r 上传到 parentID 目录下的指定文件名，返回新文件元数据。
 //
 // 123网盘 Web 上传协议需要先计算文件 MD5 作为 etag 申请 upload_request。
@@ -296,14 +305,11 @@ func (d *Driver) UploadAndReportHash(ctx context.Context, parentID, name string,
 		parentID = d.rootID
 	}
 
-	tmp, md5Hex, actualSize, err := bufferAndHashMD5(d.uploadTempDir, r, size)
+	src, cleanup, md5Hex, actualSize, err := prepareUploadSourceMD5(d.uploadTempDir, r, size)
 	if err != nil {
 		return UploadResult{}, err
 	}
-	defer func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmp.Name())
-	}()
+	defer cleanup()
 
 	body := map[string]any{
 		"driveId":      0,
@@ -342,7 +348,7 @@ func (d *Driver) UploadAndReportHash(ctx context.Context, parentID, name string,
 		return result, nil
 	}
 
-	if err := d.uploadToPresignedURLs(ctx, &resp, tmp, actualSize); err != nil {
+	if err := d.uploadToPresignedURLs(ctx, &resp, src, actualSize); err != nil {
 		return UploadResult{}, err
 	}
 	if err := d.completeUpload(ctx, &resp, actualSize); err != nil {
@@ -359,7 +365,7 @@ func (d *Driver) UploadAndReportHash(ctx context.Context, parentID, name string,
 	return result, nil
 }
 
-func (d *Driver) uploadToPresignedURLs(ctx context.Context, up *uploadResp, tmp *os.File, size int64) error {
+func (d *Driver) uploadToPresignedURLs(ctx context.Context, up *uploadResp, src io.ReaderAt, size int64) error {
 	if strings.TrimSpace(up.Data.Bucket) == "" || strings.TrimSpace(up.Data.Key) == "" || strings.TrimSpace(up.Data.UploadID) == "" {
 		return errors.New("123pan upload: incomplete upload session")
 	}
@@ -386,7 +392,7 @@ func (d *Driver) uploadToPresignedURLs(ctx context.Context, up *uploadResp, tmp 
 			if uploadURL == "" {
 				return fmt.Errorf("123pan upload: empty presigned url for part %d", part)
 			}
-			if err := d.putUploadPart(ctx, uploadURL, tmp, offset, partSize); err != nil {
+			if err := d.putUploadPart(ctx, uploadURL, src, offset, partSize); err != nil {
 				if !isForbiddenUploadPart(err) {
 					return err
 				}
@@ -398,7 +404,7 @@ func (d *Driver) uploadToPresignedURLs(ctx context.Context, up *uploadResp, tmp 
 				if uploadURL == "" {
 					return fmt.Errorf("123pan upload: empty refreshed presigned url for part %d", part)
 				}
-				if retryErr := d.putUploadPart(ctx, uploadURL, tmp, offset, partSize); retryErr != nil {
+				if retryErr := d.putUploadPart(ctx, uploadURL, src, offset, partSize); retryErr != nil {
 					return retryErr
 				}
 			}
@@ -438,8 +444,8 @@ func isForbiddenUploadPart(err error) bool {
 	return errors.As(err, &forbidden)
 }
 
-func (d *Driver) putUploadPart(ctx context.Context, uploadURL string, tmp *os.File, offset, size int64) error {
-	reader := io.NewSectionReader(tmp, offset, size)
+func (d *Driver) putUploadPart(ctx context.Context, uploadURL string, src io.ReaderAt, offset, size int64) error {
+	reader := io.NewSectionReader(src, offset, size)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, reader)
 	if err != nil {
 		return err
@@ -1073,6 +1079,32 @@ func splitPath(p string) []string {
 		return nil
 	}
 	return strings.Split(p, "/")
+}
+
+// prepareUploadSourceMD5 reuses a seekable io.ReaderAt directly without
+// duplicating the payload into a temporary file, falling back to temp spooling
+// for streaming readers.
+func prepareUploadSourceMD5(tempDir string, r io.Reader, declaredSize int64) (io.ReaderAt, func(), string, int64, error) {
+	if ra, ok := r.(io.ReaderAt); ok && declaredSize >= 0 {
+		h := md5.New()
+		written, err := io.Copy(h, io.NewSectionReader(ra, 0, declaredSize+1))
+		if err != nil {
+			return nil, nil, "", 0, fmt.Errorf("123pan upload: hash body: %w", err)
+		}
+		if written != declaredSize {
+			return nil, nil, "", 0, fmt.Errorf("123pan upload: size mismatch: declared %d, copied %d", declaredSize, written)
+		}
+		return ra, func() {}, strings.ToLower(hex.EncodeToString(h.Sum(nil))), written, nil
+	}
+	tmp, md5Hex, actualSize, err := bufferAndHashMD5(tempDir, r, declaredSize)
+	if err != nil {
+		return nil, nil, "", 0, err
+	}
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+	}
+	return tmp, cleanup, md5Hex, actualSize, nil
 }
 
 func bufferAndHashMD5(tempDir string, r io.Reader, declaredSize int64) (*os.File, string, int64, error) {

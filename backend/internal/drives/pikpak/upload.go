@@ -17,6 +17,7 @@ import (
 	"github.com/go-resty/resty/v2"
 
 	"github.com/nianzhibai/91/backend/internal/applog"
+	"github.com/nianzhibai/91/backend/internal/drives"
 	"github.com/nianzhibai/91/backend/internal/scopedproxy"
 )
 
@@ -107,6 +108,15 @@ func (d *Driver) Upload(ctx context.Context, parentID, name string, r io.Reader,
 
 // UploadAndReportHash 上传并返回 file ID + GCID + 实际字节数。
 //
+// UploadHash implements drives.HashUploader.
+func (d *Driver) UploadHash(ctx context.Context, parentID, name string, r io.Reader, size int64) (drives.UploadResult, error) {
+	res, err := d.UploadAndReportHash(ctx, parentID, name, r, size)
+	if err != nil {
+		return drives.UploadResult{}, err
+	}
+	return drives.UploadResult{FileID: res.FileID, Hash: res.Hash, Size: res.Size}, nil
+}
+
 // 用于 crawler upload worker：上传完后直接把 hash 写回 catalog
 // 的 content_hash 字段，避免再读一次本地文件做 hash。
 //

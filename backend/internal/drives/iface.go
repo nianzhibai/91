@@ -156,12 +156,44 @@ type HLSRelay struct {
 	Authorize    func(*http.Request) `json:"-"`
 }
 
+// UploadResult is the normalized outcome reported by HashUploader.
+type UploadResult struct {
+	FileID string
+	Hash   string
+	Size   int64
+}
+
 // Uploader is the optional write capability of a drive. Callers that produce
 // remote files must assert it before starting work instead of discovering an
 // unsupported operation only after preparing a potentially large upload.
 type Uploader interface {
 	Upload(ctx context.Context, parentID, name string, r io.Reader, size int64) (string, error)
 	EnsureDir(ctx context.Context, pathFromRoot string) (string, error)
+}
+
+// HashUploader is an optional richer upload capability implemented by drives
+// whose upload protocol reports a provider content hash (GCID, MD5, SHA1, etc.).
+type HashUploader interface {
+	Uploader
+	UploadHash(ctx context.Context, parentID, name string, r io.Reader, size int64) (UploadResult, error)
+}
+
+// CaptchaError is optionally implemented by provider errors triggered by an
+// interactive captcha challenge, letting upper layers apply cooldowns without
+// importing concrete drive packages.
+type CaptchaError interface {
+	error
+	IsCaptchaError() bool
+}
+
+// IsCaptchaError reports whether err (or any wrapped error in its chain)
+// represents a provider captcha challenge error.
+func IsCaptchaError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ce CaptchaError
+	return errors.As(err, &ce) && ce != nil && ce.IsCaptchaError()
 }
 
 // Remover is an optional drive capability. It mirrors OpenList's optional

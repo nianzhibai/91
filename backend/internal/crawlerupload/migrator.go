@@ -28,43 +28,22 @@ import (
 	"github.com/nianzhibai/91/backend/internal/applog"
 	"github.com/nianzhibai/91/backend/internal/catalog"
 	"github.com/nianzhibai/91/backend/internal/drives"
-	"github.com/nianzhibai/91/backend/internal/drives/googledrive"
-	"github.com/nianzhibai/91/backend/internal/drives/guangyapan"
-	"github.com/nianzhibai/91/backend/internal/drives/onedrive"
-	"github.com/nianzhibai/91/backend/internal/drives/p115"
-	"github.com/nianzhibai/91/backend/internal/drives/p123"
-	"github.com/nianzhibai/91/backend/internal/drives/pikpak"
-	"github.com/nianzhibai/91/backend/internal/drives/quark"
 	"github.com/nianzhibai/91/backend/internal/drives/scriptcrawler"
-	"github.com/nianzhibai/91/backend/internal/drives/webdav"
-	"github.com/nianzhibai/91/backend/internal/drives/wopan"
-	"github.com/nianzhibai/91/backend/internal/drives/yun139"
 	"github.com/nianzhibai/91/backend/internal/mediaasset"
 	"github.com/nianzhibai/91/backend/internal/persistence"
 	"github.com/nianzhibai/91/backend/internal/videoname"
 )
 
-// uploadTarget 是 migrator 调用目标 drive 的最小接口。任何一种"接收爬虫上传"的
-// 网盘都要实现它；当前 PikPak、115、123、OneDrive、Google Drive、联通网盘、光鸭网盘和 WebDAV 各自通过适配器满足。
-//
-// 这一层抽象把"迁移调用方"和"具体盘的 SDK 协议"解耦：
-//   - PikPak 走 GCID + OSS PutObject（pikpak.UploadResult）
-//   - 115   走 SHA1   + 秒传 / OSS / 分片（p115.UploadResult）
-//   - 123   走 MD5    + 秒传 / S3 预签名分片（p123.UploadResult）
-//   - OneDrive 走 SHA1 + 小文件 PUT / 大文件 upload session
-//   - Google Drive 走 MD5 + resumable upload session
-//   - 联通网盘 走 SDK Upload2C，当前上游不返回内容 hash
-//   - 光鸭网盘 走 OSS 分片上传，当前上游不返回内容 hash
-//   - WebDAV 走标准 MKCOL + PUT，协议不提供稳定内容 hash
-//
-// 各家返回值都被归一成本地的 UploadResult，并在 catalog 改写阶段统一处理。
+var thumbExts = []string{".jpg", ".jpeg", ".png", ".webp", ".gif"}
+
+// uploadTarget 是 migrator 调用目标 drive 的最小接口。任何实现 drives.Uploader
+// 或 drives.HashUploader 的网盘都通过统一的 driveUploadTarget 适配，无需按盘写样板适配器。
 type uploadTarget interface {
 	ID() string
 	Kind() string
 	RootID() string
 	EnsureDir(ctx context.Context, pathFromRoot string) (string, error)
 	UploadAndReportHash(ctx context.Context, parentID, name string, r io.Reader, size int64) (UploadResult, error)
-	Rename(ctx context.Context, fileID, newName string) error
 }
 
 // existingUploadFinder reconciles the deterministic destination name before a
@@ -89,7 +68,7 @@ type LocalSource interface {
 // UploadResult 是 uploadTarget.UploadAndReportHash 的归一返回。
 //
 // FileID  目标盘上的新文件 ID；
-// Hash    GCID（PikPak）、MD5 HEX（123 / Google Drive）或 SHA1 HEX（115 / OneDrive），写入 catalog.content_hash 用于跨盘去重；联通网盘和光鸭网盘暂为空；
+// Hash    GCID（PikPak）、MD5 HEX（123 / Google Drive）或 SHA1 HEX（115 / OneDrive），写入 catalog.content_hash 用于跨盘去重；
 // Size    实际上传字节数。
 type UploadResult struct {
 	FileID string
@@ -117,269 +96,93 @@ type migrationPlan struct {
 	uploadProxyURL string
 }
 
-// pikpakAdapter / p115Adapter / p123Adapter / onedriveAdapter / googledriveAdapter / webdavAdapter / wopanAdapter / guangyapanAdapter 把具体 driver 包装成 uploadTarget。
-//
-// 之所以不让 driver 直接实现 uploadTarget：
-//
-//  1. 各 driver 的 UploadAndReportXxx 返回的是各自包内的 UploadResult 类型，
-//     直接共用同名同签名方法会引入循环依赖；
-//  2. driver 包不应该感知 crawlerupload 这一层业务定义。
-type pikpakAdapter struct {
-	d *pikpak.Driver
+// driveUploadTarget wraps any drives.Drive implementing drives.Uploader (and
+// optionally drives.HashUploader) into an uploadTarget with synchronized
+// destination directory reconciliation caching.
+type driveUploadTarget struct {
+	d            drives.Drive
+	uploader     drives.Uploader
+	hashUploader drives.HashUploader
 	existingUploadCache
 }
 
-func (a *pikpakAdapter) ID() string     { return a.d.ID() }
-func (a *pikpakAdapter) Kind() string   { return a.d.Kind() }
-func (a *pikpakAdapter) RootID() string { return a.d.RootID() }
-func (a *pikpakAdapter) EnsureDir(ctx context.Context, pathFromRoot string) (string, error) {
-	return a.d.EnsureDir(ctx, pathFromRoot)
+func (a *driveUploadTarget) ID() string     { return a.d.ID() }
+func (a *driveUploadTarget) Kind() string   { return a.d.Kind() }
+func (a *driveUploadTarget) RootID() string { return a.d.RootID() }
+
+func (a *driveUploadTarget) EnsureDir(ctx context.Context, pathFromRoot string) (string, error) {
+	return a.uploader.EnsureDir(ctx, pathFromRoot)
 }
-func (a *pikpakAdapter) UploadAndReportHash(ctx context.Context, parentID, name string, r io.Reader, size int64) (UploadResult, error) {
-	res, err := a.d.UploadAndReportHash(ctx, parentID, name, r, size)
-	if err != nil {
-		return UploadResult{}, err
+
+func (a *driveUploadTarget) UploadAndReportHash(ctx context.Context, parentID, name string, r io.Reader, size int64) (UploadResult, error) {
+	var out UploadResult
+	if a.hashUploader != nil {
+		res, err := a.hashUploader.UploadHash(ctx, parentID, name, r, size)
+		if err != nil {
+			return UploadResult{}, err
+		}
+		out = UploadResult{FileID: res.FileID, Hash: res.Hash, Size: res.Size}
+	} else {
+		fileID, err := a.uploader.Upload(ctx, parentID, name, r, size)
+		if err != nil {
+			return UploadResult{}, err
+		}
+		out = UploadResult{FileID: fileID, Size: size}
 	}
-	return UploadResult{FileID: res.FileID, Hash: res.Hash, Size: res.Size}, nil
-}
-func (a *pikpakAdapter) Rename(ctx context.Context, fileID, newName string) error {
-	return a.d.Rename(ctx, fileID, newName)
+	return out, nil
 }
 
-type p115Adapter struct {
-	d *p115.Driver
-	existingUploadCache
-}
-
-func (a *p115Adapter) ID() string     { return a.d.ID() }
-func (a *p115Adapter) Kind() string   { return a.d.Kind() }
-func (a *p115Adapter) RootID() string { return a.d.RootID() }
-func (a *p115Adapter) EnsureDir(ctx context.Context, pathFromRoot string) (string, error) {
-	return a.d.EnsureDir(ctx, pathFromRoot)
-}
-func (a *p115Adapter) UploadAndReportHash(ctx context.Context, parentID, name string, r io.Reader, size int64) (UploadResult, error) {
-	res, err := a.d.UploadAndReportSha1(ctx, parentID, name, r, size)
-	if err != nil {
-		return UploadResult{}, err
-	}
-	return UploadResult{FileID: res.FileID, Hash: res.Sha1, Size: res.Size}, nil
-}
-func (a *p115Adapter) Rename(ctx context.Context, fileID, newName string) error {
-	return a.d.Rename(ctx, fileID, newName)
-}
-
-type p123Adapter struct {
-	d *p123.Driver
-	existingUploadCache
-}
-
-func (a *p123Adapter) ID() string     { return a.d.ID() }
-func (a *p123Adapter) Kind() string   { return a.d.Kind() }
-func (a *p123Adapter) RootID() string { return a.d.RootID() }
-func (a *p123Adapter) EnsureDir(ctx context.Context, pathFromRoot string) (string, error) {
-	return a.d.EnsureDir(ctx, pathFromRoot)
-}
-func (a *p123Adapter) UploadAndReportHash(ctx context.Context, parentID, name string, r io.Reader, size int64) (UploadResult, error) {
-	res, err := a.d.UploadAndReportHash(ctx, parentID, name, r, size)
-	if err != nil {
-		return UploadResult{}, err
-	}
-	return UploadResult{FileID: res.FileID, Hash: res.Hash, Size: res.Size}, nil
-}
-func (a *p123Adapter) Rename(ctx context.Context, fileID, newName string) error {
-	return a.d.Rename(ctx, fileID, newName)
-}
-
-type onedriveAdapter struct {
-	d *onedrive.Driver
-	existingUploadCache
-}
-
-func (a *onedriveAdapter) ID() string     { return a.d.ID() }
-func (a *onedriveAdapter) Kind() string   { return a.d.Kind() }
-func (a *onedriveAdapter) RootID() string { return a.d.RootID() }
-func (a *onedriveAdapter) EnsureDir(ctx context.Context, pathFromRoot string) (string, error) {
-	return a.d.EnsureDir(ctx, pathFromRoot)
-}
-func (a *onedriveAdapter) UploadAndReportHash(ctx context.Context, parentID, name string, r io.Reader, size int64) (UploadResult, error) {
-	res, err := a.d.UploadAndReportHash(ctx, parentID, name, r, size)
-	if err != nil {
-		return UploadResult{}, err
-	}
-	return UploadResult{FileID: res.FileID, Hash: res.Hash, Size: res.Size}, nil
-}
-func (a *onedriveAdapter) Rename(ctx context.Context, fileID, newName string) error {
-	return a.d.Rename(ctx, fileID, newName)
-}
-
-type googledriveAdapter struct {
-	d *googledrive.Driver
-	existingUploadCache
-}
-
-func (a *googledriveAdapter) ID() string     { return a.d.ID() }
-func (a *googledriveAdapter) Kind() string   { return a.d.Kind() }
-func (a *googledriveAdapter) RootID() string { return a.d.RootID() }
-func (a *googledriveAdapter) EnsureDir(ctx context.Context, pathFromRoot string) (string, error) {
-	return a.d.EnsureDir(ctx, pathFromRoot)
-}
-func (a *googledriveAdapter) UploadAndReportHash(ctx context.Context, parentID, name string, r io.Reader, size int64) (UploadResult, error) {
-	res, err := a.d.UploadAndReportHash(ctx, parentID, name, r, size)
-	if err != nil {
-		return UploadResult{}, err
-	}
-	return UploadResult{FileID: res.FileID, Hash: res.Hash, Size: res.Size}, nil
-}
-func (a *googledriveAdapter) Rename(ctx context.Context, fileID, newName string) error {
-	return a.d.Rename(ctx, fileID, newName)
-}
-
-type wopanAdapter struct {
-	d *wopan.Driver
-	existingUploadCache
-}
-
-func (a *wopanAdapter) ID() string     { return a.d.ID() }
-func (a *wopanAdapter) Kind() string   { return a.d.Kind() }
-func (a *wopanAdapter) RootID() string { return a.d.RootID() }
-func (a *wopanAdapter) EnsureDir(ctx context.Context, pathFromRoot string) (string, error) {
-	return a.d.EnsureDir(ctx, pathFromRoot)
-}
-func (a *wopanAdapter) UploadAndReportHash(ctx context.Context, parentID, name string, r io.Reader, size int64) (UploadResult, error) {
-	fileID, err := a.d.Upload(ctx, parentID, name, r, size)
-	if err != nil {
-		return UploadResult{}, err
-	}
-	return UploadResult{FileID: fileID, Size: size}, nil
-}
-func (a *wopanAdapter) Rename(ctx context.Context, fileID, newName string) error {
-	return a.d.Rename(ctx, fileID, newName)
-}
-
-type yun139Adapter struct {
-	d *yun139.Driver
-	existingUploadCache
-}
-
-func (a *yun139Adapter) ID() string     { return a.d.ID() }
-func (a *yun139Adapter) Kind() string   { return a.d.Kind() }
-func (a *yun139Adapter) RootID() string { return a.d.RootID() }
-func (a *yun139Adapter) EnsureDir(ctx context.Context, pathFromRoot string) (string, error) {
-	return a.d.EnsureDir(ctx, pathFromRoot)
-}
-func (a *yun139Adapter) UploadAndReportHash(ctx context.Context, parentID, name string, r io.Reader, size int64) (UploadResult, error) {
-	fileID, err := a.d.Upload(ctx, parentID, name, r, size)
-	if err != nil {
-		return UploadResult{}, err
-	}
-	return UploadResult{FileID: fileID, Size: size}, nil
-}
-func (a *yun139Adapter) Rename(ctx context.Context, fileID, name string) error {
-	return a.d.Rename(ctx, fileID, name)
-}
-func (a *yun139Adapter) FindExisting(ctx context.Context, parentID, name string, size int64) (*UploadResult, error) {
+func (a *driveUploadTarget) FindExisting(ctx context.Context, parentID, name string, size int64) (*UploadResult, error) {
 	return findExistingDriveUpload(ctx, a.d, &a.existingUploadCache, parentID, name, size)
 }
 
-type guangyapanAdapter struct {
-	d *guangyapan.Driver
-	existingUploadCache
-}
-
-func (a *guangyapanAdapter) ID() string     { return a.d.ID() }
-func (a *guangyapanAdapter) Kind() string   { return a.d.Kind() }
-func (a *guangyapanAdapter) RootID() string { return a.d.RootID() }
-func (a *guangyapanAdapter) EnsureDir(ctx context.Context, pathFromRoot string) (string, error) {
-	return a.d.EnsureDir(ctx, pathFromRoot)
-}
-func (a *guangyapanAdapter) UploadAndReportHash(ctx context.Context, parentID, name string, r io.Reader, size int64) (UploadResult, error) {
-	fileID, err := a.d.Upload(ctx, parentID, name, r, size)
-	if err != nil {
-		return UploadResult{}, err
-	}
-	return UploadResult{FileID: fileID, Size: size}, nil
-}
-func (a *guangyapanAdapter) Rename(ctx context.Context, fileID, newName string) error {
-	return a.d.Rename(ctx, fileID, newName)
-}
-
-type webdavAdapter struct {
-	d *webdav.Driver
-	existingUploadCache
-}
-
-func (a *webdavAdapter) ID() string     { return a.d.ID() }
-func (a *webdavAdapter) Kind() string   { return a.d.Kind() }
-func (a *webdavAdapter) RootID() string { return a.d.RootID() }
-func (a *webdavAdapter) EnsureDir(ctx context.Context, pathFromRoot string) (string, error) {
-	return a.d.EnsureDir(ctx, pathFromRoot)
-}
-func (a *webdavAdapter) UploadAndReportHash(ctx context.Context, parentID, name string, r io.Reader, size int64) (UploadResult, error) {
-	fileID, err := a.d.Upload(ctx, parentID, name, r, size)
-	if err != nil {
-		return UploadResult{}, err
-	}
-	return UploadResult{FileID: fileID, Size: size}, nil
-}
-func (a *webdavAdapter) Rename(ctx context.Context, fileID, newName string) error {
-	return a.d.Rename(ctx, fileID, newName)
-}
-
-type quarkAdapter struct {
-	d *quark.Driver
-	existingUploadCache
-}
-
-func (a *quarkAdapter) ID() string     { return a.d.ID() }
-func (a *quarkAdapter) Kind() string   { return a.d.Kind() }
-func (a *quarkAdapter) RootID() string { return a.d.RootID() }
-func (a *quarkAdapter) EnsureDir(ctx context.Context, pathFromRoot string) (string, error) {
-	return a.d.EnsureDir(ctx, pathFromRoot)
-}
-func (a *quarkAdapter) UploadAndReportHash(ctx context.Context, parentID, name string, r io.Reader, size int64) (UploadResult, error) {
-	res, err := a.d.UploadAndReportHash(ctx, parentID, name, r, size)
-	if err != nil {
-		return UploadResult{}, err
-	}
-	return UploadResult{FileID: res.FileID, Hash: res.Hash, Size: res.Size}, nil
-}
-func (a *quarkAdapter) Rename(ctx context.Context, fileID, newName string) error {
-	return a.d.Rename(ctx, fileID, newName)
-}
-
 type existingUploadCache struct {
+	mu       sync.Mutex
 	byParent map[string]map[string]UploadResult
 }
 
 func (c *existingUploadCache) invalidateExisting(parent string) {
+	c.mu.Lock()
 	delete(c.byParent, parent)
+	c.mu.Unlock()
 }
 
 func findExistingDriveUpload(ctx context.Context, d drives.Drive, cache *existingUploadCache, parentID, name string, size int64) (*UploadResult, error) {
 	if cache == nil {
 		cache = &existingUploadCache{}
 	}
+	cache.mu.Lock()
+	files, loaded := cache.byParent[parentID]
+	if loaded {
+		result, ok := files[uploadDestinationSignature(name, size)]
+		cache.mu.Unlock()
+		if !ok {
+			return nil, nil
+		}
+		return &result, nil
+	}
+	cache.mu.Unlock()
+
+	entries, err := d.List(ctx, parentID)
+	if err != nil {
+		return nil, err
+	}
+	listed := make(map[string]UploadResult, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir || strings.TrimSpace(entry.ID) == "" {
+			continue
+		}
+		listed[uploadDestinationSignature(entry.Name, entry.Size)] = UploadResult{
+			FileID: entry.ID, Hash: entry.Hash, Size: entry.Size,
+		}
+	}
+	cache.mu.Lock()
 	if cache.byParent == nil {
 		cache.byParent = make(map[string]map[string]UploadResult)
 	}
-	files, loaded := cache.byParent[parentID]
-	if !loaded {
-		entries, err := d.List(ctx, parentID)
-		if err != nil {
-			return nil, err
-		}
-		files = make(map[string]UploadResult)
-		for _, entry := range entries {
-			if entry.IsDir || strings.TrimSpace(entry.ID) == "" {
-				continue
-			}
-			files[uploadDestinationSignature(entry.Name, entry.Size)] = UploadResult{
-				FileID: entry.ID, Hash: entry.Hash, Size: entry.Size,
-			}
-		}
-		cache.byParent[parentID] = files
-	}
-	result, ok := files[uploadDestinationSignature(name, size)]
+	cache.byParent[parentID] = listed
+	result, ok := listed[uploadDestinationSignature(name, size)]
+	cache.mu.Unlock()
 	if !ok {
 		return nil, nil
 	}
@@ -390,64 +193,19 @@ func uploadDestinationSignature(name string, size int64) string {
 	return name + "\x00" + strconv.FormatInt(size, 10)
 }
 
-func (a *pikpakAdapter) FindExisting(ctx context.Context, parentID, name string, size int64) (*UploadResult, error) {
-	return findExistingDriveUpload(ctx, a.d, &a.existingUploadCache, parentID, name, size)
-}
-func (a *p115Adapter) FindExisting(ctx context.Context, parentID, name string, size int64) (*UploadResult, error) {
-	return findExistingDriveUpload(ctx, a.d, &a.existingUploadCache, parentID, name, size)
-}
-func (a *p123Adapter) FindExisting(ctx context.Context, parentID, name string, size int64) (*UploadResult, error) {
-	return findExistingDriveUpload(ctx, a.d, &a.existingUploadCache, parentID, name, size)
-}
-func (a *onedriveAdapter) FindExisting(ctx context.Context, parentID, name string, size int64) (*UploadResult, error) {
-	return findExistingDriveUpload(ctx, a.d, &a.existingUploadCache, parentID, name, size)
-}
-func (a *googledriveAdapter) FindExisting(ctx context.Context, parentID, name string, size int64) (*UploadResult, error) {
-	return findExistingDriveUpload(ctx, a.d, &a.existingUploadCache, parentID, name, size)
-}
-func (a *wopanAdapter) FindExisting(ctx context.Context, parentID, name string, size int64) (*UploadResult, error) {
-	return findExistingDriveUpload(ctx, a.d, &a.existingUploadCache, parentID, name, size)
-}
-func (a *guangyapanAdapter) FindExisting(ctx context.Context, parentID, name string, size int64) (*UploadResult, error) {
-	return findExistingDriveUpload(ctx, a.d, &a.existingUploadCache, parentID, name, size)
-}
-func (a *webdavAdapter) FindExisting(ctx context.Context, parentID, name string, size int64) (*UploadResult, error) {
-	return findExistingDriveUpload(ctx, a.d, &a.existingUploadCache, parentID, name, size)
-}
-func (a *quarkAdapter) FindExisting(ctx context.Context, parentID, name string, size int64) (*UploadResult, error) {
-	return findExistingDriveUpload(ctx, a.d, &a.existingUploadCache, parentID, name, size)
-}
-
-// adaptUploadTarget 把通用 drive 包装成 uploadTarget。
-// 不支持的盘 kind 返回 error。
+// adaptUploadTarget wraps any upload-capable drives.Drive into an uploadTarget.
 func adaptUploadTarget(d drives.Drive) (uploadTarget, error) {
-	switch v := d.(type) {
-	case *pikpak.Driver:
-		return &pikpakAdapter{d: v}, nil
-	case *p115.Driver:
-		return &p115Adapter{d: v}, nil
-	case *p123.Driver:
-		return &p123Adapter{d: v}, nil
-	case *onedrive.Driver:
-		return &onedriveAdapter{d: v}, nil
-	case *googledrive.Driver:
-		return &googledriveAdapter{d: v}, nil
-	case *wopan.Driver:
-		return &wopanAdapter{d: v}, nil
-	case *yun139.Driver:
-		return &yun139Adapter{d: v}, nil
-	case *guangyapan.Driver:
-		return &guangyapanAdapter{d: v}, nil
-	case *webdav.Driver:
-		return &webdavAdapter{d: v}, nil
-	case *quark.Driver:
-		return &quarkAdapter{d: v}, nil
-	case uploadTarget:
-		// 测试或自定义实现可以直接传入；优先使用具体类型分支以拿到适配器。
-		return v, nil
-	default:
-		return nil, fmt.Errorf("drive %q kind=%s does not support crawler upload", d.ID(), d.Kind())
+	if d == nil {
+		return nil, errors.New("upload target drive is nil")
 	}
+	if t, ok := d.(uploadTarget); ok {
+		return t, nil
+	}
+	if u, ok := d.(drives.Uploader); ok {
+		hu, _ := d.(drives.HashUploader)
+		return &driveUploadTarget{d: d, uploader: u, hashUploader: hu}, nil
+	}
+	return nil, fmt.Errorf("drive %q kind=%s does not support crawler upload", d.ID(), d.Kind())
 }
 
 // Registry 是 worker 用来按 driveID 取 driver 的最小依赖。
@@ -468,7 +226,7 @@ type Config struct {
 	GetDrive func(context.Context, string) (*catalog.Drive, error)
 	// PageSize is the internal page size, not a cap on a completed sweep.
 	PageSize int
-	// CaptchaCooldown is the destination cooldown after PikPak challenges.
+	// CaptchaCooldown is the destination cooldown after provider captcha challenges.
 	// Zero defaults to five minutes; negative disables it in tests.
 	CaptchaCooldown  time.Duration
 	CommonThumbDir   string
@@ -477,10 +235,13 @@ type Config struct {
 }
 
 type Migrator struct {
-	cfg      Config
-	mu       sync.Mutex
-	running  bool
-	finished chan struct{}
+	cfg           Config
+	mu            sync.Mutex
+	running       bool            // exclusive global sweep active (RunOnce / RunDrives / tryBeginRun)
+	finished      chan struct{}   // closed when exclusive global sweep finishes
+	activeSources map[string]bool // active per-source sweeps
+	activeTargets map[string]bool // active per-target destinations (allows concurrent uploads to distinct targets)
+	slotChanged   chan struct{}   // closed & replaced on every slot release
 
 	// Cooldowns belong to destination accounts, so throttling one provider
 	// cannot block uploads to an unrelated target.
@@ -523,6 +284,105 @@ func (m *Migrator) setCooldown(targetID string, delay time.Duration) {
 	m.cooldowns[targetID] = time.Now().Add(delay)
 }
 
+func (m *Migrator) slotChangedChanLocked() chan struct{} {
+	if m.slotChanged == nil {
+		m.slotChanged = make(chan struct{})
+	}
+	return m.slotChanged
+}
+
+func (m *Migrator) broadcastSlotChangedLocked() {
+	if m.slotChanged != nil {
+		close(m.slotChanged)
+		m.slotChanged = nil
+	}
+}
+
+func (m *Migrator) resolveConfiguredTarget(ctx context.Context, driveID string) (*catalog.Drive, string, error) {
+	row, err := m.getDrive(ctx, driveID)
+	if err != nil {
+		return nil, "", err
+	}
+	if row == nil {
+		return nil, "", nil
+	}
+	return row, strings.TrimSpace(row.Credentials["upload_drive_id"]), nil
+}
+
+func (m *Migrator) tryAcquireDriveSlot(driveID, targetID string) (func(), bool) {
+	if m == nil {
+		return nil, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.running || m.activeSources[driveID] || (targetID != "" && m.activeTargets[targetID]) {
+		return nil, false
+	}
+	if m.activeSources == nil {
+		m.activeSources = make(map[string]bool)
+	}
+	if m.activeTargets == nil {
+		m.activeTargets = make(map[string]bool)
+	}
+	m.activeSources[driveID] = true
+	if targetID != "" {
+		m.activeTargets[targetID] = true
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			delete(m.activeSources, driveID)
+			if targetID != "" {
+				delete(m.activeTargets, targetID)
+			}
+			m.broadcastSlotChangedLocked()
+			m.mu.Unlock()
+		})
+	}, true
+}
+
+func (m *Migrator) acquireDriveSlotWaiting(ctx context.Context, driveID, targetID string) (func(), error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		m.mu.Lock()
+		if !m.running && !m.activeSources[driveID] && (targetID == "" || !m.activeTargets[targetID]) {
+			if m.activeSources == nil {
+				m.activeSources = make(map[string]bool)
+			}
+			if m.activeTargets == nil {
+				m.activeTargets = make(map[string]bool)
+			}
+			m.activeSources[driveID] = true
+			if targetID != "" {
+				m.activeTargets[targetID] = true
+			}
+			m.mu.Unlock()
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					m.mu.Lock()
+					delete(m.activeSources, driveID)
+					if targetID != "" {
+						delete(m.activeTargets, targetID)
+					}
+					m.broadcastSlotChangedLocked()
+					m.mu.Unlock()
+				})
+			}, nil
+		}
+		waitCh := m.slotChangedChanLocked()
+		m.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-waitCh:
+		}
+	}
+}
+
 // RunOnce executes one sweep of configured crawler destinations. Completed
 // outcomes are persisted per crawler; failures are returned to orchestration.
 func (m *Migrator) RunOnce(ctx context.Context) error {
@@ -560,56 +420,58 @@ func (m *Migrator) RunDrives(ctx context.Context, driveIDs []string) error {
 	return m.run(ctx, cleaned)
 }
 
-// RunDrive completes an admitted crawl's upload stage. Unlike manual upload
-// admission, this waits for the shared migration slot instead of discarding
-// the upload stage when another crawler is finishing at the same time.
+// RunDrive completes an admitted crawl's upload stage. Crawlers targeting
+// distinct destination drives run concurrently, while sweeps targeting the same
+// destination or overlapping a global sweep wait cleanly while honoring ctx.
 func (m *Migrator) RunDrive(ctx context.Context, driveID string) error {
 	driveID = strings.TrimSpace(driveID)
 	if driveID == "" {
 		return errors.New("missing crawler drive ID")
 	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		m.mu.Lock()
-		if !m.running {
-			m.running = true
-			m.finished = make(chan struct{})
-			m.mu.Unlock()
-			break
-		}
-		finished := m.finished
-		m.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-finished:
-		}
+	row, targetID, err := m.resolveConfiguredTarget(ctx, driveID)
+	if err != nil {
+		return err
 	}
-	defer m.finishRun()
-	return m.run(ctx, []string{driveID})
+	release, err := m.acquireDriveSlotWaiting(ctx, driveID, targetID)
+	if err != nil {
+		return err
+	}
+	defer release()
+	result, err := m.acceptDrive(ctx, driveID)
+	if err != nil {
+		return err
+	}
+	return m.runDrive(ctx, driveID, row, make(map[string]error), result)
 }
 
-// StartDrive 原子地占用迁移器并异步迁移指定的单个爬虫。返回 false 表示
-// 此时已有全量或单爬虫迁移在运行；调用方必须把它作为“任务忙”反馈给用户，
-// 不能把这次请求报告成已接受。完成通道只会返回一个结果并随后关闭。
+// StartDrive 原子地占用源爬虫与目标网盘上传槽位并异步迁移指定的单个爬虫。
+// 指向不同目标网盘的爬虫可以并发上传；同一爬虫、同一目标网盘或全量迁移运行中时
+// 返回 false。完成通道只会返回一个结果并随后关闭。
 func (m *Migrator) StartDrive(ctx context.Context, driveID string) (<-chan error, bool) {
 	driveID = strings.TrimSpace(driveID)
-	if driveID == "" || !m.tryBeginRun() {
+	if driveID == "" {
+		return nil, false
+	}
+	row, targetID, err := m.resolveConfiguredTarget(ctx, driveID)
+	if err != nil {
+		applog.Error(ctx, "Resolve crawler upload target failed", err, "component", applog.ComponentCrawler, "stage", "upload", "driveId", driveID)
+		return nil, false
+	}
+	release, ok := m.tryAcquireDriveSlot(driveID, targetID)
+	if !ok {
 		return nil, false
 	}
 	result, err := m.acceptDrive(ctx, driveID)
 	if err != nil {
-		m.finishRun()
+		release()
 		applog.Error(ctx, "Crawler upload admission failed", err, "component", applog.ComponentCrawler, "stage", "upload", "driveId", driveID)
 		return nil, false
 	}
 	done := make(chan error, 1)
 	go func() {
 		err := func() error {
-			defer m.finishRun()
-			return m.runDrive(ctx, driveID, make(map[string]error), result)
+			defer release()
+			return m.runDrive(ctx, driveID, row, make(map[string]error), result)
 		}()
 		done <- err
 		close(done)
@@ -617,17 +479,14 @@ func (m *Migrator) StartDrive(ctx context.Context, driveID string) (<-chan error
 	return done, true
 }
 
-// tryBeginRun synchronously reserves the one global migration slot. The
-// reservation happens before StartDrive reports success, eliminating the old
-// race where the HTTP API returned accepted and the background RunOnce then
-// silently discovered that another migration was already running.
+// tryBeginRun synchronously reserves the exclusive global migration slot.
 func (m *Migrator) tryBeginRun() bool {
 	if m == nil {
 		return false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.running {
+	if m.running || len(m.activeSources) > 0 {
 		return false
 	}
 	m.running = true
@@ -638,8 +497,11 @@ func (m *Migrator) tryBeginRun() bool {
 func (m *Migrator) finishRun() {
 	m.mu.Lock()
 	m.running = false
-	close(m.finished)
-	m.finished = nil
+	if m.finished != nil {
+		close(m.finished)
+		m.finished = nil
+	}
+	m.broadcastSlotChangedLocked()
 	m.mu.Unlock()
 }
 
@@ -686,7 +548,7 @@ func (m *Migrator) getDrive(ctx context.Context, driveID string) (*catalog.Drive
 	return m.cfg.Catalog.GetDrive(ctx, driveID)
 }
 
-func (m *Migrator) migrationPlan(ctx context.Context, driveID string) (migrationPlan, error) {
+func (m *Migrator) migrationPlan(ctx context.Context, driveID string, snapshot *catalog.Drive) (migrationPlan, error) {
 	d, ok := m.cfg.Registry.Get(driveID)
 	if !ok {
 		return migrationPlan{}, errors.New("爬虫本地存储未挂载")
@@ -695,9 +557,13 @@ func (m *Migrator) migrationPlan(ctx context.Context, driveID string) (migration
 	if !ok {
 		return migrationPlan{}, errors.New("爬虫不支持本地文件读取")
 	}
-	row, err := m.getDrive(ctx, driveID)
-	if err != nil {
-		return migrationPlan{}, err
+	row := snapshot
+	if row == nil {
+		var err error
+		row, err = m.getDrive(ctx, driveID)
+		if err != nil {
+			return migrationPlan{}, err
+		}
 	}
 	if row == nil || row.Kind != scriptcrawler.Kind || !scriptcrawler.IsConfigured(row.Credentials) {
 		return migrationPlan{}, errors.New("爬虫配置不可用")
@@ -734,30 +600,16 @@ func sanitizeUploadDirSegment(raw string) string {
 	return clean
 }
 
-func (m *Migrator) findVideoForLocalFile(ctx context.Context, plan migrationPlan, localFile string) *catalog.Video {
-	sourceID := stripExt(localFile)
-	driveID := ""
-	if plan.source != nil {
-		driveID = plan.source.ID()
-	}
-	id := scriptcrawler.BuildVideoID(driveID, sourceID)
-	v, err := m.cfg.Catalog.GetVideo(ctx, id)
-	if err == nil && v != nil {
-		return v
-	}
-	return nil
-}
-
 // migrateOne uploads or reconciles one validated local video. The boolean
 // identifies reuse of an existing remote file, rather than a new upload.
-func (m *Migrator) migrateOne(ctx context.Context, v *catalog.Video, plan migrationPlan, parent string) (bool, error) {
+func (m *Migrator) migrateOne(ctx context.Context, v *catalog.Video, plan migrationPlan, parent string, uploadedInRun map[string]string) (bool, error) {
 	src := plan.source
 	pp := plan.target
-	path, err := src.VideoPath(v.FileID)
+	filePath, err := src.VideoPath(v.FileID)
 	if err != nil {
 		return false, fmt.Errorf("resolve local path: %w", err)
 	}
-	info, err := os.Lstat(path)
+	info, err := os.Lstat(filePath)
 	if err != nil {
 		return false, fmt.Errorf("stat local: %w", err)
 	}
@@ -765,7 +617,7 @@ func (m *Migrator) migrateOne(ctx context.Context, v *catalog.Video, plan migrat
 		return false, fmt.Errorf("local file invalid: dir=%v size=%d", info.IsDir(), info.Size())
 	}
 
-	f, err := os.Open(path)
+	f, err := os.Open(filePath)
 	if err != nil {
 		return false, fmt.Errorf("open local: %w", err)
 	}
@@ -779,6 +631,12 @@ func (m *Migrator) migrateOne(ctx context.Context, v *catalog.Video, plan migrat
 	}
 
 	uploadName := desiredUploadName(v.Title, sourceIDForUploadName(v, plan), v.Ext)
+	nameKey := parent + "\x00" + uploadName
+	if uploadedInRun != nil {
+		if prevID := uploadedInRun[nameKey]; prevID != "" && prevID != v.ID {
+			return false, fmt.Errorf("上传目标文件名冲突（已由 %s 使用）: %s", prevID, uploadName)
+		}
+	}
 	if finder, ok := pp.(existingUploadFinder); ok {
 		existing, err := finder.FindExisting(ctx, parent, uploadName, info.Size())
 		if err != nil {
@@ -788,8 +646,18 @@ func (m *Migrator) migrateOne(ctx context.Context, v *catalog.Video, plan migrat
 			if strings.TrimSpace(existing.FileID) == "" {
 				return false, fmt.Errorf("%s reconcile destination returned empty file id", pp.Kind())
 			}
+			ownerID, err := m.cfg.Catalog.FindVideoIDByDriveFile(ctx, plan.targetDriveID, existing.FileID)
+			if err != nil {
+				return false, fmt.Errorf("check destination file owner: %w", err)
+			}
+			if ownerID != "" && ownerID != v.ID {
+				return false, fmt.Errorf("目标网盘同名文件已属于其他视频 (%s): %s", ownerID, uploadName)
+			}
 			if err := m.completeMigration(ctx, v, plan, *existing, uploadName, parent); err != nil {
 				return false, err
+			}
+			if uploadedInRun != nil {
+				uploadedInRun[nameKey] = v.ID
 			}
 			applog.Info(ctx, "Reconciled existing uploaded video", "component", applog.ComponentCrawler, "stage", "upload", "videoId", v.ID, "targetDriveId", plan.targetDriveID, "targetKind", pp.Kind(), "targetFileId", existing.FileID, "name", uploadName)
 			return true, nil
@@ -806,20 +674,26 @@ func (m *Migrator) migrateOne(ctx context.Context, v *catalog.Video, plan migrat
 	if err := m.completeMigration(ctx, v, plan, res, uploadName, parent); err != nil {
 		return false, err
 	}
+	if uploadedInRun != nil {
+		uploadedInRun[nameKey] = v.ID
+	}
 
 	applog.Info(ctx, "Migrated video to target drive", "component", applog.ComponentCrawler, "stage", "upload", "videoId", v.ID, "targetDriveId", plan.targetDriveID, "targetKind", pp.Kind(), "targetFileId", res.FileID, "name", uploadName)
 	return false, nil
 }
 
 func (m *Migrator) completeMigration(ctx context.Context, v *catalog.Video, plan migrationPlan, res UploadResult, uploadName, parentID string) error {
+	// Normalize any crawled thumbnail to the shared directory before acquiring
+	// persistence.RLock so image encoding never blocks backup snapshots.
+	thumbPrepared := m.prepareCrawledThumbnail(ctx, plan.source, v)
+
 	// The catalog rewrite is one atomic UPDATE. If the process stops after the
 	// remote write but before this point, FindExisting reconciles it next run.
-	// Persist the known upload directory now instead of waiting for a later
-	// destination-drive scan to repair an incomplete storage identity.
-	persistence.RLock()
-	defer persistence.RUnlock()
+	if err := persistence.RLockContext(ctx); err != nil {
+		return err
+	}
 	title := firstNonEmpty(videoname.TitleFromFileName(uploadName), v.Title)
-	if err := m.cfg.Catalog.MigrateVideoToDrive(ctx, v.ID, catalog.VideoDriveMigration{
+	migrateErr := m.cfg.Catalog.MigrateVideoToDrive(ctx, v.ID, catalog.VideoDriveMigration{
 		SourceDriveID: v.DriveID,
 		SourceFileID:  v.FileID,
 		DriveID:       plan.targetDriveID,
@@ -829,12 +703,16 @@ func (m *Migrator) completeMigration(ctx context.Context, v *catalog.Video, plan
 		DirName:       uploadDirectoryLabel(plan),
 		FileName:      uploadName,
 		Title:         title,
-	}); err != nil {
-		return fmt.Errorf("catalog migrate: %w", err)
+	})
+	if migrateErr == nil && thumbPrepared {
+		m.recordPreservedThumbnailMeta(ctx, v)
 	}
-	m.preserveCrawledThumbnail(ctx, plan.source, v)
+	persistence.RUnlock()
+	if migrateErr != nil {
+		return fmt.Errorf("catalog migrate: %w", migrateErr)
+	}
 
-	// 删除本地 mp4 和源 thumb（公共 /p/thumb 副本已在 preserveCrawledThumbnail 中保留）。
+	// 删除本地 mp4 和源 thumb（公共 /p/thumb 副本已在 prepareCrawledThumbnail 中保留）。
 	CleanupLocal(plan.source, v.FileID)
 	return nil
 }
@@ -858,14 +736,17 @@ func (m *Migrator) bindToExistingTarget(ctx context.Context, v, target *catalog.
 	if plan.targetDriveID == "" || target.FileID == "" {
 		return false, nil
 	}
-	persistence.RLock()
-	defer persistence.RUnlock()
+	thumbPrepared := m.prepareCrawledThumbnail(ctx, plan.source, v)
+
+	if err := persistence.RLockContext(ctx); err != nil {
+		return false, err
+	}
 	fileName := firstNonEmpty(target.FileName, v.FileName)
 	title := v.Title
 	if target.FileName != "" {
 		title = firstNonEmpty(videoname.TitleFromFileName(target.FileName), title)
 	}
-	if err := m.cfg.Catalog.MigrateVideoToDrive(ctx, v.ID, catalog.VideoDriveMigration{
+	migrateErr := m.cfg.Catalog.MigrateVideoToDrive(ctx, v.ID, catalog.VideoDriveMigration{
 		SourceDriveID:    v.DriveID,
 		SourceFileID:     v.FileID,
 		DriveID:          plan.targetDriveID,
@@ -876,10 +757,15 @@ func (m *Migrator) bindToExistingTarget(ctx context.Context, v, target *catalog.
 		AncestorDirNames: target.AncestorDirNames,
 		FileName:         fileName,
 		Title:            title,
-	}); err != nil {
-		return false, fmt.Errorf("catalog bind existing target: %w", err)
+	})
+	if migrateErr == nil && thumbPrepared {
+		m.recordPreservedThumbnailMeta(ctx, v)
 	}
-	m.preserveCrawledThumbnail(ctx, plan.source, v)
+	persistence.RUnlock()
+	if migrateErr != nil {
+		return false, fmt.Errorf("catalog bind existing target: %w", migrateErr)
+	}
+
 	CleanupLocal(plan.source, v.FileID)
 	applog.Info(ctx, "Bound video to existing target video", "component", applog.ComponentCrawler, "stage", "upload", "videoId", v.ID, "targetDriveId", plan.targetDriveID, "targetKind", plan.target.Kind(), "targetFileId", target.FileID, "duplicateVideoId", target.ID)
 	return true, nil
@@ -908,36 +794,40 @@ func sourceIDForUploadName(v *catalog.Video, plan migrationPlan) string {
 	return extractSourceID(v.ID)
 }
 
-func (m *Migrator) preserveCrawledThumbnail(ctx context.Context, src LocalSource, v *catalog.Video) {
+func (m *Migrator) prepareCrawledThumbnail(ctx context.Context, src LocalSource, v *catalog.Video) bool {
 	if m == nil || m.cfg.Catalog == nil || src == nil || v == nil || v.ID == "" || v.FileID == "" {
-		return
+		return false
 	}
 	commonDir := strings.TrimSpace(m.cfg.CommonThumbDir)
 	if commonDir == "" {
-		return
+		return false
 	}
 	thumbPath, ok := findCrawlerThumbPath(src, v.FileID)
 	if !ok {
 		if v.ThumbnailURL == "" {
 			applog.Warn(ctx, "Crawled thumbnail missing before migration cleanup", nil, "component", applog.ComponentCrawler, "stage", "upload", "videoId", v.ID)
 		}
-		return
+		return false
 	}
 	if err := os.MkdirAll(commonDir, 0o755); err != nil {
 		applog.Warn(ctx, "Create common thumbnail directory failed", err, "component", applog.ComponentCrawler, "stage", "upload", "videoId", v.ID)
-		return
+		return false
 	}
 	dst := mediaasset.ThumbnailPathInDir(commonDir, v.ID)
 	if _, err := os.Stat(dst); err != nil {
 		if !os.IsNotExist(err) {
 			applog.Warn(ctx, "Stat common thumbnail failed", err, "component", applog.ComponentCrawler, "stage", "upload", "videoId", v.ID)
-			return
+			return false
 		}
 		if err := mediaasset.NormalizeThumbnailJPEG(thumbPath, dst); err != nil {
 			applog.Warn(ctx, "Preserve crawled thumbnail failed", err, "component", applog.ComponentCrawler, "stage", "upload", "videoId", v.ID)
-			return
+			return false
 		}
 	}
+	return true
+}
+
+func (m *Migrator) recordPreservedThumbnailMeta(ctx context.Context, v *catalog.Video) {
 	if err := m.cfg.Catalog.UpdateVideoMeta(ctx, v.ID, catalog.VideoMetaPatch{
 		ThumbnailURL: catalog.GeneratedThumbnailURL(v.ID), ThumbnailSource: catalog.ThumbnailProvided,
 	}); err != nil {
@@ -949,7 +839,7 @@ func (m *Migrator) preserveCrawledThumbnail(ctx context.Context, src LocalSource
 
 func findCrawlerThumbPath(src LocalSource, fileID string) (string, bool) {
 	thumbBase := stripExt(fileID)
-	for _, ext := range []string{".jpg", ".jpeg", ".png", ".webp"} {
+	for _, ext := range thumbExts {
 		thumbPath, err := src.ThumbPath(thumbBase + ext)
 		if err != nil {
 			continue
@@ -977,7 +867,7 @@ func CleanupLocal(src LocalSource, fileID string) {
 	// thumb 文件名是 <sourceID>.<ext>；fileID 是 <sourceID>.<videoExt>，
 	// 不一定相同。尝试用 fileID 去掉视频扩展名后拼 thumb 常见后缀。
 	thumbBase := stripExt(fileID)
-	for _, ext := range []string{".jpg", ".jpeg", ".png", ".webp"} {
+	for _, ext := range thumbExts {
 		thumbPath, err := src.ThumbPath(thumbBase + ext)
 		if err != nil {
 			continue
@@ -994,15 +884,7 @@ func stripExt(name string) string {
 // cleanupOldLocalVideos 是防御性兜底：扫爬虫本地 videos/ 目录，
 // 删除所有 catalog 中已经迁移到别处（drive_id != src.ID()）的本地残留。
 //
-// 与 migrateDrive 的区别：
-//   - 不上传任何东西
-//   - 只看 catalog 状态，不看 mtime
-//
-// 正常路径下迁移成功后立刻 CleanupLocal，所以这里
-// 应该不会有任何工作。极端情况（手工改 catalog、迁移过程中 crash）才会
-// 找到孤儿。
-//
-// 返回实际删除的文件个数。
+// 批量查询归属 drive_id，避免按文件 N+1 查库；未知文件和待恢复文件保持不动。
 func (m *Migrator) cleanupOldLocalVideos(ctx context.Context, plan migrationPlan) (int, error) {
 	src := plan.source
 	if src == nil {
@@ -1016,32 +898,48 @@ func (m *Migrator) cleanupOldLocalVideos(ctx context.Context, plan migrationPlan
 		return 0, err
 	}
 
-	deleted := 0
+	type fileCandidate struct {
+		name    string
+		videoID string
+	}
+	candidates := make([]fileCandidate, 0, len(entries))
+	ids := make([]string, 0, len(entries))
 	for _, e := range entries {
+		if e.IsDir() || strings.HasSuffix(strings.ToLower(e.Name()), ".part") {
+			continue
+		}
+		vid := scriptcrawler.BuildVideoID(src.ID(), stripExt(e.Name()))
+		candidates = append(candidates, fileCandidate{name: e.Name(), videoID: vid})
+		ids = append(ids, vid)
+	}
+	if len(candidates) == 0 {
+		return 0, nil
+	}
+	owners, err := m.cfg.Catalog.GetVideoDriveIDs(ctx, ids)
+	if err != nil {
+		return 0, err
+	}
+
+	deleted := 0
+	for _, item := range candidates {
 		if err := ctx.Err(); err != nil {
 			return deleted, err
 		}
-		if e.IsDir() {
+		ownerDriveID, exists := owners[item.videoID]
+		if !exists || ownerDriveID == src.ID() {
 			continue
 		}
-		v := m.findVideoForLocalFile(ctx, plan, e.Name())
-		if v == nil {
-			continue
-		}
-		if v.DriveID == src.ID() {
-			continue
-		}
-		path, perr := src.VideoPath(e.Name())
+		videoPath, perr := src.VideoPath(item.name)
 		if perr != nil {
 			continue
 		}
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			applog.Warn(ctx, "Cleanup remove local video failed", err, "component", applog.ComponentCrawler, "stage", "upload", "path", path)
+		if err := os.Remove(videoPath); err != nil && !os.IsNotExist(err) {
+			applog.Warn(ctx, "Cleanup remove local video failed", err, "component", applog.ComponentCrawler, "stage", "upload", "path", videoPath)
 			continue
 		}
 		// thumb 一并删（best-effort）
-		thumbBase := stripExt(e.Name())
-		for _, ext := range []string{".jpg", ".jpeg", ".png", ".webp"} {
+		thumbBase := stripExt(item.name)
+		for _, ext := range thumbExts {
 			tp, terr := src.ThumbPath(thumbBase + ext)
 			if terr != nil {
 				continue

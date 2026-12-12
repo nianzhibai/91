@@ -59,6 +59,10 @@ func (e *errResp) Error() string {
 	return fmt.Sprintf("pikpak error_code=%d error=%s description=%s", e.ErrorCode, e.ErrorMsg, e.ErrorDescription)
 }
 
+func (e *errResp) IsCaptchaError() bool {
+	return e != nil && isCaptchaTokenRejectedCode(e.ErrorCode)
+}
+
 func isCaptchaTokenRejectedCode(code int64) bool {
 	return code == 9 || code == 4002
 }

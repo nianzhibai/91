@@ -18,6 +18,7 @@ import (
 	cipher "github.com/SheltonZhu/115driver/pkg/crypto/ec115"
 	sdk "github.com/SheltonZhu/115driver/pkg/driver"
 	"github.com/nianzhibai/91/backend/internal/applog"
+	"github.com/nianzhibai/91/backend/internal/drives"
 )
 
 const (
@@ -86,6 +87,15 @@ func (d *Driver) Upload(ctx context.Context, parentID, name string, r io.Reader,
 		return "", err
 	}
 	return res.FileID, nil
+}
+
+// UploadHash implements drives.HashUploader.
+func (d *Driver) UploadHash(ctx context.Context, parentID, name string, r io.Reader, size int64) (drives.UploadResult, error) {
+	res, err := d.UploadAndReportSha1(ctx, parentID, name, r, size)
+	if err != nil {
+		return drives.UploadResult{}, err
+	}
+	return drives.UploadResult{FileID: res.FileID, Hash: res.Sha1, Size: res.Size}, nil
 }
 
 // UploadAndReportSha1 owns the 115 upload state machine instead of delegating

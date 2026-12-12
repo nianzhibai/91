@@ -45,28 +45,44 @@ func (d *Driver) Upload(ctx context.Context, parentID, name string, r io.Reader,
 	if parentID == "" {
 		parentID = d.rootID
 	}
-	// Hash and spool once: arbitrary input streams become replayable without
-	// retaining video-sized buffers in memory. Every exit removes the spool.
-	if d.uploadTempDir != "" {
-		if err := os.MkdirAll(d.uploadTempDir, 0o755); err != nil {
-			return "", err
+	// Reuse a ReaderAt directly without creating a second local copy; spool
+	// arbitrary streaming inputs once so multipart retries remain replayable.
+	var src io.ReaderAt
+	var digest string
+	if ra, ok := r.(io.ReaderAt); ok {
+		hash := sha256.New()
+		copied, err := io.Copy(hash, &contextReader{ctx: ctx, r: io.NewSectionReader(ra, 0, size+1)})
+		if err != nil {
+			return "", fmt.Errorf("yun139 upload: hash input: %w", err)
 		}
+		if copied != size {
+			return "", fmt.Errorf("yun139 upload: size mismatch: declared %d, read %d", size, copied)
+		}
+		src = ra
+		digest = hex.EncodeToString(hash.Sum(nil))
+	} else {
+		if d.uploadTempDir != "" {
+			if err := os.MkdirAll(d.uploadTempDir, 0o755); err != nil {
+				return "", err
+			}
+		}
+		tmp, err := os.CreateTemp(d.uploadTempDir, "yun139-upload-*")
+		if err != nil {
+			return "", fmt.Errorf("yun139 upload: create temp file: %w", err)
+		}
+		defer os.Remove(tmp.Name())
+		defer tmp.Close()
+		hash := sha256.New()
+		copied, err := io.Copy(io.MultiWriter(tmp, hash), &contextReader{ctx: ctx, r: r})
+		if err != nil {
+			return "", fmt.Errorf("yun139 upload: stage input: %w", err)
+		}
+		if copied != size {
+			return "", fmt.Errorf("yun139 upload: size mismatch: declared %d, read %d", size, copied)
+		}
+		src = tmp
+		digest = hex.EncodeToString(hash.Sum(nil))
 	}
-	tmp, err := os.CreateTemp(d.uploadTempDir, "yun139-upload-*")
-	if err != nil {
-		return "", fmt.Errorf("yun139 upload: create temp file: %w", err)
-	}
-	defer os.Remove(tmp.Name())
-	defer tmp.Close()
-	hash := sha256.New()
-	copied, err := io.Copy(io.MultiWriter(tmp, hash), &contextReader{ctx: ctx, r: r})
-	if err != nil {
-		return "", fmt.Errorf("yun139 upload: stage input: %w", err)
-	}
-	if copied != size {
-		return "", fmt.Errorf("yun139 upload: size mismatch: declared %d, read %d", size, copied)
-	}
-	digest := hex.EncodeToString(hash.Sum(nil))
 	partSize := d.partSize
 	if partSize <= 0 {
 		partSize = 100 << 20
@@ -97,7 +113,7 @@ func (d *Driver) Upload(ctx context.Context, parentID, name string, r io.Reader,
 		if result.Data.UploadID == "" {
 			return "", errors.New("yun139 upload: empty upload ID")
 		}
-		if err := d.uploadParts(ctx, tmp, first, result.Data.Parts); err != nil {
+		if err := d.uploadParts(ctx, src, first, result.Data.Parts); err != nil {
 			return "", err
 		}
 		for start := 100; start < len(parts); start += 100 {
@@ -113,7 +129,7 @@ func (d *Driver) Upload(ctx context.Context, parentID, name string, r io.Reader,
 			}, &more); err != nil {
 				return "", err
 			}
-			if err := d.uploadParts(ctx, tmp, batch, more.Data.Parts); err != nil {
+			if err := d.uploadParts(ctx, src, batch, more.Data.Parts); err != nil {
 				return "", err
 			}
 		}
@@ -136,7 +152,7 @@ func (d *Driver) Upload(ctx context.Context, parentID, name string, r io.Reader,
 	return result.Data.FileID, nil
 }
 
-func (d *Driver) uploadParts(ctx context.Context, file *os.File, parts []uploadPart, urls []uploadURL) error {
+func (d *Driver) uploadParts(ctx context.Context, src io.ReaderAt, parts []uploadPart, urls []uploadURL) error {
 	if len(urls) != len(parts) {
 		return errors.New("yun139 upload: incomplete part URLs")
 	}
@@ -163,7 +179,7 @@ func (d *Driver) uploadParts(ctx context.Context, file *os.File, parts []uploadP
 				case <-timer.C:
 				}
 			}
-			req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, io.NewSectionReader(file, part.HashContext.Offset, part.Size))
+			req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, io.NewSectionReader(src, part.HashContext.Offset, part.Size))
 			if err != nil {
 				return err
 			}

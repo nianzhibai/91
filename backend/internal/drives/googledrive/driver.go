@@ -350,6 +350,15 @@ func (d *Driver) Upload(ctx context.Context, parentID, name string, r io.Reader,
 	return res.FileID, nil
 }
 
+// UploadHash implements drives.HashUploader.
+func (d *Driver) UploadHash(ctx context.Context, parentID, name string, r io.Reader, size int64) (drives.UploadResult, error) {
+	res, err := d.UploadAndReportHash(ctx, parentID, name, r, size)
+	if err != nil {
+		return drives.UploadResult{}, err
+	}
+	return drives.UploadResult{FileID: res.FileID, Hash: res.Hash, Size: res.Size}, nil
+}
+
 func (d *Driver) UploadAndReportHash(ctx context.Context, parentID, name string, r io.Reader, size int64) (UploadResult, error) {
 	parentID, name, err := d.normalizeUploadArgs(parentID, name, r, size)
 	if err != nil {
