@@ -40,7 +40,7 @@ flowchart LR
   U[frontend.tar.gz] -->|上传| A
 ```
 
-同一前端的多个版本只显示一行。内置的默认前端随应用升级，其他前端停留在已安装的版本。
+同一前端的多个版本只显示一行。所有内置前端随应用升级自动跟进（高于当前版本时生效，且保留上一版本供回滚；已有更高版本时不降级），第三方前端停留在已安装的版本。
 
 原生命令行还提供固定版本和离线维护操作：
 
@@ -88,8 +88,8 @@ GitHub Release 必须同时提供 `frontend.tar.gz` 与 `frontend.tar.gz.sha256`
 {
   "formatVersion": 1,
   "name": "91-web",
-  "version": "2.0.0",
-  "apiMin": "2.0.0",
+  "version": "2.1.0",
+  "apiMin": "2.1.0",
   "apiMaxExclusive": "3.0.0"
 }
 ```
