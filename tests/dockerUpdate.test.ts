@@ -427,8 +427,13 @@ test("GPU selection, switching, idempotency, cancellation, and overlay conflict 
   assert.deepEqual(f.raw().services[service].devices.map((d: any) => d.source).sort(), [vaapiDevice, "/dev/fuse"]);
   assert.deepEqual(f.raw().services[service].deploy?.resources?.reservations?.devices ?? [], []);
 
-  succeeded(f.run(["gpu"]));
-  assert.deepEqual(f.raw().services[service].devices.map((d: any) => d.source), ["/dev/fuse"]);
+  const stale = fixture(t);
+  const staleCfg = parse(readFileSync(stale.target, "utf8"));
+  Object.assign(staleCfg.services[service], { devices: ["/dev/fuse:/dev/fuse", "/dev/dri:/dev/dri"], runtime: "nvidia" });
+  writeFileSync(stale.target, JSON.stringify(staleCfg));
+  succeeded(stale.run(["gpu"]));
+  assert.equal(stale.raw().services[service].runtime, undefined);
+  assert.deepEqual(stale.raw().services[service].devices.map((d: any) => d.source), ["/dev/fuse"]);
 
   // EOF/q aborts without changes.
   const cancel = fixture(t);
