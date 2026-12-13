@@ -81,6 +81,19 @@ func TestYTDLPAcceptsProbeAndDownloadArguments(t *testing.T) {
 	}
 }
 
+func TestStderrCaptureKeepsFinalErrorAfterWarnings(t *testing.T) {
+	const failure = "ERROR: HTTP Error 412: Precondition Failed"
+	buf := limitedBuffer{limit: len(failure)}
+	for _, chunk := range []string{"WARNING: retrying\n", failure} {
+		if n, err := buf.Write([]byte(chunk)); err != nil || n != len(chunk) {
+			t.Fatalf("stderr write: got %d bytes, %v, want %d", n, err, len(chunk))
+		}
+	}
+	if got := buf.String(); got != failure {
+		t.Fatalf("lost final error at capture limit: %q", got)
+	}
+}
+
 func TestExecRunnerUsesPrivateCookieCopyAndCleansUp(t *testing.T) {
 	requireYTDLP(t)
 	cfg := execRunnerConfig(t)

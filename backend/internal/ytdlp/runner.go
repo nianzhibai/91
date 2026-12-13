@@ -299,12 +299,12 @@ func resolveFFmpegLocation(ffmpegPath string) string {
 
 // cookieFile is the run's private copy from copyCookieFile, or "".
 func commonYTDLPArgs(cfg config.YTDLP, ffmpegPath, cookieFile string) []string {
+	// Keep warnings on captured stderr: they can carry the only HTTP status.
 	args := []string{
 		"--no-config",
 		"--no-exec",
 		"--no-batch-file",
 		"--no-colors",
-		"--no-warnings",
 	}
 	if ffLoc := resolveFFmpegLocation(ffmpegPath); ffLoc != "" {
 		args = append(args, "--ffmpeg-location", ffLoc)
@@ -939,33 +939,20 @@ type limitedBuffer struct {
 func (b *limitedBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	n := len(p)
 	if b.limit <= 0 {
-		return len(p), nil
+		return n, nil
 	}
-	remaining := b.limit - b.buf.Len()
-	if remaining <= 0 {
-		// Keep the tail where yt-dlp prints its final ERROR: line.
-		if len(p) >= b.limit {
-			b.buf.Reset()
-			_, _ = b.buf.Write(p[len(p)-b.limit:])
-		} else {
-			keep := b.limit - len(p)
-			existing := b.buf.Bytes()
-			if len(existing) > keep {
-				existing = existing[len(existing)-keep:]
-			}
-			var next bytes.Buffer
-			next.Write(existing)
-			next.Write(p)
-			b.buf = next
-		}
-		return len(p), nil
+	// Keep the final ERROR line even when a write crosses the capture limit.
+	// A short write would stop os/exec from draining stderr.
+	if n > b.limit {
+		p = p[n-b.limit:]
 	}
-	if len(p) > remaining {
-		p = p[:remaining]
+	if drop := b.buf.Len() + len(p) - b.limit; drop > 0 {
+		b.buf.Next(drop)
 	}
 	_, _ = b.buf.Write(p)
-	return len(p), nil
+	return n, nil
 }
 
 func (b *limitedBuffer) String() string {

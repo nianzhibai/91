@@ -143,6 +143,61 @@ func TestProgressAndErrorClassification(t *testing.T) {
 	}
 }
 
+func TestAccessDenialsAreNotRetried(t *testing.T) {
+	for _, tc := range []struct {
+		name, stderr, status string
+	}{
+		{"webpage", "ERROR: [generic] Unable to download webpage: HTTP Error 412: Precondition Failed (caused by <HTTPError 412: Precondition Failed>)", "412"},
+		{"forbidden", "ERROR: Unable to download webpage: HTTP Error 403: Forbidden (use --cookies)", "403"},
+		{"unauthorized", "ERROR: [generic] 401: Unable to download webpage: HTTP Error 401: Unauthorized (caused by <HTTPError 401: Unauthorized>)", "401"},
+		{"detail API", "WARNING: [Douyin] Failed to download web detail JSON: HTTP Error 403: Forbidden\nWARNING: [Douyin] Retrying fallback\nERROR: [Douyin] Fresh cookies (not necessarily logged in) are needed", "403"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := classifyCommandError(errors.New("exit status 1"), tc.stderr+" url=https://example.com/?token=SECRET", false, false, false)
+			var se *mediaimport.SourceError
+			if !errors.As(err, &se) || se.RetryAfter != 0 || se.WaitForAvailability ||
+				!strings.Contains(se.Message, tc.status) || strings.Contains(se.Message, "SECRET") {
+				t.Fatalf("want a redacted, terminal HTTP %s error, got %+v", tc.status, se)
+			}
+		})
+	}
+}
+
+func TestAccessWarningDoesNotOverrideFinalError(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stderr    string
+		wantRetry bool
+	}{
+		{
+			name:      "warning before 503",
+			stderr:    "WARNING: Unable to download thumbnail: HTTP Error 403: Forbidden\nERROR: Unable to download webpage: HTTP Error 503: Service Unavailable",
+			wantRetry: true,
+		},
+		{
+			name:      "bare http in title before 503",
+			stderr:    "ERROR: [youtube] Fix HTTP 403 guide: Unable to download webpage: HTTP Error 503: Service Unavailable",
+			wantRetry: true,
+		},
+		{
+			name:      "warning before non-ERROR failure",
+			stderr:    "WARNING: Unable to download thumbnail: HTTP Error 403: Forbidden\nyt-dlp: error: no such option: --bad",
+			wantRetry: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := classifyCommandError(errors.New("exit status 1"), tc.stderr, false, false, false)
+			var se *mediaimport.SourceError
+			if !errors.As(err, &se) {
+				t.Fatalf("expected *mediaimport.SourceError, got %T (%v)", err, err)
+			}
+			if (se.RetryAfter > 0) != tc.wantRetry || strings.Contains(se.Message, "403") {
+				t.Fatalf("unexpected classification (wantRetry=%v): %+v", tc.wantRetry, se)
+			}
+		})
+	}
+}
+
 type fakeRunner struct {
 	probe    func(ctx context.Context, cfg config.YTDLP, targetURL string) (*ProbeResult, error)
 	download func(ctx context.Context, cfg config.YTDLP, req DownloadRequest, onProgress func(Progress)) (*DownloadResult, error)
