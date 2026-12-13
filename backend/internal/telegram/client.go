@@ -40,7 +40,8 @@ type transport interface {
 	Download(context.Context, string, io.WriterAt) error
 	ResolveMediaLink(context.Context, messageLink) ([]*message, error)
 	Send(context.Context, catalog.TelegramReceipt, botMessage) (int64, error)
-	SetCommands(context.Context) error
+	SetCommands(context.Context, bool) error
+	AnswerCallback(context.Context, int64, string) error
 	Synced() bool
 }
 type transportFactory func(config.Telegram, string) (transport, error)
@@ -288,6 +289,13 @@ func (c *mtprotoClient) normalize(ctx context.Context, input tg.UpdatesClass) ([
 	}
 	batch := make([]update, 0, len(items))
 	for _, item := range items {
+		if q, ok := item.(*tg.UpdateBotCallbackQuery); ok {
+			peer, private := q.Peer.(*tg.PeerUser)
+			if private && peer.UserID == q.UserID && q.UserID > 0 && q.MsgID > 0 {
+				batch = append(batch, update{Callback: &buttonQuery{ID: q.QueryID, SenderID: q.UserID, ReplyID: int64(q.MsgID), Data: string(q.Data)}})
+			}
+			continue
+		}
 		incoming, ok := item.(*tg.UpdateNewMessage)
 		if !ok {
 			continue
@@ -407,11 +415,12 @@ func (c *mtprotoClient) Send(ctx context.Context, r catalog.TelegramReceipt, tex
 		return 0, errors.New("无法生成 Telegram 回复")
 	}
 	body, entities := builder.Complete()
-	var markup tg.ReplyMarkupClass
-	if text.videoURL != "" {
-		markup = &tg.ReplyInlineMarkup{Rows: []tg.KeyboardInlineButtonRow{{Buttons: []tg.KeyboardInlineButton{{Text: "打开视频", Type: &tg.InlineButtonTypeURL{URL: text.videoURL}}}}}}
-	}
+	markup := inlineKeyboard(text)
 	if r.ReplyID != 0 {
+		// An empty keyboard clears the previous progress controls on completion.
+		if markup == nil {
+			markup = &tg.ReplyInlineMarkup{}
+		}
 		_, err := c.api.MessagesEditMessage(ctx, &tg.MessagesEditMessageRequest{Peer: peer, ID: int(r.ReplyID), Message: body, Entities: entities, ReplyMarkup: markup, NoWebpage: true})
 		if tgerr.Is(err, "MESSAGE_NOT_MODIFIED") {
 			err = nil
@@ -457,11 +466,51 @@ func (c *mtprotoClient) Send(ctx context.Context, r catalog.TelegramReceipt, tex
 	return 0, errors.New("Telegram 回复未返回消息编号")
 }
 
-func (c *mtprotoClient) SetCommands(ctx context.Context) error {
-	_, err := c.api.BotsSetBotCommands(ctx, &tg.BotsSetBotCommandsRequest{Scope: &tg.BotCommandScopeUsers{}, Commands: []tg.BotCommand{
-		{Command: commandStart, Description: "开始"}, {Command: commandHelp, Description: "使用说明"},
-		{Command: commandStatus, Description: "转存统计"}, {Command: commandID, Description: "我的 Telegram ID"},
-	}})
+func inlineKeyboard(msg botMessage) tg.ReplyMarkupClass {
+	var rows []tg.KeyboardInlineButtonRow
+	if msg.videoURL != "" {
+		rows = append(rows, tg.KeyboardInlineButtonRow{Buttons: []tg.KeyboardInlineButton{{Text: "▶️ 打开视频", Type: &tg.InlineButtonTypeURL{URL: msg.videoURL}}}})
+	}
+	for _, buttons := range msg.rows {
+		row := tg.KeyboardInlineButtonRow{}
+		for _, b := range buttons {
+			button := tg.KeyboardInlineButton{Text: b.label}
+			if b.url != "" {
+				button.Type = &tg.InlineButtonTypeURL{URL: b.url}
+			} else {
+				button.Type = &tg.InlineButtonTypeCallback{Data: []byte(b.data)}
+			}
+			row.Buttons = append(row.Buttons, button)
+		}
+		if len(row.Buttons) > 0 {
+			rows = append(rows, row)
+		}
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	return &tg.ReplyInlineMarkup{Rows: rows}
+}
+
+func (c *mtprotoClient) AnswerCallback(ctx context.Context, id int64, text string) error {
+	_, err := c.api.MessagesSetBotCallbackAnswer(ctx, &tg.MessagesSetBotCallbackAnswerRequest{QueryID: id, Message: text})
+	return telegramError(err)
+}
+
+func (c *mtprotoClient) SetCommands(ctx context.Context, links bool) error {
+	commands := []tg.BotCommand{
+		{Command: commandStart, Description: "开始使用"},
+		{Command: commandHelp, Description: "使用说明"},
+	}
+	if links {
+		commands = append(commands, tg.BotCommand{Command: commandDownload, Description: "保存外部视频链接，可指定标题"})
+	}
+	commands = append(commands,
+		tg.BotCommand{Command: commandTasks, Description: "我的任务"},
+		tg.BotCommand{Command: commandStatus, Description: "全站保存统计"},
+		tg.BotCommand{Command: commandID, Description: "我的 Telegram ID"},
+	)
+	_, err := c.api.BotsSetBotCommands(ctx, &tg.BotsSetBotCommandsRequest{Scope: &tg.BotCommandScopeUsers{}, Commands: commands})
 	if err == nil {
 		_, err = c.api.BotsSetBotMenuButton(ctx, &tg.BotsSetBotMenuButtonRequest{UserID: &tg.InputUserEmpty{}, Button: &tg.BotMenuButtonCommands{}})
 	}
@@ -496,6 +545,7 @@ type message struct {
 	Document     *media   `json:"document"`
 }
 type update struct {
-	ID      int64    `json:"update_id"`
-	Message *message `json:"message"`
+	Callback *buttonQuery `json:"-"`
+	ID       int64        `json:"update_id"`
+	Message  *message     `json:"message"`
 }

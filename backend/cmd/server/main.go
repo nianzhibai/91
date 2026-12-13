@@ -256,7 +256,7 @@ func main() {
 	}
 	app.wakeImports = remoteUploader.Wake
 	ytdlpService.SetWake(remoteUploader.Wake)
-	telegramService.SetWake(remoteUploader.Wake)
+	telegramService.SetImportManager(remoteUploader)
 	telegramService.SetExternalSpeed(ytdlpService.Speed)
 	telegramService.Start(ctx)
 

@@ -305,6 +305,18 @@ func (c *Catalog) TelegramVideoID(ctx context.Context, botID int64, uniqueID str
 // ImportJobFilterActive groups unfinished imports without changing their stored states.
 const ImportJobFilterActive = "active"
 
+const telegramImportFilter = `source_kind = 'telegram' OR (source_kind = 'ytdlp' AND (source_payload LIKE '%"origin":"telegram"%' OR completed_video_id LIKE 'telegram-local-%'))`
+
+// ListTelegramTasks excludes web imports, compacted history and tasks owned by
+// other senders, even when forwarding the same video attached a shared receipt.
+func (c *Catalog) ListTelegramTasks(ctx context.Context, botID, senderID int64, offset, limit int) ([]*RemoteUploadJob, error) {
+	return c.queryImportJobs(ctx, `SELECT `+remoteUploadJobCols+` FROM remote_upload_jobs
+        WHERE json_valid(source_payload) AND stage!='deduped' AND (source_kind='telegram' OR
+              (source_kind='ytdlp' AND json_extract(source_payload,'$.origin')='telegram'))
+          AND json_extract(source_payload,'$.botId')=? AND json_extract(source_payload,'$.senderId')=?
+        ORDER BY sequence DESC LIMIT ? OFFSET ?`, botID, senderID, limit, offset)
+}
+
 func (c *Catalog) ListImportJobs(ctx context.Context, source, stateFilter string, before int64, limit int) ([]*RemoteUploadJob, error) {
 	if limit < 1 || limit > 100 {
 		limit = 30
@@ -314,7 +326,7 @@ func (c *Catalog) ListImportJobs(ctx context.Context, source, stateFilter string
 	switch source {
 	case "":
 	case ImportSourceTelegram:
-		query += ` AND (source_kind = 'telegram' OR (source_kind = 'ytdlp' AND (source_payload LIKE '%"origin":"telegram"%' OR completed_video_id LIKE 'telegram-local-%')))`
+		query += " AND (" + telegramImportFilter + ")"
 	default:
 		query += ` AND source_kind = ?`
 		args = append(args, source)
@@ -330,6 +342,10 @@ func (c *Catalog) ListImportJobs(ctx context.Context, source, stateFilter string
 	}
 	query += ` AND (?=0 OR sequence<?) ORDER BY sequence DESC LIMIT ?`
 	args = append(args, before, before, limit)
+	return c.queryImportJobs(ctx, query, args...)
+}
+
+func (c *Catalog) queryImportJobs(ctx context.Context, query string, args ...any) ([]*RemoteUploadJob, error) {
 	rows, err := c.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -408,10 +424,33 @@ func (c *Catalog) RetryTelegramImport(ctx context.Context, id string, botID int6
 	return tx.Commit()
 }
 
+const telegramReceiptSelect = `SELECT r.bot_id,r.update_id,r.chat_id,r.message_id,r.sender_id,r.job_id,r.job_ids,r.duplicate_job_ids,
+        r.response,r.reply_id,r.delivered,r.attempts`
+
+func scanTelegramReceipt(row rowScanner) (TelegramReceipt, error) {
+	var r TelegramReceipt
+	var ids, duplicates string
+	if err := row.Scan(&r.BotID, &r.UpdateID, &r.ChatID, &r.MessageID, &r.SenderID, &r.JobID, &ids, &duplicates,
+		&r.Response, &r.ReplyID, &r.Delivered, &r.Attempts); err != nil {
+		return r, err
+	}
+	if err := json.Unmarshal([]byte(ids), &r.JobIDs); err != nil {
+		return r, err
+	}
+	err := json.Unmarshal([]byte(duplicates), &r.DuplicateJobIDs)
+	return r, err
+}
+
+// TelegramReceiptByReply binds an inline keyboard to the private chat, bot and
+// actual reply, never to a user-provided job identifier.
+func (c *Catalog) TelegramReceiptByReply(ctx context.Context, botID, senderID, replyID int64) (TelegramReceipt, error) {
+	return scanTelegramReceipt(c.db.QueryRowContext(ctx, telegramReceiptSelect+`
+        FROM telegram_receipts r WHERE r.bot_id=? AND r.chat_id=? AND r.sender_id=? AND r.reply_id=?
+        AND r.delivered!='expired' AND r.reply_id>0`, botID, senderID, senderID, replyID))
+}
+
 func (c *Catalog) PendingTelegramReceipts(ctx context.Context, botID int64) ([]TelegramReceipt, error) {
-	rows, err := c.db.QueryContext(ctx, `
- SELECT r.bot_id,r.update_id,r.chat_id,r.message_id,r.sender_id,r.job_id,r.job_ids,r.duplicate_job_ids,
-        r.response,r.reply_id,r.delivered,r.attempts
+	rows, err := c.db.QueryContext(ctx, telegramReceiptSelect+`
  FROM telegram_receipts r LEFT JOIN remote_upload_jobs j ON j.id=r.job_id
  WHERE r.bot_id=? AND r.attempts<8 AND r.next_attempt<=? AND r.response!='__ignore__'
  AND (
@@ -429,15 +468,8 @@ func (c *Catalog) PendingTelegramReceipts(ctx context.Context, botID int64) ([]T
 	defer rows.Close()
 	out := []TelegramReceipt{}
 	for rows.Next() {
-		var r TelegramReceipt
-		var jobIDs, duplicateJobIDs string
-		if err := rows.Scan(&r.BotID, &r.UpdateID, &r.ChatID, &r.MessageID, &r.SenderID, &r.JobID, &jobIDs, &duplicateJobIDs, &r.Response, &r.ReplyID, &r.Delivered, &r.Attempts); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal([]byte(jobIDs), &r.JobIDs); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal([]byte(duplicateJobIDs), &r.DuplicateJobIDs); err != nil {
+		r, err := scanTelegramReceipt(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, r)

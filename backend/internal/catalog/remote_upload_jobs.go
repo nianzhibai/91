@@ -567,6 +567,7 @@ UPDATE remote_upload_jobs
 	if affected, err := res.RowsAffected(); err != nil {
 		return err
 	} else if affected == 1 {
+		c.wakeTelegramReceipts(ctx, id)
 		return nil
 	}
 	return ErrRemoteUploadTerminal
@@ -616,7 +617,16 @@ UPDATE remote_upload_jobs
 		}
 		return nil, ErrRemoteUploadInvalidTransition
 	}
+	c.wakeTelegramReceipts(ctx, strings.TrimSpace(id))
 	return c.GetRemoteUploadJob(ctx, id)
+}
+
+// wakeTelegramReceipts makes active Telegram receipts for jobID immediately
+// eligible for their next status edit without bypassing delivery error backoff.
+func (c *Catalog) wakeTelegramReceipts(ctx context.Context, jobID string) {
+	_, _ = c.db.ExecContext(ctx, `UPDATE telegram_receipts SET next_attempt=0
+		WHERE delivered!='expired' AND attempts=0
+		  AND (job_id=? OR (job_ids!='[]' AND EXISTS (SELECT 1 FROM json_each(job_ids) WHERE value=?)))`, jobID, jobID)
 }
 
 // ListInterruptedRemoteUploadArtifacts is intentionally read-only. Startup

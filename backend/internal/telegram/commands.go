@@ -10,21 +10,25 @@ import (
 )
 
 const (
-	commandStart  = "start"
-	commandHelp   = "help"
-	commandID     = "id"
-	commandStatus = "status"
+	commandStart    = "start"
+	commandHelp     = "help"
+	commandID       = "id"
+	commandStatus   = "status"
+	commandTasks    = "tasks"
+	commandDownload = "dl"
 )
 
 // Menu configuration belongs to the receiver session, not the connection probe.
 // Run it independently so a slow or failed registration cannot delay imports.
 func (s *Service) syncCommandMenu(ctx context.Context) {
 	backoff := 10 * time.Second
+	var registered, links bool
 	for ctx.Err() == nil {
 		s.mu.RLock()
 		c, connected := s.client, s.status.State == "connected"
 		s.mu.RUnlock()
-		if c == nil || !connected {
+		enabled := s.externalLinksEnabled()
+		if c == nil || !connected || (registered && enabled == links) {
 			if !wait(ctx, time.Second) {
 				return
 			}
@@ -32,10 +36,15 @@ func (s *Service) syncCommandMenu(ctx context.Context) {
 		}
 
 		requestCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		err := c.SetCommands(requestCtx)
+		err := c.SetCommands(requestCtx, enabled)
 		cancel()
-		if err == nil || ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return
+		}
+		if err == nil {
+			registered, links = true, enabled
+			backoff = 10 * time.Second
+			continue
 		}
 		applog.Warn(ctx, "同步 TG 命令菜单失败，稍后重试", err, "component", applog.ComponentTelegram, "stage", "command_menu")
 		delay := backoff

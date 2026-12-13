@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"slices"
 	"strings"
 	"unicode/utf16"
 
@@ -14,41 +15,43 @@ import (
 	"github.com/nianzhibai/91/backend/internal/ytdlp"
 )
 
-const commandDownload = "dl"
+type externalLink struct {
+	url, title string
+	multiple   bool
+}
 
-func parseExternalLinkMessage(m *message) (rawURL, customTitle string, explicitCommand, ok bool) {
-	if m == nil {
-		return "", "", false, false
-	}
-	trimmed := strings.TrimSpace(m.Text)
-	if trimmed == "" && len(m.URLs) == 0 {
-		return "", "", false, false
-	}
-	if fields := strings.Fields(trimmed); len(fields) > 0 && strings.HasPrefix(fields[0], "/") {
-		cmd := strings.Split(fields[0], "@")[0]
-		if cmd != "/"+commandDownload {
-			return "", "", false, false
+func parseExternalLinkMessage(m *message) (externalLink, bool) {
+	text := strings.TrimSpace(m.Text)
+	explicit := strings.HasPrefix(text, "/")
+	if explicit {
+		cmd := strings.Fields(text)[0]
+		if strings.Split(cmd, "@")[0] != "/"+commandDownload {
+			return externalLink{}, false
 		}
-		rest := strings.TrimSpace(strings.TrimPrefix(trimmed, fields[0]))
-		extracted, found := ytdlp.ExtractExternalURL(rest, m.URLs)
-		if !found {
-			return "", "", true, false
+		text = strings.TrimSpace(strings.TrimPrefix(text, cmd))
+	}
+	urls := ytdlp.ExternalURLs(text, m.URLs)
+	if len(urls) == 0 {
+		return externalLink{}, explicit
+	}
+	link := externalLink{url: urls[0], multiple: len(urls) > 1}
+	if explicit {
+		// Strip longer variants first so a shared URL prefix cannot leave
+		// the next link's query string in the public title.
+		slices.SortFunc(urls, func(a, b string) int { return len(b) - len(a) })
+		for _, raw := range urls {
+			text = strings.ReplaceAll(text, raw, "")
 		}
-		title := strings.TrimSpace(strings.Replace(rest, extracted, "", 1))
-		return extracted, title, true, true
+		link.title = strings.TrimSpace(text)
 	}
-	extracted, found := ytdlp.ExtractExternalURL(trimmed, m.URLs)
-	if !found {
-		return "", "", false, false
-	}
-	return extracted, "", false, true
+	return link, true
 }
 
 func (s *Service) externalLinksEnabled() bool {
 	return s.ytdlpEnabled != nil && s.ytdlpEnabled()
 }
 
-func (s *Service) acceptExternalLink(ctx context.Context, u update, rawURL, customTitle string) error {
+func (s *Service) acceptExternalLink(ctx context.Context, u update, link externalLink) error {
 	m := u.Message
 	receipt := catalog.TelegramReceipt{
 		BotID:     s.BotID(),
@@ -58,16 +61,16 @@ func (s *Service) acceptExternalLink(ctx context.Context, u update, rawURL, cust
 		SenderID:  m.From.ID,
 	}
 	if !s.externalLinksEnabled() {
-		receipt.Response = "外部视频链接解析未启用，请在网站后台配置中开启 ytdlp.enabled"
+		receipt.Response = responseLinksDisabled
 		return s.cat.AcceptTelegramUpdate(ctx, receipt, nil, "", "", s.settings().MaxPendingJobs)
 	}
-	if strings.TrimSpace(rawURL) == "" {
-		receipt.Response = "请在 /dl 后附上有效的视频链接，例如：/dl https://youtu.be/xxxx"
+	if link.url == "" {
+		receipt.Response = "请发送 /dl 视频链接 自定义标题，标题可以省略。示例：/dl https://youtu.be/xxxx 旅行日记"
 		return s.cat.AcceptTelegramUpdate(ctx, receipt, nil, "", "", s.settings().MaxPendingJobs)
 	}
 	// Run pure in-memory URL normalization and literal IP/local-host SSRF checks
 	// so accept() never blocks the MTProto update loop on DNS or network I/O.
-	normalized, sourceLabel, err := ytdlp.ValidateTargetURL(ctx, rawURL, true)
+	normalized, sourceLabel, err := ytdlp.ValidateTargetURL(ctx, link.url, true)
 	if err != nil {
 		receipt.Response = err.Error()
 		return s.cat.AcceptTelegramUpdate(ctx, receipt, nil, "", "", s.settings().MaxPendingJobs)
@@ -84,7 +87,10 @@ func (s *Service) acceptExternalLink(ctx context.Context, u update, rawURL, cust
 		URL:           normalized.String(),
 		StorageTarget: telegramstorage.DriveID,
 		GroupDate:     m.Date,
-		CustomTitle:   strings.TrimSpace(customTitle),
+		CustomTitle:   link.title,
+	}
+	if link.multiple {
+		receipt.Response = catalog.TelegramResponseFirstLink
 	}
 	if err := s.cat.AcceptTelegramExternalLink(ctx, receipt, source, jobID, sourceLabel, s.settings().MaxPendingJobs); err != nil {
 		return err

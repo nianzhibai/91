@@ -18,6 +18,8 @@ const (
 
 	YTDLPOriginTelegram = "telegram"
 	YTDLPOriginWeb      = "web"
+
+	TelegramResponseFirstLink = "first_link"
 )
 
 // YTDLPSource stores metadata for an external video link imported through yt-dlp.
@@ -125,7 +127,7 @@ func (c *Catalog) AcceptTelegramExternalLink(
 		return tx.Commit()
 	}
 
-	if receipt.Response == "" {
+	if receipt.Response == "" || receipt.Response == TelegramResponseFirstLink {
 		var pending int
 		if err := tx.QueryRowContext(
 			ctx,

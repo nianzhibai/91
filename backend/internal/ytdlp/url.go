@@ -61,20 +61,20 @@ func mustPrefixes(values ...string) []netip.Prefix {
 	return out
 }
 
-// ExtractExternalURL finds the first non-Telegram HTTP(S) URL in Telegram
-// message entities or freeform share text (such as Bilibili/Douyin share copy).
-func ExtractExternalURL(text string, entityURLs []string) (string, bool) {
-	for _, candidate := range entityURLs {
-		if cleaned, ok := cleanExtractedURL(candidate); ok {
-			return cleaned, true
+// ExternalURLs preserves entity priority and avoids counting the same link
+// twice when Telegram provides both a URL entity and its visible text.
+func ExternalURLs(text string, entityURLs []string) []string {
+	seen := make(map[string]bool)
+	var urls []string
+	for _, candidates := range [][]string{entityURLs, rawURLPattern.FindAllString(text, 8)} {
+		for _, raw := range candidates {
+			if u, ok := cleanExtractedURL(raw); ok && !seen[u] {
+				urls = append(urls, u)
+				seen[u] = true
+			}
 		}
 	}
-	for _, match := range rawURLPattern.FindAllString(text, 8) {
-		if cleaned, ok := cleanExtractedURL(match); ok {
-			return cleaned, true
-		}
-	}
-	return "", false
+	return urls
 }
 
 func cleanExtractedURL(raw string) (string, bool) {

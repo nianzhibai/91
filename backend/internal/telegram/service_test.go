@@ -15,6 +15,7 @@ import (
 )
 
 type fakeTransport struct {
+	answer   func(int64, string)
 	run      func(context.Context, func(user) error, func(context.Context, []update) error, func(bool)) error
 	download func(context.Context, string, io.WriterAt) error
 	resolve  func(context.Context, messageLink) ([]*message, error)
@@ -31,6 +32,12 @@ func (f *fakeTransport) Run(ctx context.Context, ready func(user) error, handle 
 	}
 	<-ctx.Done()
 	return ctx.Err()
+}
+func (f *fakeTransport) AnswerCallback(ctx context.Context, id int64, text string) error {
+	if f.answer != nil {
+		f.answer(id, text)
+	}
+	return nil
 }
 func (f *fakeTransport) Synced() bool { return true }
 func (f *fakeTransport) ResolveMediaLink(ctx context.Context, link messageLink) ([]*message, error) {
@@ -55,7 +62,7 @@ func (f *fakeTransport) Send(ctx context.Context, r catalog.TelegramReceipt, m b
 	}
 	return 55, nil
 }
-func (f *fakeTransport) SetCommands(ctx context.Context) error {
+func (f *fakeTransport) SetCommands(ctx context.Context, _ bool) error {
 	if f.commands != nil {
 		return f.commands(ctx)
 	}
@@ -137,7 +144,7 @@ func TestQueueLimitsAndBootstrapID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(receipts) != 3 || !strings.Contains(renderReceiptMessage(receipts[1]).text, "队列已满") || !strings.Contains(renderReceiptMessage(receipts[2]).text, "<code>99</code>") {
+	if len(receipts) != 3 || !strings.Contains(renderReceiptMessage(receipts[1], false, "").text, "队列已满") || !strings.Contains(renderReceiptMessage(receipts[2], false, "").text, "<code>99</code>") {
 		t.Fatalf("receipts=%+v", receipts)
 	}
 }

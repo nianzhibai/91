@@ -18,7 +18,7 @@ func TestTelegramExternalLinkRoutingAndRendering(t *testing.T) {
 	enabled := false
 	s.ytdlpEnabled = func() bool { return enabled }
 
-	// Disabled: plain external URL falls through to unsupported_media; explicit /dl explains how to enable.
+	// Disabled: plain URLs and /dl both explain that external imports are unavailable.
 	u1 := videoUpdate(100, 42)
 	u1.Message.Video = nil
 	u1.Message.Text = "https://youtu.be/dQw4w9WgXcQ"
@@ -39,7 +39,7 @@ func TestTelegramExternalLinkRoutingAndRendering(t *testing.T) {
 	if err != nil || len(receipts) != 2 {
 		t.Fatalf("unexpected receipts: %+v err=%v", receipts, err)
 	}
-	if receipts[0].Response != responseUnsupported || !strings.Contains(receipts[1].Response, "ytdlp.enabled") {
+	if receipts[0].Response != responseLinksDisabled || receipts[1].Response != responseLinksDisabled {
 		t.Fatalf("unexpected disabled responses: %+v", receipts)
 	}
 
@@ -86,7 +86,7 @@ func TestTelegramExternalLinkRoutingAndRendering(t *testing.T) {
 		{catalog.RemoteUploadQueued, "ytdlp_queued", "已加入解析队列"},
 		{catalog.RemoteUploadDownloading, "ytdlp_extracting", "正在解析视频链接"},
 		{catalog.RemoteUploadDownloading, "ytdlp_downloading", "正在下载外部视频"},
-		{catalog.RemoteUploadDownloading, "ytdlp_remuxing", "正在合并封装视频"},
+		{catalog.RemoteUploadDownloading, "ytdlp_remuxing", "正在处理视频"},
 	} {
 		j := &catalog.RemoteUploadJob{
 			ID: "ytdlp-x", SourceKind: catalog.ImportSourceYTDLP, SourceLabel: "YouTube",
@@ -113,5 +113,29 @@ func TestExtractMessageEntityURLsWithUTF16Offsets(t *testing.T) {
 	})
 	if len(urls) != 2 || urls[0] != link || urls[1] != "https://x.com/u/status/1" {
 		t.Fatalf("UTF-16 URL extraction mismatch: %v", urls)
+	}
+}
+
+func TestMultipleLinksNotifyWithoutImportingOrEchoingTheRest(t *testing.T) {
+	s, cat := testService(t)
+	ctx := context.Background()
+	s.ytdlpEnabled = func() bool { return true }
+	u := videoUpdate(11, 42)
+	u.Message.Video = nil
+	u.Message.Text = "/dl https://example.com/one https://example.com/one?token=SECRET 标题"
+	if err := s.accept(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := cat.ListTelegramTasks(ctx, 123, 42, 0, 10)
+	if err != nil || len(jobs) != 1 || jobs[0].RequestedTitle != "标题" {
+		t.Fatalf("jobs=%v err=%v", jobs, err)
+	}
+	src, err := catalog.DecodeYTDLPSource(jobs[0])
+	if err != nil || src.URL != "https://example.com/one" {
+		t.Fatal("unexpected external source", err)
+	}
+	rs, err := cat.PendingTelegramReceipts(ctx, 123)
+	if err != nil || len(rs) != 1 || rs[0].Response != catalog.TelegramResponseFirstLink {
+		t.Fatalf("missing first-link notice: %v %v", rs, err)
 	}
 }

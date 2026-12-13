@@ -25,17 +25,16 @@ import (
 )
 
 func TestExtractAndNormalizeExternalURLs(t *testing.T) {
-	u, ok := ExtractExternalURL("【超清合集】快来看看 https://b23.tv/BV1xx411c7mD】 复制打开", nil)
-	if !ok || u != "https://b23.tv/BV1xx411c7mD" {
-		t.Fatalf("unexpected share URL extraction: ok=%v url=%q", ok, u)
+	urls := ExternalURLs("【超清合集】快来看看 https://b23.tv/BV1xx411c7mD】 复制打开", nil)
+	if len(urls) != 1 || urls[0] != "https://b23.tv/BV1xx411c7mD" {
+		t.Fatalf("unexpected share URL extraction: %q", urls)
 	}
-	if _, ok := ExtractExternalURL("https://t.me/channel/123", nil); ok {
+	if len(ExternalURLs("https://t.me/channel/123", nil)) != 0 {
 		t.Fatal("Telegram message link should not be treated as external URL")
 	}
-	// Entity URL takes priority over raw text.
-	u, ok = ExtractExternalURL("点击观看", []string{"https://fxtwitter.com/user/status/123456"})
-	if !ok || u != "https://fxtwitter.com/user/status/123456" {
-		t.Fatalf("entity URL extraction failed: ok=%v url=%q", ok, u)
+	urls = ExternalURLs("https://example.com/a https://fxtwitter.com/user/status/123456", []string{"https://fxtwitter.com/user/status/123456"})
+	if len(urls) != 2 || urls[0] != "https://fxtwitter.com/user/status/123456" || urls[1] != "https://example.com/a" {
+		t.Fatalf("entity priority or deduplication failed: %q", urls)
 	}
 
 	norm, label, err := NormalizeURL("https://fxtwitter.com/alice/status/999?s=20#frag")

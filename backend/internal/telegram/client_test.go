@@ -302,3 +302,54 @@ func TestTelegramProxyRoutesPrimaryMediaAndCDNConnections(t *testing.T) {
 		}
 	}
 }
+
+func TestPrivateCommandKeyboardRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	s, cat := testService(t)
+	state, err := openRuntimeState(filepath.Join(t.TempDir(), "state.json"), func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var data []byte
+	var edited, answered bool
+	c := &mtprotoClient{state: state, api: tg.NewClient(mt.InvokeFunc(func(_ context.Context, input bin.Encoder, output bin.Decoder) error {
+		switch req := input.(type) {
+		case *tg.MessagesSendMessageRequest:
+			rows := req.ReplyMarkup.(*tg.ReplyInlineMarkup).Rows
+			data = rows[0].Buttons[0].Type.(*tg.InlineButtonTypeCallback).Data
+			output.(*tg.UpdatesBox).Updates = &tg.UpdateShortSentMessage{ID: 55}
+		case *tg.MessagesEditMessageRequest:
+			edited = req.ID == 55 && req.Peer.(*tg.InputPeerUser).UserID == 42 && strings.Contains(req.Message, "我的任务")
+			output.(*tg.UpdatesBox).Updates = &tg.Updates{}
+		case *tg.MessagesSetBotCallbackAnswerRequest:
+			answered = req.QueryID == 789
+			output.(*tg.BoolBox).Bool = &tg.BoolTrue{}
+		default:
+			t.Fatalf("unexpected call %T", req)
+		}
+		return nil
+	}))}
+	u := videoUpdate(7, 42)
+	u.Message.Video = nil
+	u.Message.Text = "/start"
+	if err := s.accept(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	rs, err := cat.PendingTelegramReceipts(ctx, 123)
+	if err != nil || len(rs) != 1 {
+		t.Fatal(err)
+	}
+	s.notifyOne(ctx, c, rs[0])
+	batch, err := c.normalize(ctx, &tg.Updates{Updates: []tg.UpdateClass{
+		&tg.UpdateBotCallbackQuery{UserID: 42, Peer: &tg.PeerUser{UserID: 42}, MsgID: 55, QueryID: 789, Data: data},
+		&tg.UpdateBotCallbackQuery{UserID: 99, Peer: &tg.PeerUser{UserID: 42}, MsgID: 55, Data: data},
+		&tg.UpdateBotCallbackQuery{UserID: 42, Peer: &tg.PeerChat{ChatID: 42}, MsgID: 55, Data: data},
+	}})
+	if err != nil || len(batch) != 1 || batch[0].Callback == nil {
+		t.Fatalf("callback filter: %v %v", batch, err)
+	}
+	s.handleCallback(ctx, c, *batch[0].Callback)
+	if !edited || !answered {
+		t.Fatalf("edited %t, answered %t", edited, answered)
+	}
+}

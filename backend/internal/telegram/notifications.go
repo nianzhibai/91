@@ -32,8 +32,14 @@ func (s *Service) notify(ctx context.Context) {
 				}
 			}
 		}
-		if !wait(ctx, 2*time.Second) {
+		t := time.NewTimer(2 * time.Second)
+		select {
+		case <-ctx.Done():
+			t.Stop()
 			return
+		case <-t.C:
+		case <-s.notifyWake:
+			t.Stop()
 		}
 	}
 }
@@ -54,27 +60,17 @@ func (s *Service) jobSpeed(j *catalog.RemoteUploadJob, now time.Time) int64 {
 }
 
 func (s *Service) notifyOne(ctx context.Context, c transport, r catalog.TelegramReceipt) {
-	message, state := renderReceiptMessage(r), "replied"
+	var message botMessage
+	state := "replied"
 	if len(r.JobIDs) > 0 {
-		jobs := make([]*catalog.RemoteUploadJob, 0, len(r.JobIDs))
-		jobByID := make(map[string]*catalog.RemoteUploadJob, len(r.JobIDs))
-		terminal := true
-		for _, id := range r.JobIDs {
-			job, err := s.cat.GetRemoteUploadJob(ctx, id)
-			if err != nil {
-				return
-			}
-			jobs = append(jobs, job)
-			jobByID[job.ID] = job
-			terminal = terminal && job.Terminal()
+		jobs, terminal, err := s.groupJobs(ctx, r)
+		if err != nil {
+			return
 		}
-		now := time.Now()
-		message = renderMediaGroupMessage(jobs, r.DuplicateJobIDs, s.settings().SiteBaseURL, func(id string) int64 {
-			return s.jobSpeed(jobByID[id], now)
-		})
+		message = s.groupSummary(r, jobs, terminal)
 		state = "group:terminal"
 		if !terminal {
-			state = fmt.Sprintf("progress:%x", sha256.Sum256([]byte(message.text)))
+			state = ""
 		}
 	} else if r.JobID != "" {
 		j, err := s.cat.GetRemoteUploadJob(ctx, r.JobID)
@@ -85,25 +81,43 @@ func (s *Service) notifyOne(ctx context.Context, c transport, r catalog.Telegram
 		if slices.Contains(r.DuplicateJobIDs, j.ID) {
 			message = renderDuplicateImportMessage(j, s.settings().SiteBaseURL)
 		}
-		state = j.State
-		if !j.Terminal() {
-			// Persist the rendered content identity so restarts and unchanged
-			// progress do not cause duplicate edits.
-			state = fmt.Sprintf("progress:%x", sha256.Sum256([]byte(message.text)))
-		}
-	} else if r.Response == responseStatus {
-		message = renderReceiptMessage(catalog.TelegramReceipt{Response: responseNeedsAccess, SenderID: r.SenderID})
-		if s.Allowed(r.SenderID) {
-			var err error
-			message, err = s.statusMessage(ctx, time.Now())
-			if err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				applog.Warn(ctx, "读取 TG 转存统计失败", err, "component", applog.ComponentTelegram, "stage", "status")
-				message = botMessage{text: "⚠️ 暂时无法读取转存统计，请稍后重试 /status。"}
+		if j.State == catalog.RemoteUploadQueued && j.Stage != "retry_wait" && !j.CancelRequested {
+			if n, err := s.cat.TelegramQueueAhead(ctx, j); err == nil && n > 0 {
+				message.text += fmt.Sprintf("\n同类任务中，前面还有 %d 个", n)
 			}
 		}
+		if b := s.jobControl(j, r.SenderID); b.data != "" {
+			message.addRow(b)
+		}
+		state = j.State
+		if !j.Terminal() {
+			state = ""
+		}
+	} else {
+		if !s.Allowed(r.SenderID) && r.Response != responseUserID {
+			r.Response = responseNeedsAccess
+		}
+		var err error
+		message, err = s.commandMessage(ctx, r)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			applog.Warn(ctx, "读取 Telegram 任务信息失败", err, "component", applog.ComponentTelegram, "stage", r.Response)
+			message = botMessage{text: "⚠️ 暂时无法读取任务，请稍后重试 /tasks。"}
+			if r.Response == responseStatus {
+				message.text = "⚠️ 暂时无法读取保存统计，请稍后重试 /status。"
+			}
+		}
+	}
+	if r.Response == catalog.TelegramResponseFirstLink {
+		message.text += "\n\n本次只处理第一个链接。其余链接请分开发送。"
+	}
+	if state == "" {
+		// Keep unchanged progress idempotent, including its available actions.
+		digest := sha256.New()
+		fmt.Fprint(digest, message.text, message.rows)
+		state = fmt.Sprintf("progress:%x", digest.Sum(nil))
 	}
 	if r.Delivered == state {
 		// Move unchanged tasks behind other eligible receipts as well.

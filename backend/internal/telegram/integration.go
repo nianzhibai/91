@@ -22,7 +22,7 @@ type Integration struct {
 	mu            sync.RWMutex
 	active        *Service
 	status        Status
-	wake          func()
+	imports       *mediaimport.Manager
 	externalSpeed func(string, time.Time) int64
 	newTransport  transportFactory
 	cancel        context.CancelFunc
@@ -34,7 +34,9 @@ func NewIntegration(cat *catalog.Catalog, manager *config.Manager, uploadDir str
 	return &Integration{cat: cat, configManager: manager, uploadDir: uploadDir, reserve: reserve,
 		status: Status{State: "disabled", Config: cfg}, newTransport: newMTProtoClient}
 }
-func (i *Integration) SetWake(wake func()) { i.mu.Lock(); i.wake = wake; i.mu.Unlock() }
+
+// SetImportManager binds task controls before the receiver starts.
+func (i *Integration) SetImportManager(m *mediaimport.Manager) { i.imports = m }
 func (i *Integration) SetExternalSpeed(fn func(string, time.Time) int64) {
 	i.mu.Lock()
 	i.externalSpeed = fn
@@ -157,11 +159,13 @@ func (i *Integration) reconcile(ctx context.Context) {
 		s.statusTimezone = func() string { return i.configManager.LiveSettings().NightlyTimezone }
 		s.ytdlpEnabled = func() bool { return i.configManager.YTDLPSettings().Enabled }
 		i.mu.RLock()
-		wake := i.wake
 		extSpeed := i.externalSpeed
 		i.mu.RUnlock()
 		s.externalSpeed = extSpeed
-		s.SetWake(wake)
+		if i.imports != nil {
+			s.SetWake(i.imports.Wake)
+			s.cancelImport = i.imports.Cancel
+		}
 		s.setState("connecting", nil)
 		s.Start(ctx)
 		i.mu.Lock()

@@ -320,7 +320,7 @@ func TestLinkAdmissionChecksAccessSizeAndCancellation(t *testing.T) {
 			}
 			if mode == "unavailable" || mode == "timeout" {
 				receipts, err := cat.PendingTelegramReceipts(context.Background(), 123)
-				if err != nil || len(receipts) != 1 || strings.Contains(renderReceiptMessage(receipts[0]).text, "SECRET") {
+				if err != nil || len(receipts) != 1 || strings.Contains(renderReceiptMessage(receipts[0], false, "").text, "SECRET") {
 					t.Fatalf("invalid link error receipt: %+v %v", receipts, err)
 				}
 			}

@@ -57,7 +57,7 @@ func TestStatusCommandUsesGlobalLiveCountsWithoutCreatingImport(t *testing.T) {
 	s.notifyOne(ctx, c, receipts[0])
 	text := <-sent
 	assertValidMessage(t, text)
-	for _, expected := range []string{"转存统计", "进行中：1 个", "今日成功：1 个", "累计成功：1 个"} {
+	for _, expected := range []string{"保存统计", "进行中：1 个", "今日成功：1 个", "累计成功：1 个"} {
 		if !strings.Contains(text, expected) {
 			t.Fatalf("status missing %q: %s", expected, text)
 		}
@@ -144,7 +144,7 @@ func TestStatusNotificationReportsQueryFailure(t *testing.T) {
 		BotID: 123, ChatID: 42, MessageID: 1, SenderID: 42, Response: responseStatus,
 	})
 	text := <-sent
-	if !strings.Contains(text, "暂时无法读取转存统计") || strings.Contains(text, "成功：0") || strings.Contains(text, "database") {
+	if !strings.Contains(text, "暂时无法读取保存统计") || strings.Contains(text, "成功：0") || strings.Contains(text, "database") {
 		t.Fatalf("query failure produced misleading statistics or exposed internal errors: %s", text)
 	}
 }

@@ -73,7 +73,7 @@ VALUES(?,'http',?,?,?,?)`, "http-"+state, state, now.UnixMilli(), now.UnixMilli(
 			t.Fatal(err)
 		}
 	}
-	want := TelegramImportStats{Active: 4, TodayCompleted: 1, TotalCompleted: 3}
+	want := TelegramImportStats{Active: 4, Queued: 1, TodayCompleted: 1, TodayFailed: 1, TotalCompleted: 3}
 	assertStats(want)
 	if err := c.CompactTelegramHistory(ctx, now.AddDate(0, 0, -30)); err != nil {
 		t.Fatal(err)
@@ -115,5 +115,39 @@ VALUES(?,'telegram','completed',?,?,?)`, n, finished.UnixMilli(), start.Add(-tim
 				t.Fatalf("statistics = %+v, error = %v; want %+v", got, err, want)
 			}
 		})
+	}
+}
+
+func TestPersonalTelegramTasksRespectBotAndHistoryBoundaries(t *testing.T) {
+	c := telegramTestCatalog(t)
+	ctx := context.Background()
+	now := time.Now()
+	for i, bot := range []int64{123, 456} {
+		id := []string{"mine", "other"}[i]
+		r := TelegramReceipt{BotID: bot, ChatID: 42, SenderID: 42, MessageID: 1, UpdateID: 1}
+		src := &TelegramSource{BotID: bot, SenderID: 42, FileID: id, UniqueID: id}
+		if err := c.AcceptTelegramUpdate(ctx, r, src, id, id, 10); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.FailRemoteUploadJob(ctx, id, "failed"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.AcceptTelegramUpdate(ctx, TelegramReceipt{BotID: 123, ChatID: 42, SenderID: 42, MessageID: 2, UpdateID: 2, DuplicateJobIDs: []string{"a", "b"}}, nil, "", "", 10); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := c.CountTelegramImports(ctx, now)
+	if err != nil || stats.TodaySkipped != 2 || stats.TodayFailed != 2 {
+		t.Fatalf("global stats: %+v %v", stats, err)
+	}
+	jobs, err := c.ListTelegramTasks(ctx, 123, 42, 0, 10)
+	if err != nil || len(jobs) != 1 || jobs[0].ID != "mine" {
+		t.Fatalf("personal listing: %+v %v", jobs, err)
+	}
+	if err := c.CompactTelegramHistory(ctx, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if jobs, err := c.ListTelegramTasks(ctx, 123, 42, 0, 10); err != nil || len(jobs) != 0 {
+		t.Fatalf("compacted jobs: %+v %v", jobs, err)
 	}
 }

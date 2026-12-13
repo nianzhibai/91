@@ -73,13 +73,13 @@ func classifyCommandError(err error, stderr string, timedOut, idleTimedOut, disk
 	}
 	if idleTimedOut {
 		return &mediaimport.SourceError{
-			Message:    "外部视频下载长时间无进度，将自动重试",
+			Message:    "外部视频下载长时间无进度",
 			RetryAfter: 15 * time.Second,
 		}
 	}
 	if timedOut || errors.Is(err, context.DeadlineExceeded) {
 		return &mediaimport.SourceError{
-			Message:    "外部视频解析或下载超时，将自动重试",
+			Message:    "外部视频解析或下载超时",
 			RetryAfter: 15 * time.Second,
 		}
 	}
@@ -158,7 +158,7 @@ func classifyCommandError(err error, stderr string, timedOut, idleTimedOut, disk
 		strings.Contains(lower, "too many requests"),
 		strings.Contains(lower, "rate limit"):
 		return &mediaimport.SourceError{
-			Message:    "目标站点触发限流，稍后自动重试",
+			Message:    "目标站点触发限流",
 			RetryAfter: time.Minute,
 		}
 	case strings.Contains(lower, "impersonate target"),
@@ -178,7 +178,7 @@ func classifyCommandError(err error, stderr string, timedOut, idleTimedOut, disk
 		status == "503",
 		status == "504":
 		return &mediaimport.SourceError{
-			Message:    "外部视频连接或下载中断，将自动重试",
+			Message:    "外部视频连接或下载中断",
 			RetryAfter: 15 * time.Second,
 		}
 	default:

@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -47,16 +48,15 @@ func assertValidMessage(t *testing.T, text string) string {
 func TestImportMessagesKeepStatusTitleAndActionsDistinct(t *testing.T) {
 	for _, tc := range []struct {
 		state, heading string
-		wantTask       bool
 		wantLink       bool
 	}{
-		{catalog.RemoteUploadQueued, "已加入队列", false, false},
-		{catalog.RemoteUploadDownloading, "正在从 TG 获取视频", false, false},
-		{catalog.RemoteUploadValidating, "正在校验视频", false, false},
-		{catalog.RemoteUploadSaving, "正在入库", false, false},
-		{catalog.RemoteUploadCompleted, "已保存", false, true},
-		{catalog.RemoteUploadFailed, "保存失败", true, false},
-		{catalog.RemoteUploadCanceled, "已取消保存", false, false},
+		{catalog.RemoteUploadQueued, "已加入队列", false},
+		{catalog.RemoteUploadDownloading, "正在从 Telegram 下载视频", false},
+		{catalog.RemoteUploadValidating, "正在校验视频", false},
+		{catalog.RemoteUploadSaving, "正在保存到媒体库", false},
+		{catalog.RemoteUploadCompleted, "已保存", true},
+		{catalog.RemoteUploadFailed, "保存失败", false},
+		{catalog.RemoteUploadCanceled, "已取消保存", false},
 	} {
 		t.Run(tc.state, func(t *testing.T) {
 			job := &catalog.RemoteUploadJob{
@@ -75,7 +75,7 @@ func TestImportMessagesKeepStatusTitleAndActionsDistinct(t *testing.T) {
 			if tc.state == catalog.RemoteUploadDownloading && !strings.Contains(message.text, "<code>██████░░░░░░  50%</code>\n50 B / 100 B\n速度：8.0 MiB/s") {
 				t.Fatalf("missing visual download progress: %s", message.text)
 			}
-			if strings.Contains(message.text, "<code>tg-task</code>") != tc.wantTask {
+			if strings.Contains(message.text, job.ID) {
 				t.Fatalf("task ID visibility: %s", message.text)
 			}
 			if (message.videoURL != "") != tc.wantLink {
@@ -96,14 +96,14 @@ func TestMessagesBoundAndEscapeDynamicContent(t *testing.T) {
 	job := &catalog.RemoteUploadJob{State: catalog.RemoteUploadFailed, ID: input, ResolvedTitle: input, ErrorMessage: input}
 	message := renderImportMessage(job, "", -1)
 	plain := assertValidMessage(t, message.text)
-	if strings.Count(plain, "…") != 3 || strings.Count(plain, "\n") > 8 {
+	if strings.Count(plain, "…") != 2 || strings.Count(plain, "\n") > 8 {
 		t.Fatalf("dynamic fields broke the compact layout: %s", plain)
 	}
-	plain = assertValidMessage(t, renderReceiptMessage(catalog.TelegramReceipt{Response: input}).text)
+	plain = assertValidMessage(t, renderReceiptMessage(catalog.TelegramReceipt{Response: input}, false, "").text)
 	if !strings.HasSuffix(plain, "…") {
 		t.Fatal("long receipt text was not truncated")
 	}
-	message = renderReceiptMessage(catalog.TelegramReceipt{Response: `<b>不是标题</b> & "原文"`})
+	message = renderReceiptMessage(catalog.TelegramReceipt{Response: `<b>不是标题</b> & "原文"`}, false, "")
 	if plain := assertValidMessage(t, message.text); !strings.Contains(plain, `<b>不是标题</b> & "原文"`) {
 		t.Fatalf("stored plain text was interpreted as HTML: %s", plain)
 	}
@@ -200,17 +200,17 @@ func TestCommandsAndMediaHintsRespectAccess(t *testing.T) {
 		userID                  int64
 		want                    string
 	}{
-		{"start", "/start", "private", 42, "保存视频到91"},
-		{"help", "/help", "private", 42, "视频附带的完整说明"},
-		{"addressed help", "/help@test_bot", "private", 42, "保存视频到91"},
-		{"start argument", "/start welcome", "private", 42, "保存视频到91"},
+		{"start", "/start", "private", 42, "91 视频助手"},
+		{"help", "/help", "private", 42, "视频说明会作为标题"},
+		{"addressed help", "/help@test_bot", "private", 42, "如何保存视频"},
+		{"start argument", "/start welcome", "private", 42, "91 视频助手"},
 		{"id", "/id", "private", 42, "<code>42</code>"},
 		{"bootstrap id", "/id@test_bot", "private", 99, "<code>99</code>"},
 		{"unauthorized start", "/start", "private", 99, "需要开通权限"},
 		{"unauthorized help", "/help", "private", 99, "需要开通权限"},
 		{"unauthorized status", "/status", "private", 99, "需要开通权限"},
 		{"unsupported", "https://example.com/video/1", "private", 42, "请发送视频"},
-		{"unknown command", "/unknown", "private", 42, "请发送视频"},
+		{"unknown command", "/unknown", "private", 42, "未识别"},
 		{"unauthorized media", "", "private", 99, ""},
 		{"group id", "/id", "group", 42, ""},
 		{"group help", "/help", "group", 42, ""},
@@ -233,11 +233,36 @@ func TestCommandsAndMediaHintsRespectAccess(t *testing.T) {
 				}
 				return
 			}
-			message := renderReceiptMessage(input.Receipt)
+			message := renderReceiptMessage(input.Receipt, false, "")
 			assertValidMessage(t, message.text)
 			if !strings.Contains(message.text, tc.want) {
 				t.Fatalf("response missing %q: %s", tc.want, message.text)
 			}
 		})
+	}
+}
+
+func TestRetryMessagesDistinguishScheduledFromExhausted(t *testing.T) {
+	j := &catalog.RemoteUploadJob{State: catalog.RemoteUploadQueued, Stage: "retry_wait", RetryCount: 2,
+		NextAttempt: time.Now().Add(2 * time.Minute).UnixMilli(), ErrorMessage: "连接中断，将自动重试"}
+	waiting := renderImportMessage(j, "", 0)
+	if !strings.Contains(waiting.text, "2/3") || !strings.Contains(waiting.text, "连接中断") || !strings.Contains(waiting.text, "约 2 分钟后再试") {
+		t.Fatal(waiting.text)
+	}
+	// Coarse buckets must stay stable across 5-second notification ticks.
+	j.NextAttempt = time.Now().Add(2*time.Minute - 5*time.Second).UnixMilli()
+	if got := renderImportMessage(j, "", 0).text; got != waiting.text {
+		t.Fatalf("retry_wait text churned across 5s tick:\n%s\n---\n%s", waiting.text, got)
+	}
+	if retryWaitText(55*time.Second) != retryWaitText(10*time.Second) ||
+		retryWaitText(0) != "，即将重试" || retryWaitText(59*time.Minute+time.Second) != "，约 1 小时后再试" {
+		t.Fatalf("unexpected retry wait buckets: 55s=%q 10s=%q 0=%q 59m1s=%q",
+			retryWaitText(55*time.Second), retryWaitText(10*time.Second), retryWaitText(0), retryWaitText(59*time.Minute+time.Second))
+	}
+	j.State = catalog.RemoteUploadFailed
+	j.RetryCount = 3
+	failed := renderImportMessage(j, "", 0)
+	if strings.Contains(failed.text, "将自动重试") || !strings.Contains(failed.text, "3 次") {
+		t.Fatal(failed.text)
 	}
 }

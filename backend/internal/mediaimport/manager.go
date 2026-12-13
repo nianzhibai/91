@@ -289,6 +289,10 @@ func (m *Manager) signal() {
 	}
 }
 
+var importBackoff = [...]time.Duration{10 * time.Second, time.Minute, 5 * time.Minute}
+
+const MaxImportRetries = len(importBackoff)
+
 func (m *Manager) sourceCapacity(kind string) int {
 	if kind == catalog.ImportSourceHTTP {
 		return 1
@@ -445,14 +449,13 @@ func (m *Manager) process(job *catalog.RemoteUploadJob) {
 	}
 
 	var sourceErr *SourceError
-	if errors.As(err, &sourceErr) && (sourceErr.WaitForAvailability || (sourceErr.RetryAfter > 0 && job.RetryCount < 3)) {
+	if errors.As(err, &sourceErr) && (sourceErr.WaitForAvailability || (sourceErr.RetryAfter > 0 && job.RetryCount < MaxImportRetries)) {
 		delay := sourceErr.RetryAfter
 		if delay <= 0 {
 			delay = time.Minute
 		}
-		backoff := []time.Duration{10 * time.Second, time.Minute, 5 * time.Minute}
-		if job.RetryCount < 3 && delay < backoff[job.RetryCount] {
-			delay = backoff[job.RetryCount]
+		if job.RetryCount < MaxImportRetries && delay < importBackoff[job.RetryCount] {
+			delay = importBackoff[job.RetryCount]
 		}
 		if delayErr := m.catalog.DelayImport(cleanupCtx, job.ID, sourceErr.Message, delay, !sourceErr.WaitForAvailability); delayErr != nil {
 			if errors.Is(delayErr, catalog.ErrRemoteUploadCanceled) || (current != nil && current.CancelRequested) {

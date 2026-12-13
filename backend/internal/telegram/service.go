@@ -35,6 +35,7 @@ type Status struct {
 }
 type Service struct {
 	wakeImports      func()
+	cancelImport     func(context.Context, string) (*catalog.RemoteUploadJob, error)
 	statusTimezone   func() string // Optional live timezone provider, assigned before Start.
 	ytdlpEnabled     func() bool
 	externalSpeed    func(string, time.Time) int64
@@ -51,12 +52,13 @@ type Service struct {
 	newTransport     transportFactory
 	downloadProgress downloadProgress
 	botID            int64
+	notifyWake       chan struct{}
 	wg               sync.WaitGroup
 	cancel           context.CancelFunc
 }
 
 func New(cfg config.Telegram, token string, cat *catalog.Catalog, uploadDir string, reserve int64) *Service {
-	return &Service{cfg: cfg, token: token, cat: cat, uploadDir: uploadDir, reserve: reserve, status: Status{Enabled: cfg.Enabled, State: "disabled", Config: cfg}, newTransport: newMTProtoClient}
+	return &Service{cfg: cfg, token: token, cat: cat, uploadDir: uploadDir, reserve: reserve, status: Status{Enabled: cfg.Enabled, State: "disabled", Config: cfg}, newTransport: newMTProtoClient, notifyWake: make(chan struct{}, 1)}
 }
 func (s *Service) SetWake(wake func()) { s.mu.Lock(); s.wakeImports = wake; s.mu.Unlock() }
 
@@ -190,12 +192,13 @@ func (s *Service) receive(ctx context.Context) {
 					s.setState("connected", nil)
 					return nil
 				}, func(ctx context.Context, updates []update) error {
-					// A complete batch is durable before albums can be flushed.
-					s.mediaGroupMu.Lock()
-					defer s.mediaGroupMu.Unlock()
+					if err := s.acceptBatch(ctx, updates); err != nil {
+						return err
+					}
+					// A replay of an incomplete batch must not repeat button actions.
 					for _, u := range updates {
-						if err := s.accept(ctx, u); err != nil {
-							return err
+						if u.Callback != nil {
+							s.handleCallback(ctx, c, *u.Callback)
 						}
 					}
 					s.mu.Lock()
@@ -235,6 +238,20 @@ func (s *Service) receive(ctx context.Context) {
 	}
 }
 
+// A complete batch is durable before albums can be flushed.
+func (s *Service) acceptBatch(ctx context.Context, batch []update) error {
+	s.mediaGroupMu.Lock()
+	defer s.mediaGroupMu.Unlock()
+	for _, u := range batch {
+		if u.Callback == nil {
+			if err := s.accept(ctx, u); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Service) accept(ctx context.Context, u update) error {
 	// Keep the fallback timestamp in the buffered message too, so collecting an
 	// album or restarting the receiver does not change an untitled video's name.
@@ -248,12 +265,8 @@ func (s *Service) accept(ctx context.Context, u update) error {
 		if link, ok := parseMessageLink(m.Text); ok {
 			return s.acceptMessageLink(ctx, u, link)
 		}
-		if rawURL, customTitle, explicitCmd, ok := parseExternalLinkMessage(m); ok {
-			if explicitCmd || s.externalLinksEnabled() {
-				return s.acceptExternalLink(ctx, u, rawURL, customTitle)
-			}
-		} else if explicitCmd {
-			return s.acceptExternalLink(ctx, u, "", "")
+		if link, ok := parseExternalLinkMessage(m); ok {
+			return s.acceptExternalLink(ctx, u, link)
 		}
 	}
 	input, err := s.prepareImport(ctx, u)
@@ -281,22 +294,29 @@ func (s *Service) prepareImport(ctx context.Context, u update) (catalog.Telegram
 			if fields := strings.Fields(m.Text); len(fields) > 0 {
 				command = strings.Split(fields[0], "@")[0]
 			}
-			if command == "/"+commandID {
+			switch {
+			case command == "/"+commandID:
 				r.Response = responseUserID
-			} else if command == "/"+commandStart || command == "/"+commandHelp {
-				r.Response = responseNeedsAccess
-				if s.Allowed(m.From.ID) {
-					r.Response = responseHelp
+			case !s.Allowed(m.From.ID):
+				switch command {
+				case "/" + commandStart, "/" + commandHelp, "/" + commandTasks, "/" + commandStatus, "/" + commandDownload:
+					r.Response = responseNeedsAccess
 				}
-			} else if command == "/"+commandStatus {
-				r.Response = responseNeedsAccess
-				if s.Allowed(m.From.ID) {
-					r.Response = responseStatus
-				}
-			} else if s.Allowed(m.From.ID) {
+			case command == "/"+commandStart:
+				r.Response = responseStart
+			case command == "/"+commandHelp:
+				r.Response = responseHelp
+			case command == "/"+commandTasks:
+				r.Response = responseTasks
+			case command == "/"+commandStatus:
+				r.Response = responseStatus
+			case strings.HasPrefix(command, "/"):
+				r.Response = responseUnknownCommand
+			case videoMedia(m) == nil && embeddedMessageLink.MatchString(m.Text):
+				r.Response = responseInvalidLink
+			default:
 				r.Response = responseUnsupported
-				file := videoMedia(m)
-				if file != nil {
+				if file := videoMedia(m); file != nil {
 					r.Response = ""
 					if file.FileID == "" || file.UniqueID == "" {
 						r.Response = "视频文件信息不完整，请重新发送"
@@ -326,6 +346,15 @@ func (s *Service) wakeImportWorker() {
 	s.mu.RUnlock()
 	if wake != nil {
 		wake()
+	}
+}
+func (s *Service) wakeNotify() {
+	if s.notifyWake == nil {
+		return
+	}
+	select {
+	case s.notifyWake <- struct{}{}:
+	default:
 	}
 }
 func (s *Service) invalidateMissingVideo(ctx context.Context, botID int64, unique string) error {

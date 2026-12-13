@@ -239,7 +239,7 @@ func TestMediaGroupPhotoOnlyRepliesOnceAndStandalonePhotoStillReplies(t *testing
 		t.Fatalf("receipts=%v err=%v", receipts, err)
 	}
 	for _, r := range receipts {
-		if !strings.Contains(renderReceiptMessage(r).text, "请发送视频") || r.MessageID == 2 {
+		if !strings.Contains(renderReceiptMessage(r, false, "").text, "请发送视频") || r.MessageID == 2 {
 			t.Fatalf("unexpected photo reply: %+v", r)
 		}
 	}
@@ -297,7 +297,7 @@ func TestMediaGroupRejectsWholeGroupWithOneExplanation(t *testing.T) {
 				t.Fatalf("rejected album partially queued: %v", jobs)
 			}
 			receipts, err := cat.PendingTelegramReceipts(ctx, s.BotID())
-			if err != nil || len(receipts) != 1 || !strings.Contains(renderReceiptMessage(receipts[0]).text, tc.want) {
+			if err != nil || len(receipts) != 1 || !strings.Contains(renderReceiptMessage(receipts[0], false, "").text, tc.want) {
 				t.Fatalf("expected one group rejection: %v %v", receipts, err)
 			}
 			for _, u := range updates {

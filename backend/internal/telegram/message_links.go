@@ -20,6 +20,8 @@ type messageLink struct {
 	MessageID int
 }
 
+var embeddedMessageLink = regexp.MustCompile(`(?i)(?:^|\s|://)(?:www\.)?(?:t\.me|telegram\.(?:me|dog))/`)
+
 var channelUsername = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{0,31}$`)
 
 // Link parameters such as single and playback timestamps do not restrict album imports.
