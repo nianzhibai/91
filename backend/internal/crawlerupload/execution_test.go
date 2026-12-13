@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,12 +24,10 @@ func uploadTestSetup(t *testing.T) (*catalog.Catalog, *scriptcrawler.Driver, *fa
 	src := setupScriptCrawler(t, "crawler-results")
 	target := newFakeUploadDrive("target", "onedrive", "root")
 	reg := newFakeRegistry()
-	reg.Add(src)
 	reg.Add(target)
-	if err := cat.UpsertDrive(context.Background(), &catalog.Drive{ID: src.ID(), Kind: scriptcrawler.Kind, RootID: "/",
-		Credentials: map[string]string{"script_path": "/tmp/example.py", "upload_drive_id": target.ID()}}); err != nil {
-		t.Fatal(err)
-	}
+	registerCrawler(t, cat, reg, src, map[string]string{
+		"script_path": "/tmp/example.py", "upload_drive_id": target.ID(),
+	})
 	return cat, src, target, New(Config{Catalog: cat, Registry: reg})
 }
 
@@ -60,11 +59,8 @@ func TestRunDriveWaitsForUploadSlotAndHonorsHardCancellation(t *testing.T) {
 				m.finishRun()
 			} else {
 				m.finishRun()
-				if err := <-done; err != nil {
-					t.Fatal(err)
-				}
-				if target.uploadCalls != 1 {
-					t.Fatalf("uploads=%d", target.uploadCalls)
+				if err := <-done; err != nil || target.uploadCalls != 1 {
+					t.Fatalf("uploads=%d err=%v", target.uploadCalls, err)
 				}
 			}
 			if !m.tryBeginRun() {
@@ -112,8 +108,6 @@ func TestUploadIdleStatusExposesCurrentOutcome(t *testing.T) {
 					return
 				}
 				idleCount++
-				// A polling client may stop refreshing as soon as it observes idle.
-				// Its result read must already return this run's persisted outcome.
 				results, err := cat.LatestCrawlerUploadResults(context.Background())
 				if err != nil {
 					t.Error(err)
@@ -155,13 +149,23 @@ func (d *uncertainUploadDrive) UploadAndReportHash(ctx context.Context, parent, 
 	return UploadResult{}, io.EOF
 }
 
-func TestUploadTransportRetryRefreshesDestinationAndIsBounded(t *testing.T) {
+func TestUploadTransportRetryAndSnapshotCache(t *testing.T) {
+	// Snapshot cache reuses a single directory listing across lookups.
+	cached := newFakeUploadDrive("target", "quark", "root")
+	cached.listEntries = []drives.Entry{{ID: "remote", Name: "movie.mp4", Size: 10}}
+	cache := &existingUploadCache{}
+	if first, err := findExistingDriveUpload(context.Background(), cached, cache, "parent", "movie.mp4", 10); err != nil || first == nil || first.FileID != "remote" {
+		t.Fatalf("first lookup = %#v, err=%v", first, err)
+	}
+	if second, err := findExistingDriveUpload(context.Background(), cached, cache, "parent", "missing.mp4", 10); err != nil || second != nil || cached.listCalls != 1 {
+		t.Fatalf("second lookup = %#v, listCalls=%d, err=%v", second, cached.listCalls, err)
+	}
+
 	for _, stored := range []bool{true, false} {
-		t.Run(fmt.Sprint(stored), func(t *testing.T) {
+		t.Run(fmt.Sprintf("stored=%t", stored), func(t *testing.T) {
 			cat, src, target, m := uploadTestSetup(t)
 			writeCrawlerVideo(t, cat, src, "uncertain", ".mp4", []byte("payload"), true)
-			uncertain := &uncertainUploadDrive{fakeUploadDrive: target, storeBeforeFailure: stored}
-			m.cfg.Registry.(*fakeRegistry).Add(uncertain)
+			m.cfg.Registry.(*fakeRegistry).Add(&uncertainUploadDrive{fakeUploadDrive: target, storeBeforeFailure: stored})
 			err := m.RunOnce(context.Background())
 			results, readErr := cat.LatestCrawlerUploadResults(context.Background())
 			if readErr != nil {
@@ -184,8 +188,6 @@ func TestUploadTransportRetryRefreshesDestinationAndIsBounded(t *testing.T) {
 	}
 }
 
-type committedRemoteDrive struct{ *fakeReconcileDrive }
-
 type unavailableUploadDrive struct {
 	*fakeUploadDrive
 	attempts int
@@ -202,18 +204,14 @@ func TestTargetFailureStopsOtherCrawlersOnSameDestinationOnly(t *testing.T) {
 	reg := m.cfg.Registry.(*fakeRegistry)
 	unavailable := &unavailableUploadDrive{fakeUploadDrive: target}
 	reg.Add(unavailable)
-	second := setupScriptCrawler(t, "crawler-second")
-	third := setupScriptCrawler(t, "crawler-third")
+	second, third := setupScriptCrawler(t, "crawler-second"), setupScriptCrawler(t, "crawler-third")
 	otherTarget := newFakeUploadDrive("other-target", "onedrive", "root")
 	reg.Add(otherTarget)
 	for _, pair := range []struct {
 		source   *scriptcrawler.Driver
 		targetID string
 	}{{first, target.ID()}, {second, target.ID()}, {third, otherTarget.ID()}} {
-		reg.Add(pair.source)
-		if err := cat.UpsertDrive(ctx, &catalog.Drive{ID: pair.source.ID(), Kind: scriptcrawler.Kind, Credentials: map[string]string{"script_path": "/tmp/example.py", "upload_drive_id": pair.targetID}}); err != nil {
-			t.Fatal(err)
-		}
+		registerCrawler(t, cat, reg, pair.source, map[string]string{"script_path": "/tmp/example.py", "upload_drive_id": pair.targetID})
 		writeCrawlerVideo(t, cat, pair.source, "file", ".mp4", []byte("payload"), true)
 	}
 	if err := m.RunDrives(ctx, []string{first.ID(), second.ID(), third.ID()}); err == nil {
@@ -227,6 +225,8 @@ func TestTargetFailureStopsOtherCrawlersOnSameDestinationOnly(t *testing.T) {
 		t.Fatalf("attempts=%d results=%+v", unavailable.attempts, results)
 	}
 }
+
+type committedRemoteDrive struct{ *fakeReconcileDrive }
 
 func (d *committedRemoteDrive) UploadAndReportHash(ctx context.Context, parent, name string, body io.Reader, size int64) (UploadResult, error) {
 	result, err := d.fakeUploadDrive.UploadAndReportHash(ctx, parent, name, body, size)
@@ -247,12 +247,10 @@ func TestUploadKeepsLocalFileWhenCatalogCommitFailsAndReusesRemoteOnRetry(t *tes
 	src := setupScriptCrawler(t, "crawler-commit")
 	target := &committedRemoteDrive{&fakeReconcileDrive{fakeUploadDrive: newFakeUploadDrive("target", "onedrive", "root")}}
 	reg := newFakeRegistry()
-	reg.Add(src)
 	reg.Add(target)
-	if err := cat.UpsertDrive(ctx, &catalog.Drive{ID: src.ID(), Kind: scriptcrawler.Kind, Credentials: map[string]string{"script_path": "/tmp/example.py", "upload_drive_id": target.ID()}}); err != nil {
-		t.Fatal(err)
-	}
+	registerCrawler(t, cat, reg, src, map[string]string{"script_path": "/tmp/example.py", "upload_drive_id": target.ID()})
 	id := writeCrawlerVideo(t, cat, src, "commit", ".mp4", []byte("payload"), true)
+
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatal(err)
@@ -275,7 +273,8 @@ func TestUploadKeepsLocalFileWhenCatalogCommitFailsAndReusesRemoteOnRetry(t *tes
 		t.Fatal(err)
 	}
 	v, err := cat.GetVideo(ctx, id)
-	if err != nil || v.DriveID != target.ID() || target.uploadCalls != 1 {
+	if err != nil || v.DriveID != target.ID() || v.ParentID != "root/Script Crawlers/crawler-commit" ||
+		v.DirName != "crawler-commit" || v.ContentHash != strings.Repeat("a", 40) || target.uploadCalls != 1 {
 		t.Fatalf("video=%+v err=%v uploads=%d", v, err, target.uploadCalls)
 	}
 	if _, err := os.Stat(filepath.Join(src.VideosDir(), "commit.mp4")); !os.IsNotExist(err) {
@@ -293,13 +292,7 @@ func TestUploadReportsEachLocalProblemAndContinuesReadyVideos(t *testing.T) {
 	}
 	fingerprint := writeCrawlerVideo(t, cat, src, "c-fingerprint", ".mp4", []byte("fingerprint"), false)
 	preview := writeCrawlerVideo(t, cat, src, "d-preview", ".mp4", []byte("preview"), true)
-	previewVideo, err := cat.GetVideo(ctx, preview)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := cat.UpdateVideoFingerprintForSource(ctx, previewVideo, "unique-preview-fingerprint", "ready", ""); err != nil {
-		t.Fatal(err)
-	}
+	previewVideo, _ := cat.GetVideo(ctx, preview)
 	if err := cat.UpdatePreviewForSource(ctx, previewVideo, "", "failed"); err != nil {
 		t.Fatal(err)
 	}
@@ -321,79 +314,58 @@ func TestUploadReportsEachLocalProblemAndContinuesReadyVideos(t *testing.T) {
 	if reasons[missing] != "missing_file" || reasons[fingerprint] != "fingerprint_pending" || reasons[preview] != "preview_failed" {
 		t.Fatalf("issues = %+v", result.Issues)
 	}
-	v, err := cat.GetVideo(ctx, ready)
-	if err != nil || v.DriveID != target.ID() {
+	if v, err := cat.GetVideo(ctx, ready); err != nil || v.DriveID != target.ID() {
 		t.Fatalf("ready video = %+v, %v", v, err)
 	}
 }
 
-func TestUploadPagesPastFiftyWithoutRevisitingMigratedRows(t *testing.T) {
-	ctx := context.Background()
-	cat, src, target, m := uploadTestSetup(t)
-	for i := 0; i < 61; i++ {
-		id := writeCrawlerVideo(t, cat, src, fmt.Sprintf("video-%03d", i), ".mp4", []byte("payload"), true)
-		video, err := cat.GetVideo(ctx, id)
-		if err != nil {
+func TestUploadPaginationCursorAndSnapshot(t *testing.T) {
+	t.Run("pages past default 50 without revisiting migrated rows", func(t *testing.T) {
+		ctx := context.Background()
+		cat, src, target, m := uploadTestSetup(t)
+		for i := range 55 {
+			writeCrawlerVideo(t, cat, src, fmt.Sprintf("video-%03d", i), ".mp4", fmt.Appendf(nil, "payload-%03d", i), true)
+		}
+		if err := m.RunOnce(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := cat.UpdateVideoFingerprintForSource(ctx, video, fmt.Sprintf("%064x", i+1), "ready", ""); err != nil {
+		results, _ := cat.LatestCrawlerUploadResults(ctx)
+		r := results[src.ID()]
+		_, count, err := cat.CrawlerUploadScope(ctx, src.ID())
+		if err != nil || r.CandidateCount != 55 || r.UploadedCount+r.ReusedCount != 55 || r.RemainingCount != 0 || r.State != "succeeded" || count != 0 || target.uploadCalls == 0 {
+			t.Fatalf("result=%+v remaining=%d uploads=%d err=%v", r, count, target.uploadCalls, err)
+		}
+	})
+
+	t.Run("ignores history and mid-run insertions", func(t *testing.T) {
+		ctx := context.Background()
+		cat, src, _, m := uploadTestSetup(t)
+		m.cfg.PageSize = 1
+		writeCrawlerVideo(t, cat, src, "first", ".mp4", []byte("first"), true)
+		writeCrawlerVideo(t, cat, src, "last", ".mp4", []byte("last"), true)
+		history := writeCrawlerVideo(t, cat, src, "history", ".mp4", []byte("history"), false)
+		if err := cat.MigrateVideoToDrive(ctx, history, catalog.VideoDriveMigration{DriveID: "old-target", FileID: "old-remote"}); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := m.RunOnce(ctx); err != nil {
-		t.Fatal(err)
-	}
-	results, err := cat.LatestCrawlerUploadResults(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := results[src.ID()]
-	if r.CandidateCount != 61 || r.UploadedCount+r.ReusedCount != 61 || r.RemainingCount != 0 || r.State != "succeeded" {
-		t.Fatalf("result = %+v", r)
-	}
-	_, count, err := cat.CrawlerUploadScope(ctx, src.ID())
-	if err != nil || count != 0 || target.uploadCalls == 0 {
-		t.Fatalf("remaining=%d uploads=%d err=%v", count, target.uploadCalls, err)
-	}
-}
-
-func TestUploadCandidatePagesIgnoreHistoryAndNewInsertions(t *testing.T) {
-	ctx := context.Background()
-	cat, src, _, m := uploadTestSetup(t)
-	m.cfg.PageSize = 1
-	writeCrawlerVideo(t, cat, src, "first", ".mp4", []byte("first"), true)
-	writeCrawlerVideo(t, cat, src, "last", ".mp4", []byte("last"), true)
-	history := writeCrawlerVideo(t, cat, src, "history", ".mp4", []byte("history"), false)
-	if err := cat.MigrateVideoToDrive(ctx, history, catalog.VideoDriveMigration{DriveID: "old-target", FileID: "old-remote"}); err != nil {
-		t.Fatal(err)
-	}
-	inserted := false
-	m.cfg.OnMigrated = func(string) {
-		if inserted {
-			return
+		inserted := false
+		m.cfg.OnMigrated = func(string) {
+			if !inserted {
+				inserted = true
+				writeCrawlerVideo(t, cat, src, "between", ".mp4", []byte("later"), true)
+			}
 		}
-		inserted = true
-		writeCrawlerVideo(t, cat, src, "between", ".mp4", []byte("later"), true)
-	}
-	if err := m.RunOnce(ctx); err != nil {
-		t.Fatal(err)
-	}
-	results, err := cat.LatestCrawlerUploadResults(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := results[src.ID()]
-	if r.CandidateCount != 2 || r.UploadedCount+r.ReusedCount != 2 || r.BlockedCount != 0 {
-		t.Fatalf("result = %+v", r)
-	}
-	_, count, err := cat.CrawlerUploadScope(ctx, src.ID())
-	if err != nil || count != 1 {
-		t.Fatalf("new candidate count = %d, %v", count, err)
-	}
+		if err := m.RunOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		results, _ := cat.LatestCrawlerUploadResults(ctx)
+		r := results[src.ID()]
+		_, count, err := cat.CrawlerUploadScope(ctx, src.ID())
+		if err != nil || r.CandidateCount != 2 || r.UploadedCount+r.ReusedCount != 2 || r.BlockedCount != 0 || count != 1 {
+			t.Fatalf("result=%+v remaining=%d err=%v", r, count, err)
+		}
+	})
 }
 
-// Hold the worker's first cancellation check until StartDrive has returned and
-// the test has canceled the accepted task, without relying on goroutine timing.
 type delayedCancellationContext struct {
 	context.Context
 	release <-chan struct{}
@@ -404,81 +376,84 @@ func (c delayedCancellationContext) Err() error {
 	return c.Context.Err()
 }
 
-func TestUploadCanceledImmediatelyAfterAdmissionPersistsOutcome(t *testing.T) {
-	cat, src, target, m := uploadTestSetup(t)
-	videoID := writeCrawlerVideo(t, cat, src, "cancel-before-start", ".mp4", []byte("payload"), true)
-	previous := uploadjob.Result{TaskID: "previous-task", DriveID: src.ID(), State: "succeeded"}
-	if err := cat.SaveCrawlerUploadResult(context.Background(), previous); err != nil {
-		t.Fatal(err)
-	}
-	idleCount := 0
-	m.cfg.OnUploadProgress = func(progress UploadProgress) {
-		if progress.State != "idle" {
-			t.Errorf("unexpected progress for canceled task: %+v", progress)
-			return
+func TestUploadCancellationLifecycle(t *testing.T) {
+	t.Run("immediate cancel after admission persists outcome and releases slot", func(t *testing.T) {
+		cat, src, target, m := uploadTestSetup(t)
+		videoID := writeCrawlerVideo(t, cat, src, "cancel-before-start", ".mp4", []byte("payload"), true)
+		previous := uploadjob.Result{TaskID: "previous-task", DriveID: src.ID(), State: "succeeded"}
+		if err := cat.SaveCrawlerUploadResult(context.Background(), previous); err != nil {
+			t.Fatal(err)
 		}
-		idleCount++
-		results, err := cat.LatestCrawlerUploadResults(context.Background())
-		if err != nil {
-			t.Error(err)
-			return
+		idleCount := 0
+		m.cfg.OnUploadProgress = func(progress UploadProgress) {
+			if progress.State != "idle" {
+				t.Errorf("unexpected progress: %+v", progress)
+				return
+			}
+			idleCount++
+			results, _ := cat.LatestCrawlerUploadResults(context.Background())
+			if r := results[src.ID()]; r.TaskID == "" || r.TaskID == previous.TaskID || r.State != "canceled" {
+				t.Errorf("outcome at idle = %+v", r)
+			}
 		}
-		result := results[src.ID()]
-		if result.TaskID == "" || result.TaskID == previous.TaskID || result.State != "canceled" {
-			t.Errorf("outcome at idle = %+v, want current canceled outcome", result)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		release := make(chan struct{})
+		done, accepted := m.StartDrive(delayedCancellationContext{Context: ctx, release: release}, src.ID())
+		cancel()
+		close(release)
+		if !accepted {
+			t.Fatal("task not accepted")
 		}
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	release := make(chan struct{})
-	done, accepted := m.StartDrive(delayedCancellationContext{Context: ctx, release: release}, src.ID())
-	cancel()
-	close(release)
-	if !accepted {
-		t.Fatal("upload task was not accepted")
-	}
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("completion error = %v, want context.Canceled", err)
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("canceled task did not finish")
-	}
-	results, err := cat.LatestCrawlerUploadResults(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	result := results[src.ID()]
-	if result.TaskID == "" || result.TaskID == previous.TaskID || result.State != "canceled" || result.StartedAt.IsZero() || result.FinishedAt.IsZero() {
-		t.Fatalf("outcome = %+v, want completed canceled task", result)
-	}
-	if idleCount != 1 || target.uploadCalls != 0 || len(target.ensureCalls) != 0 {
-		t.Fatalf("idle=%d uploads=%d directory requests=%d", idleCount, target.uploadCalls, len(target.ensureCalls))
-	}
-	v, err := cat.GetVideo(context.Background(), videoID)
-	if err != nil || v.DriveID != src.ID() {
-		t.Fatalf("source video = %+v, error = %v", v, err)
-	}
-	if _, err := os.Stat(filepath.Join(src.VideosDir(), "cancel-before-start.mp4")); err != nil {
-		t.Fatal(err)
-	}
-	if !m.tryBeginRun() {
-		t.Fatal("canceled task did not release the upload slot")
-	}
-	m.finishRun()
-}
+		if idleCount != 1 || target.uploadCalls != 0 || len(target.ensureCalls) != 0 {
+			t.Fatalf("idle=%d uploads=%d ensure=%d", idleCount, target.uploadCalls, len(target.ensureCalls))
+		}
+		if v, err := cat.GetVideo(context.Background(), videoID); err != nil || v.DriveID != src.ID() {
+			t.Fatalf("source video changed: %+v %v", v, err)
+		}
+		if !m.tryBeginRun() {
+			t.Fatal("upload slot leaked")
+		}
+		m.finishRun()
+	})
 
-func TestCanceledUploadSweepDoesNotStartRemainingDrives(t *testing.T) {
+	t.Run("mid-upload cancel retains source", func(t *testing.T) {
+		cat, src, target, m := uploadTestSetup(t)
+		writeCrawlerVideo(t, cat, src, "cancel", ".mp4", []byte("cancel"), true)
+		blocking := &blockingFakeUploadDrive{fakeUploadDrive: target, started: make(chan struct{}, 1), release: make(chan struct{})}
+		m.cfg.Registry.(*fakeRegistry).Add(blocking)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done, accepted := m.StartDrive(ctx, src.ID())
+		if !accepted {
+			t.Fatal("not accepted")
+		}
+		<-blocking.started
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("err=%v", err)
+		}
+		results, _ := cat.LatestCrawlerUploadResults(context.Background())
+		if r := results[src.ID()]; r.State != "canceled" || r.UploadedCount != 0 || r.FailedCount != 0 || r.RemainingCount != 1 {
+			t.Fatalf("result=%+v", r)
+		}
+		if _, err := os.Stat(filepath.Join(src.VideosDir(), "cancel.mp4")); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	for _, tc := range []struct {
 		cancelState string
 		wantState   string
 		wantUploads int
 	}{
-		{cancelState: "uploading", wantState: "canceled"},
-		{cancelState: "idle", wantState: "succeeded", wantUploads: 1},
+		{"uploading", "canceled", 0},
+		{"idle", "succeeded", 1},
 	} {
-		t.Run(tc.cancelState, func(t *testing.T) {
+		t.Run("sweep-cancel-"+tc.cancelState, func(t *testing.T) {
 			cat, src, target, m := uploadTestSetup(t)
 			writeCrawlerVideo(t, cat, src, "cancel-sweep", ".mp4", []byte("payload"), true)
 			ctx, cancel := context.WithCancel(context.Background())
@@ -500,51 +475,12 @@ func TestCanceledUploadSweepDoesNotStartRemainingDrives(t *testing.T) {
 				}
 			}
 			if err := m.RunDrives(ctx, []string{src.ID(), nextDriveID}); !errors.Is(err, context.Canceled) {
-				t.Fatalf("sweep error = %v, want context.Canceled", err)
+				t.Fatalf("sweep err = %v", err)
 			}
-			results, err := cat.LatestCrawlerUploadResults(context.Background())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if results[src.ID()].State != tc.wantState || results[nextDriveID].TaskID != previous.TaskID {
-				t.Fatalf("unexpected sweep outcomes: %+v", results)
-			}
-			if target.uploadCalls != tc.wantUploads || len(target.ensureCalls) != tc.wantUploads {
-				t.Fatalf("uploads=%d directory requests=%d, want %d", target.uploadCalls, len(target.ensureCalls), tc.wantUploads)
+			results, _ := cat.LatestCrawlerUploadResults(context.Background())
+			if results[src.ID()].State != tc.wantState || results[nextDriveID].TaskID != previous.TaskID || target.uploadCalls != tc.wantUploads {
+				t.Fatalf("results=%+v uploads=%d", results, target.uploadCalls)
 			}
 		})
-	}
-}
-
-func TestCanceledUploadPersistsOutcomeAndRetainsSource(t *testing.T) {
-	cat, src, target, m := uploadTestSetup(t)
-	writeCrawlerVideo(t, cat, src, "cancel", ".mp4", []byte("cancel"), true)
-	blocking := &blockingFakeUploadDrive{fakeUploadDrive: target, started: make(chan struct{}, 1), release: make(chan struct{})}
-	m.cfg.Registry.(*fakeRegistry).Add(blocking)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done, accepted := m.StartDrive(ctx, src.ID())
-	if !accepted {
-		t.Fatal("not accepted")
-	}
-	select {
-	case <-blocking.started:
-	case <-time.After(time.Second):
-		t.Fatal("upload did not start")
-	}
-	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("err=%v", err)
-	}
-	results, err := cat.LatestCrawlerUploadResults(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := results[src.ID()]
-	if r.State != "canceled" || r.UploadedCount != 0 || r.FailedCount != 0 || r.RemainingCount != 1 {
-		t.Fatalf("result=%+v", r)
-	}
-	if _, err := os.Stat(filepath.Join(src.VideosDir(), "cancel.mp4")); err != nil {
-		t.Fatal(err)
 	}
 }

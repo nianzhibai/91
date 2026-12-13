@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestRewritePreservesRenditionsEncryptionAndByteRanges(t *testing.T) {
+func TestRewrite(t *testing.T) {
 	input := "#EXTM3U\r\n" +
 		`#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="中文,原声",URI="audio/index.m3u8?token=a,b"` + "\r\n" +
 		`#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x1234` + "\r\n" +
@@ -26,14 +26,11 @@ func TestRewritePreservesRenditionsEncryptionAndByteRanges(t *testing.T) {
 			t.Fatalf("missing %q in %s", want, output)
 		}
 	}
-}
 
-func TestRewriteRejectsInvalidPlaylistsAndResourceFailures(t *testing.T) {
 	failure := errors.New("resource rejected")
-	for _, playlist := range []string{"<html>login required</html>", "#EXTM3U\nkey.ts", "#EXTM3U\n#EXT-X-KEY:URI=\"bad\""} {
-		output, err := Rewrite(playlist, func(string) (string, error) { return "", failure })
-		if err == nil || output != "" {
-			t.Fatalf("invalid playlist returned %q, %v", output, err)
+	for _, bad := range []string{"<html>login required</html>", "#EXTM3U\nkey.ts", "#EXTM3U\n#EXT-X-KEY:URI=\"bad\""} {
+		if out, err := Rewrite(bad, func(string) (string, error) { return "", failure }); err == nil || out != "" {
+			t.Fatalf("invalid playlist returned %q, %v", out, err)
 		}
 	}
 }

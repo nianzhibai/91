@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,202 +20,92 @@ type flushRecorder struct {
 	flushed bool
 }
 
-func (r *flushRecorder) Flush() {
-	r.flushed = true
+func (r *flushRecorder) Flush() { r.flushed = true }
+
+func newTestBackupManager(t *testing.T) (*backup.Manager, string) {
+	t.Helper()
+	root := t.TempDir()
+	cfg := &config.Config{Storage: config.Storage{
+		DataDir:         root,
+		DBPath:          filepath.Join(root, "91.db"),
+		LocalPreviewDir: filepath.Join(root, "previews"),
+	}}
+	configPath := filepath.Join(root, "config.yaml")
+	if err := os.WriteFile(configPath, []byte("storage: {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := catalog.Open(cfg.Storage.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := backup.NewManager(backup.Config{Catalog: cat, AppConfig: cfg, ConfigPath: configPath, AppVersion: "v1.0.0"})
+	if err != nil {
+		_ = cat.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		manager.Close()
+		_ = cat.Close()
+	})
+	return manager, root
 }
 
 func TestWriteRestoreAcceptedCompactsLargeManifestBeforeRestart(t *testing.T) {
 	response := &flushRecorder{ResponseRecorder: httptest.NewRecorder()}
 	report := backup.ValidationReport{
-		Manifest: backup.Manifest{
-			Files: []backup.ManifestFile{
-				{Path: "payload/very-large-file-1.mp4", Size: 1},
-				{Path: "payload/very-large-file-2.mp4", Size: 2},
-			},
-		},
+		Manifest: backup.Manifest{Files: []backup.ManifestFile{
+			{Path: "payload/very-large-file-1.mp4", Size: 1},
+			{Path: "payload/very-large-file-2.mp4", Size: 2},
+		}},
 		Warnings: make([]string, maxRestoreResponseMessages+1),
 	}
 
 	writeRestoreAccepted(response, true, report)
 
-	if response.Code != http.StatusAccepted {
-		t.Fatalf("status = %d, body = %q", response.Code, response.Body.String())
+	if response.Code != http.StatusAccepted || !response.flushed || strings.Contains(response.Body.String(), "very-large-file") {
+		t.Fatalf("restore accepted = %d flushed=%v body=%q", response.Code, response.flushed, response.Body.String())
 	}
-	if !response.flushed {
-		t.Fatal("accepted restore response was not flushed before restart scheduling")
-	}
-	if strings.Contains(response.Body.String(), "very-large-file") {
-		t.Fatalf("restore response leaked full manifest: %q", response.Body.String())
-	}
-	var result backup.RestoreResult
-	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
-		t.Fatalf("decode accepted restore response: %v", err)
-	}
-	if len(result.Report.Manifest.Files) != 0 {
-		t.Fatalf("manifest files = %d, want 0", len(result.Report.Manifest.Files))
-	}
-	if len(result.Report.Warnings) != maxRestoreResponseMessages {
-		t.Fatalf("warning count = %d, want %d", len(result.Report.Warnings), maxRestoreResponseMessages)
+	result := mustDecode[backup.RestoreResult](t, response.ResponseRecorder)
+	if len(result.Report.Manifest.Files) != 0 || len(result.Report.Warnings) != maxRestoreResponseMessages {
+		t.Fatalf("compacted report = files:%d warnings:%d", len(result.Report.Manifest.Files), len(result.Report.Warnings))
 	}
 }
 
 func TestBackupDownloadSupportsRangeAndSecurityHeaders(t *testing.T) {
-	root := t.TempDir()
-	cfg := &config.Config{
-		Storage: config.Storage{
-			DataDir:         root,
-			DBPath:          filepath.Join(root, "91.db"),
-			LocalPreviewDir: filepath.Join(root, "previews"),
-		},
-	}
-	configPath := filepath.Join(root, "config.yaml")
-	if err := os.WriteFile(configPath, []byte("storage: {}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cat, err := catalog.Open(cfg.Storage.DBPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cat.Close()
-	manager, err := backup.NewManager(backup.Config{
-		Catalog:    cat,
-		AppConfig:  cfg,
-		ConfigPath: configPath,
-		AppVersion: "v1.0.0",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer manager.Close()
-
+	manager, root := newTestBackupManager(t)
 	name := "video-site-91-full-20260730-120000.zip"
-	body := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
-	if err := os.WriteFile(filepath.Join(root, "backups", name), body, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "backups", name), []byte("0123456789abcdefghijklmnopqrstuvwxyz"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	server := &AdminServer{Backups: manager}
-	router := chi.NewRouter()
-	router.Get("/admin/api/backups/{id}/download", server.handleDownloadBackup)
-	request := httptest.NewRequest(
-		http.MethodGet,
-		"/admin/api/backups/video-site-91-full-20260730-120000/download",
-		nil,
-	)
-	request.Header.Set("Range", "bytes=5-9")
-	response := httptest.NewRecorder()
+	r := chi.NewRouter()
+	r.Get("/admin/api/backups/{id}/download", (&AdminServer{Backups: manager}).handleDownloadBackup)
+	req := httptest.NewRequest(http.MethodGet, "/admin/api/backups/video-site-91-full-20260730-120000/download", nil)
+	req.Header.Set("Range", "bytes=5-9")
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
 
-	router.ServeHTTP(response, request)
-
-	if response.Code != http.StatusPartialContent {
-		t.Fatalf("status = %d, body = %q", response.Code, response.Body.String())
-	}
-	if response.Body.String() != "56789" {
-		t.Fatalf("range body = %q", response.Body.String())
-	}
-	if response.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("Cache-Control = %q", response.Header().Get("Cache-Control"))
-	}
-	if response.Header().Get("X-Content-Type-Options") != "nosniff" {
-		t.Fatalf("X-Content-Type-Options = %q", response.Header().Get("X-Content-Type-Options"))
-	}
-	if response.Header().Get("Content-Disposition") != `attachment; filename="`+name+`"` {
-		t.Fatalf("Content-Disposition = %q", response.Header().Get("Content-Disposition"))
+	if rr.Code != http.StatusPartialContent || rr.Body.String() != "56789" ||
+		rr.Header().Get("Cache-Control") != "no-store" ||
+		rr.Header().Get("X-Content-Type-Options") != "nosniff" ||
+		rr.Header().Get("Content-Disposition") != `attachment; filename="`+name+`"` {
+		t.Fatalf("download = %d body=%q headers=%v", rr.Code, rr.Body.String(), rr.Header())
 	}
 }
 
-func TestCreateBackupRejectsInvalidSelection(t *testing.T) {
-	root := t.TempDir()
-	cfg := &config.Config{
-		Storage: config.Storage{
-			DataDir:         root,
-			DBPath:          filepath.Join(root, "91.db"),
-			LocalPreviewDir: filepath.Join(root, "previews"),
-		},
-	}
-	configPath := filepath.Join(root, "config.yaml")
-	if err := os.WriteFile(configPath, []byte("storage: {}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cat, err := catalog.Open(cfg.Storage.DBPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cat.Close()
-	manager, err := backup.NewManager(backup.Config{
-		Catalog:    cat,
-		AppConfig:  cfg,
-		ConfigPath: configPath,
-		AppVersion: "v1.0.0",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer manager.Close()
-
+func TestBackupCreateAndRestoreValidation(t *testing.T) {
+	manager, _ := newTestBackupManager(t)
 	server := &AdminServer{Backups: manager}
-	router := chi.NewRouter()
-	router.Post("/admin/api/backups", server.handleCreateBackup)
-	for _, body := range []string{
-		`{}`,
-		`{"userConfig":true}`,
-	} {
-		request := httptest.NewRequest(http.MethodPost, "/admin/api/backups", strings.NewReader(body))
-		request.Header.Set("Content-Type", "application/json")
-		response := httptest.NewRecorder()
+	r := chi.NewRouter()
+	r.Post("/admin/api/backups", server.handleCreateBackup)
+	r.Post("/admin/api/backups/{id}/restore", server.handleRestoreBackup)
 
-		router.ServeHTTP(response, request)
-
-		if response.Code != http.StatusBadRequest {
-			t.Fatalf("body = %s, status = %d, response = %q", body, response.Code, response.Body.String())
+	for _, body := range []string{`{}`, `{"userConfig":true}`} {
+		if rr := doReq(r, http.MethodPost, "/admin/api/backups", body); rr.Code != http.StatusBadRequest {
+			t.Fatalf("invalid create %s = %d, want 400", body, rr.Code)
 		}
 	}
-}
-
-func TestBackupRestoreRequiresConfirmationWithoutPassword(t *testing.T) {
-	root := t.TempDir()
-	cfg := &config.Config{
-		Storage: config.Storage{
-			DataDir:         root,
-			DBPath:          filepath.Join(root, "91.db"),
-			LocalPreviewDir: filepath.Join(root, "previews"),
-		},
-	}
-	configPath := filepath.Join(root, "config.yaml")
-	if err := os.WriteFile(configPath, []byte("storage: {}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cat, err := catalog.Open(cfg.Storage.DBPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cat.Close()
-	manager, err := backup.NewManager(backup.Config{
-		Catalog:    cat,
-		AppConfig:  cfg,
-		ConfigPath: configPath,
-		AppVersion: "v1.0.0",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer manager.Close()
-
-	server := &AdminServer{Backups: manager}
-	router := chi.NewRouter()
-	router.Post("/admin/api/backups/{id}/restore", server.handleRestoreBackup)
-	request := httptest.NewRequest(
-		http.MethodPost,
-		"/admin/api/backups/missing/restore",
-		strings.NewReader(`{"confirmation":"确认恢复"}`),
-	)
-	request.Header.Set("Content-Type", "application/json")
-	response := httptest.NewRecorder()
-
-	router.ServeHTTP(response, request)
-
-	// Reaching the backup lookup proves confirmation alone passed request
-	// validation. The missing demo ID is expected to return 404.
-	if response.Code != http.StatusNotFound {
-		t.Fatalf("status = %d, body = %q", response.Code, response.Body.String())
+	// Confirmation alone passes request validation and reaches missing-backup 404 lookup.
+	if rr := doReq(r, http.MethodPost, "/admin/api/backups/missing/restore", `{"confirmation":"确认恢复"}`); rr.Code != http.StatusNotFound {
+		t.Fatalf("restore missing = %d, want 404; body=%s", rr.Code, rr.Body.String())
 	}
 }

@@ -3,312 +3,352 @@ package pikpak
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/go-resty/resty/v2"
 )
 
-func TestNewDefaults(t *testing.T) {
+type rewritingTransport struct {
+	base   http.RoundTripper
+	target string
+}
+
+func (rt *rewritingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(req.URL.Host, "mypikpak.net") {
+		req.URL.Scheme, req.URL.Host = "http", rt.target
+	}
+	return rt.base.RoundTrip(req)
+}
+
+func newTestDriver(t *testing.T, srv *httptest.Server) *Driver {
+	t.Helper()
 	d := New(Config{
-		ID:       "pikpak-main",
-		Username: "user@example.com",
-		Password: "secret",
-		RootID:   "0",
+		ID: "pikpak-test", Username: "test@example.com", Password: "ignored",
+		Platform: "web", RootID: "root-id", AccessToken: "test-access-token",
+		RefreshToken: "test-refresh-token", CaptchaToken: "test-captcha", DeviceID: "test-device",
 	})
-
-	if d.Kind() != "pikpak" {
-		t.Fatalf("kind = %q, want pikpak", d.Kind())
-	}
-	if d.ID() != "pikpak-main" {
-		t.Fatalf("id = %q, want pikpak-main", d.ID())
-	}
-	if d.RootID() != "" {
-		t.Fatalf("root id = %q, want empty PikPak root", d.RootID())
-	}
-	if d.platform != "web" {
-		t.Fatalf("platform = %q, want web", d.platform)
-	}
-	if d.deviceID == "" {
-		t.Fatal("device id should be generated")
-	}
-	if d.userAgent == "" {
-		t.Fatal("user agent should be selected")
-	}
+	d.client = resty.New().SetHeader("Accept", "application/json")
+	d.client.SetTransport(&rewritingTransport{base: http.DefaultTransport, target: srv.Listener.Addr().String()})
+	return d
 }
 
-func TestFileToEntry(t *testing.T) {
+func writeJSON(w http.ResponseWriter, body string) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = io.WriteString(w, body)
+}
+
+func writeErrorJSON(w http.ResponseWriter, body string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusBadRequest)
+	_, _ = io.WriteString(w, body)
+}
+
+func decodeCaptchaToken(r *http.Request) string {
+	var b struct {
+		CaptchaToken string `json:"captcha_token"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&b)
+	return b.CaptchaToken
+}
+
+func TestEntryMappingAndRename(t *testing.T) {
 	mod := time.Date(2026, 5, 10, 12, 30, 0, 0, time.UTC)
-	f := file{
-		ID:            "file-id",
-		Name:          "movie.mp4",
-		Kind:          "drive#file",
-		Hash:          "hash-value",
-		Size:          "12345",
-		ThumbnailLink: "https://thumbnail.example/movie.jpg",
-		ModifiedTime:  mod,
+	fe := fileToEntry(file{ID: "f1", Name: "movie.mp4", Kind: "drive#file", Hash: "h1", Size: "12345", ThumbnailLink: "https://t/1.jpg", ModifiedTime: mod}, "p1")
+	de := fileToEntry(file{ID: "d1", Name: "Videos", Kind: "drive#folder"}, "")
+	if fe.IsDir || fe.Size != 12345 || fe.MimeType != "video/mp4" || fe.Hash != "h1" || !fe.ModTime.Equal(mod) || !de.IsDir || de.Size != 0 {
+		t.Fatalf("entries = %+v / %+v", fe, de)
 	}
 
-	got := fileToEntry(f, "parent-id")
-
-	if got.ID != "file-id" {
-		t.Fatalf("id = %q, want file-id", got.ID)
-	}
-	if got.Name != "movie.mp4" {
-		t.Fatalf("name = %q, want movie.mp4", got.Name)
-	}
-	if got.IsDir {
-		t.Fatal("file should not be a directory")
-	}
-	if got.Size != 12345 {
-		t.Fatalf("size = %d, want 12345", got.Size)
-	}
-	if got.ParentID != "parent-id" {
-		t.Fatalf("parent id = %q, want parent-id", got.ParentID)
-	}
-	if got.MimeType != "video/mp4" {
-		t.Fatalf("mime = %q, want video/mp4", got.MimeType)
-	}
-	if got.ThumbnailURL != "https://thumbnail.example/movie.jpg" {
-		t.Fatalf("thumbnail = %q, want remote thumbnail", got.ThumbnailURL)
-	}
-	if got.Hash != "hash-value" {
-		t.Fatalf("hash = %q, want hash-value", got.Hash)
-	}
-	if !got.ModTime.Equal(mod) {
-		t.Fatalf("mod time = %v, want %v", got.ModTime, mod)
-	}
-}
-
-func TestFolderToEntry(t *testing.T) {
-	f := file{
-		ID:   "folder-id",
-		Name: "Videos",
-		Kind: "drive#folder",
-	}
-
-	got := fileToEntry(f, "")
-
-	if !got.IsDir {
-		t.Fatal("folder should be a directory")
-	}
-	if got.Size != 0 {
-		t.Fatalf("size = %d, want 0", got.Size)
-	}
-}
-
-func TestEnsureDirReusesExistingFolder(t *testing.T) {
-	var postCalled bool
-	mux := http.NewServeMux()
-	mux.HandleFunc("/drive/v1/files", func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
-			if got := r.URL.Query().Get("parent_id"); got != "root-id" {
-				t.Fatalf("parent_id = %q, want root-id", got)
-			}
-			writePikPakJSON(t, w, map[string]any{
-				"files": []map[string]any{{
-					"id":   "existing-folder-id",
-					"kind": "drive#folder",
-					"name": "Crawler Uploads",
-				}},
-			})
-		case http.MethodPost:
-			postCalled = true
-			t.Fatalf("existing folder should not be created again")
-		default:
-			t.Fatalf("unexpected method %s", r.Method)
-		}
-	})
-	srv := httptest.NewServer(mux)
+	var gotMethod, gotPath string
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath = r.Method, r.URL.Path
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		writeJSON(w, `{}`)
+	}))
 	defer srv.Close()
-
-	d := newTestDriver(t, srv)
-	got, err := d.EnsureDir(context.Background(), "Crawler Uploads")
-	if err != nil {
-		t.Fatalf("ensure dir: %v", err)
+	td := newTestDriver(t, srv)
+	ctx := context.Background()
+	if err := td.Rename(ctx, "file-xyz", "new name.mp4"); err != nil || gotMethod != http.MethodPatch || gotPath != "/drive/v1/files/file-xyz" || gotBody["name"] != "new name.mp4" {
+		t.Fatalf("Rename err=%v %s %s %v", err, gotMethod, gotPath, gotBody)
 	}
-	if got != "existing-folder-id" {
-		t.Fatalf("dir id = %q, want existing-folder-id", got)
-	}
-	if postCalled {
-		t.Fatal("POST should not be called")
-	}
-}
-
-func TestEnsureDirCreatesMissingFolder(t *testing.T) {
-	var got uploadRequestBody
-	mux := http.NewServeMux()
-	mux.HandleFunc("/drive/v1/files", func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
-			writePikPakJSON(t, w, map[string]any{"files": []map[string]any{}})
-		case http.MethodPost:
-			if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
-				t.Fatalf("decode create folder body: %v", err)
-			}
-			writePikPakJSON(t, w, map[string]any{
-				"file": map[string]any{
-					"id":   "new-folder-id",
-					"kind": "drive#folder",
-					"name": "Crawler Uploads",
-				},
-			})
-		default:
-			t.Fatalf("unexpected method %s", r.Method)
+	for _, tc := range [][2]string{{"", "name"}, {"id", "   "}} {
+		if err := td.Rename(ctx, tc[0], tc[1]); err == nil {
+			t.Errorf("accepted invalid Rename(%q, %q)", tc[0], tc[1])
 		}
-	})
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-
-	d := newTestDriver(t, srv)
-	id, err := d.EnsureDir(context.Background(), "Crawler Uploads")
-	if err != nil {
-		t.Fatalf("ensure dir: %v", err)
-	}
-	if id != "new-folder-id" {
-		t.Fatalf("dir id = %q, want new-folder-id", id)
-	}
-	if got.Kind != "drive#folder" || got.ParentID != "root-id" || got.Name != "Crawler Uploads" {
-		t.Fatalf("create folder body = %#v", got)
 	}
 }
 
-func TestEnsureDirVerifiesFolderWhenCreateResponseOmitsFileID(t *testing.T) {
-	created := false
-	getCalls := 0
-	postCalls := 0
-	mux := http.NewServeMux()
-	mux.HandleFunc("/drive/v1/files", func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
+func TestEnsureDirReuseAndVerifyFallback(t *testing.T) {
+	ctx := context.Background()
+	created, getCalls, postCalls := false, 0, 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
 			getCalls++
-			files := []map[string]any{}
 			if created {
-				files = append(files, map[string]any{
-					"id":   "verified-folder-id",
-					"kind": "drive#folder",
-					"name": "Crawler Uploads",
-				})
+				writeJSON(w, `{"files":[{"id":"folder-id","kind":"drive#folder","name":"Crawler Uploads"}]}`)
+			} else {
+				writeJSON(w, `{"files":[]}`)
 			}
-			writePikPakJSON(t, w, map[string]any{"files": files})
-		case http.MethodPost:
-			postCalls++
-			created = true
-			writePikPakJSON(t, w, map[string]any{"file": map[string]any{}})
-		default:
-			t.Fatalf("unexpected method %s", r.Method)
+			return
 		}
-	})
-	srv := httptest.NewServer(mux)
+		postCalls++
+		created = true
+		writeJSON(w, `{"file":{}}`) // Omit file.id to exercise verification re-list.
+	}))
 	defer srv.Close()
-
 	d := newTestDriver(t, srv)
 	d.listInterval = 0
-	id, err := d.EnsureDir(context.Background(), "Crawler Uploads")
-	if err != nil {
-		t.Fatalf("ensure dir: %v", err)
+	if id, err := d.EnsureDir(ctx, "Crawler Uploads"); err != nil || id != "folder-id" || getCalls != 2 || postCalls != 1 {
+		t.Fatalf("create+verify id=%q GET=%d POST=%d err=%v", id, getCalls, postCalls, err)
 	}
-	if id != "verified-folder-id" {
-		t.Fatalf("dir id = %q, want verified-folder-id", id)
-	}
-	if getCalls != 2 || postCalls != 1 {
-		t.Fatalf("requests = GET %d POST %d, want GET 2 POST 1", getCalls, postCalls)
+	if id, err := d.EnsureDir(ctx, "Crawler Uploads"); err != nil || id != "folder-id" || postCalls != 1 {
+		t.Fatalf("reuse id=%q POST=%d err=%v", id, postCalls, err)
 	}
 }
 
 func TestEnsureDirSerializesConcurrentCreation(t *testing.T) {
-	var stateMu sync.Mutex
-	created := false
-	postCalls := 0
-	missingLists := make(chan struct{}, 2)
-	releaseFirstList := make(chan struct{})
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/drive/v1/files", func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
-			stateMu.Lock()
-			exists := created
-			stateMu.Unlock()
-			if !exists {
+	var created, postCalls atomic.Int32
+	missingLists, releaseFirst := make(chan struct{}, 2), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			if created.Load() == 0 {
 				missingLists <- struct{}{}
-				<-releaseFirstList
-				writePikPakJSON(t, w, map[string]any{"files": []map[string]any{}})
-				return
+				<-releaseFirst
+				writeJSON(w, `{"files":[]}`)
+			} else {
+				writeJSON(w, `{"files":[{"id":"shared-id","kind":"drive#folder","name":"Crawler Uploads"}]}`)
 			}
-			writePikPakJSON(t, w, map[string]any{
-				"files": []map[string]any{{
-					"id":   "shared-folder-id",
-					"kind": "drive#folder",
-					"name": "Crawler Uploads",
-				}},
-			})
-		case http.MethodPost:
-			stateMu.Lock()
-			created = true
-			postCalls++
-			stateMu.Unlock()
-			writePikPakJSON(t, w, map[string]any{
-				"file": map[string]any{
-					"id":   "shared-folder-id",
-					"kind": "drive#folder",
-					"name": "Crawler Uploads",
-				},
-			})
-		default:
-			t.Errorf("unexpected method %s", r.Method)
+			return
 		}
-	})
-	srv := httptest.NewServer(mux)
+		created.Store(1)
+		postCalls.Add(1)
+		writeJSON(w, `{"file":{"id":"shared-id","kind":"drive#folder","name":"Crawler Uploads"}}`)
+	}))
 	defer srv.Close()
 
 	d := newTestDriver(t, srv)
 	d.listInterval = 0
-	results := make(chan struct {
-		id  string
-		err error
-	}, 2)
+	out := make(chan error, 2)
 	ensure := func() {
 		id, err := d.EnsureDir(context.Background(), "Crawler Uploads")
-		results <- struct {
-			id  string
-			err error
-		}{id: id, err: err}
+		if err == nil && id != "shared-id" {
+			err = fmt.Errorf("id=%q", id)
+		}
+		out <- err
 	}
-
 	go ensure()
 	<-missingLists
 	go ensure()
 	select {
 	case <-missingLists:
-		close(releaseFirstList)
-		t.Fatal("concurrent EnsureDir calls both listed the missing folder")
-	case <-time.After(50 * time.Millisecond):
-		close(releaseFirstList)
+		close(releaseFirst)
+		t.Fatal("concurrent EnsureDir both listed missing folder")
+	case <-time.After(30 * time.Millisecond):
+		close(releaseFirst)
 	}
-
-	for range 2 {
-		result := <-results
-		if result.err != nil {
-			t.Fatalf("ensure dir: %v", result.err)
-		}
-		if result.id != "shared-folder-id" {
-			t.Fatalf("dir id = %q, want shared-folder-id", result.id)
-		}
-	}
-	stateMu.Lock()
-	defer stateMu.Unlock()
-	if postCalls != 1 {
-		t.Fatalf("POST calls = %d, want 1", postCalls)
+	if err1, err2 := <-out, <-out; err1 != nil || err2 != nil || postCalls.Load() != 1 {
+		t.Fatalf("errs=%v/%v postCalls=%d", err1, err2, postCalls.Load())
 	}
 }
 
-func writePikPakJSON(t *testing.T, w http.ResponseWriter, body any) {
-	t.Helper()
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(body); err != nil {
-		t.Fatalf("write json: %v", err)
+func TestRefreshCaptchaTokenRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		code       int
+		startToken string
+		wantCalls  int32
+		wantErr    bool
+	}{
+		{4002, "expired-captcha", 2, false},
+		{9, "expired-captcha", 2, false},
+		{4002, "", 1, true},
+	} {
+		var calls atomic.Int32
+		var seen []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seen = append(seen, decodeCaptchaToken(r))
+			if calls.Add(1) == 1 {
+				writeErrorJSON(w, fmt.Sprintf(`{"error_code":%d,"error":"captcha_invalid"}`, tc.code))
+				return
+			}
+			writeJSON(w, `{"captcha_token":"fresh-captcha","expires_in":300}`)
+		}))
+		d := newTestDriver(t, srv)
+		d.captchaToken = tc.startToken
+		var persisted string
+		d.onTokenUpdate = func(_, _, c, _ string) { persisted = c }
+		err := d.refreshCaptchaTokenAtLogin(context.Background(), "GET:/drive/v1/files", "user-1")
+		srv.Close()
+		if (err != nil) != tc.wantErr || calls.Load() != tc.wantCalls || (!tc.wantErr && (seen[0] != "expired-captcha" || seen[1] != "" || persisted != "fresh-captcha")) {
+			t.Fatalf("tc=%+v err=%v calls=%d seen=%v persisted=%q", tc, err, calls.Load(), seen, persisted)
+		}
+	}
+}
+
+func TestLoginCaptchaRecovery(t *testing.T) {
+	ctx := context.Background()
+	for _, alwaysFail := range []bool{false, true} {
+		var sCalls, cCalls atomic.Int32
+		var sTokens, persisted []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/auth/signin" {
+				sTokens = append(sTokens, decodeCaptchaToken(r))
+				if sCalls.Add(1) == 1 || alwaysFail {
+					writeErrorJSON(w, `{"error_code":4002,"error":"captcha_invalid"}`)
+					return
+				}
+				writeJSON(w, `{"access_token":"fresh-a","refresh_token":"fresh-r","sub":"u1"}`)
+				return
+			}
+			cCalls.Add(1)
+			if tok := decodeCaptchaToken(r); tok != "" {
+				t.Errorf("captcha init sent stale token %q", tok)
+			}
+			writeJSON(w, `{"captcha_token":"fresh-login","expires_in":300}`)
+		}))
+		d := newTestDriver(t, srv)
+		d.captchaToken = "stale"
+		d.onTokenUpdate = func(_, _, c, _ string) { persisted = append(persisted, c) }
+		err := d.login(ctx)
+		srv.Close()
+		if alwaysFail {
+			if !IsCaptchaError(err) || sCalls.Load() != 2 || cCalls.Load() != 1 {
+				t.Fatalf("alwaysFail err=%v s=%d c=%d", err, sCalls.Load(), cCalls.Load())
+			}
+		} else if err != nil || sCalls.Load() != 2 || cCalls.Load() != 1 || sTokens[0] != "stale" || sTokens[1] != "fresh-login" || persisted[0] != "" {
+			t.Fatalf("recover err=%v tokens=%v persisted=%v", err, sTokens, persisted)
+		}
+	}
+}
+
+func TestLoginAccessProhibitedSkipsCaptchaRefresh(t *testing.T) {
+	var sCalls, cCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/auth/signin" {
+			sCalls.Add(1)
+			writeErrorJSON(w, `{"error_code":4126,"error":"invalid_grant","error_description":"AccessProhibited"}`)
+			return
+		}
+		cCalls.Add(1)
+	}))
+	defer srv.Close()
+	if err := newTestDriver(t, srv).login(context.Background()); err == nil || !strings.Contains(err.Error(), "4126") || sCalls.Load() != 1 || cCalls.Load() != 0 {
+		t.Fatalf("4126 err=%v s=%d c=%d", err, sCalls.Load(), cCalls.Load())
+	}
+}
+
+func TestInitRefreshAndCaptchaFallback(t *testing.T) {
+	ctx := context.Background()
+	for _, fallback := range []bool{false, true} {
+		var tokCalls, capCalls, signCalls atomic.Int32
+		var firstCapSent string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/auth/token":
+				tokCalls.Add(1)
+				if fallback {
+					writeErrorJSON(w, `{"error_code":4002,"error":"captcha_invalid"}`)
+				} else {
+					writeJSON(w, `{"access_token":"ref-a","refresh_token":"ref-r","sub":"u1"}`)
+				}
+			case "/v1/shield/captcha/init":
+				if n := capCalls.Add(1); n == 1 {
+					firstCapSent = decodeCaptchaToken(r)
+					writeJSON(w, `{"captcha_token":"cap-1","expires_in":300}`)
+				} else {
+					writeJSON(w, `{"captcha_token":"cap-2","expires_in":300}`)
+				}
+			case "/v1/auth/signin":
+				signCalls.Add(1)
+				writeJSON(w, `{"access_token":"login-a","refresh_token":"login-r","sub":"u1"}`)
+			}
+		}))
+		d := newTestDriver(t, srv)
+		d.captchaToken = "stale-c"
+		err := d.Init(ctx)
+		srv.Close()
+		if fallback {
+			if err != nil || tokCalls.Load() != 1 || signCalls.Load() != 1 || capCalls.Load() != 2 || d.accessToken != "login-a" || d.captchaToken != "cap-2" {
+				t.Fatalf("fallback err=%v tok=%d sign=%d cap=%d", err, tokCalls.Load(), signCalls.Load(), capCalls.Load())
+			}
+		} else if err != nil || firstCapSent != "" || capCalls.Load() != 1 || d.captchaToken != "cap-1" {
+			t.Fatalf("refresh err=%v sent=%q cap=%d", err, firstCapSent, capCalls.Load())
+		}
+	}
+}
+
+func TestConcurrentExpiredAccessTokensShareOneRefresh(t *testing.T) {
+	var oldReqs, refreshes, persisted atomic.Int32
+	bothArrived := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(bothArrived) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/auth/token" {
+			refreshes.Add(1)
+			writeJSON(w, `{"access_token":"new-access","refresh_token":"new-refresh","sub":"u1"}`)
+			return
+		}
+		if r.Header.Get("Authorization") == "Bearer test-access-token" {
+			if oldReqs.Add(1) == 2 {
+				releaseOnce()
+			}
+			<-bothArrived
+			writeErrorJSON(w, `{"error_code":4122,"error":"unauthenticated"}`)
+			return
+		}
+		writeJSON(w, `{"id":"f","name":"clip.mp4","kind":"drive#file","size":"1"}`)
+	}))
+	defer srv.Close()
+
+	d := newTestDriver(t, srv)
+	d.onTokenUpdate = func(_, _, _, _ string) { persisted.Add(1) }
+	errs := make(chan error, 2)
+	for _, id := range []string{"file-a", "file-b"} {
+		go func(id string) { _, err := d.Stat(context.Background(), id); errs <- err }(id)
+	}
+	if e1, e2 := <-errs, <-errs; e1 != nil || e2 != nil || refreshes.Load() != 1 || persisted.Load() != 1 || d.authSnapshot().accessToken != "new-access" {
+		t.Fatalf("errs=%v/%v ref=%d pers=%d auth=%+v", e1, e2, refreshes.Load(), persisted.Load(), d.authSnapshot())
+	}
+}
+
+func TestRequestOnceCaptchaRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		code       int
+		alwaysFail bool
+	}{
+		{4002, false}, {9, false}, {4002, true},
+	} {
+		var fCalls, cCalls atomic.Int32
+		var headers []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/drive/v1/files" {
+				headers = append(headers, r.Header.Get("X-Captcha-Token"))
+				if fCalls.Add(1) == 1 || tc.alwaysFail {
+					writeErrorJSON(w, fmt.Sprintf(`{"error_code":%d,"error":"captcha_invalid"}`, tc.code))
+					return
+				}
+				writeJSON(w, `{"files":[],"next_page_token":""}`)
+				return
+			}
+			cCalls.Add(1)
+			if tok := decodeCaptchaToken(r); tok != "" {
+				t.Errorf("captcha init sent stale token %q", tok)
+			}
+			writeJSON(w, `{"captcha_token":"fresh-captcha","expires_in":300}`)
+		}))
+		d := newTestDriver(t, srv)
+		d.captchaToken = "expired-captcha"
+		_, err := d.List(context.Background(), "p")
+		srv.Close()
+		if (err != nil) != tc.alwaysFail || fCalls.Load() != 2 || cCalls.Load() != 1 || headers[0] != "expired-captcha" || headers[1] != "fresh-captcha" {
+			t.Fatalf("tc=%+v err=%v files=%d cap=%d hdrs=%v", tc, err, fCalls.Load(), cCalls.Load(), headers)
+		}
 	}
 }

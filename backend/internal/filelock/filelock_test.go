@@ -20,7 +20,7 @@ func openLockFile(t *testing.T, path string) *os.File {
 	return file
 }
 
-func TestTryLockExcludesASecondHandle(t *testing.T) {
+func TestTryLockExcludesAndReleasesOnUnlockOrClose(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "resource.lock")
 	first := openLockFile(t, path)
 	if err := filelock.TryLock(first); err != nil {
@@ -28,50 +28,25 @@ func TestTryLockExcludesASecondHandle(t *testing.T) {
 	}
 
 	second := openLockFile(t, path)
-	err := filelock.TryLock(second)
-	if !errors.Is(err, filelock.ErrLocked) {
+	if err := filelock.TryLock(second); !errors.Is(err, filelock.ErrLocked) {
 		t.Fatalf("second TryLock = %v, want ErrLocked", err)
-	}
-}
-
-func TestUnlockLetsAnotherHandleTakeTheLock(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "resource.lock")
-	first := openLockFile(t, path)
-	if err := filelock.TryLock(first); err != nil {
-		t.Fatalf("lock first handle: %v", err)
 	}
 	if err := filelock.Unlock(first); err != nil {
 		t.Fatalf("unlock first handle: %v", err)
 	}
-
-	second := openLockFile(t, path)
 	if err := filelock.TryLock(second); err != nil {
-		t.Fatalf("lock after release: %v", err)
+		t.Fatalf("lock after unlock: %v", err)
 	}
-	if err := filelock.Unlock(second); err != nil {
-		t.Fatalf("unlock second handle: %v", err)
-	}
-}
-
-func TestClosingTheFileReleasesTheLock(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "resource.lock")
-	first, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		t.Fatalf("open first handle: %v", err)
-	}
-	if err := filelock.TryLock(first); err != nil {
-		t.Fatalf("lock first handle: %v", err)
-	}
-	if err := first.Close(); err != nil {
-		t.Fatalf("close first handle: %v", err)
+	if err := second.Close(); err != nil {
+		t.Fatalf("close second handle: %v", err)
 	}
 
-	second := openLockFile(t, path)
-	if err := filelock.TryLock(second); err != nil {
+	third := openLockFile(t, path)
+	if err := filelock.TryLock(third); err != nil {
 		t.Fatalf("lock after close: %v", err)
 	}
-	if err := filelock.Unlock(second); err != nil {
-		t.Fatalf("unlock second handle: %v", err)
+	if err := filelock.Unlock(third); err != nil {
+		t.Fatalf("unlock third handle: %v", err)
 	}
 }
 

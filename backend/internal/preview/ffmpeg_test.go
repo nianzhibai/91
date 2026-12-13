@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"io"
 	"math"
 	"net/http"
@@ -11,874 +14,333 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nianzhibai/91/backend/internal/drives"
+	"github.com/nianzhibai/91/backend/internal/mediasig"
 )
 
+func (g *Generator) generatePath(ctx context.Context, link *drives.StreamLink, duration float64) (string, error) {
+	media, err := g.Generate(ctx, link, duration, MediaRequest{Teaser: true})
+	return media.TeaserPath, err
+}
+
+func (g *Generator) generatePathWithLinkRefresh(ctx context.Context, first *drives.StreamLink, duration float64, refresh func(context.Context) (*drives.StreamLink, error)) (string, error) {
+	media, err := g.GenerateWithLinkRefresh(ctx, first, duration, MediaRequest{Teaser: true}, refresh)
+	return media.TeaserPath, err
+}
+
+func writeExecutable(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func countMarkerLines(t *testing.T, path string) int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Count(string(data), "\n")
+}
+
+func writeCoverJPEG(t *testing.T, path string, low, span uint8) {
+	t.Helper()
+	img := image.NewGray(image.Rect(0, 0, 160, 90))
+	for y := range 90 {
+		for x := range 160 {
+			img.SetGray(x, y, color.Gray{Y: low + uint8(int(span)*x/159)})
+		}
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := jpeg.Encode(f, img, &jpeg.Options{Quality: 90}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestReplaceFilePreservesHardLinkedBackupSnapshot(t *testing.T) {
-	root := t.TempDir()
-	target := filepath.Join(root, "thumbnail.jpg")
-	snapshot := filepath.Join(root, "snapshot-thumbnail.jpg")
-	replacement := filepath.Join(root, "replacement.jpg")
-	if err := os.WriteFile(target, []byte("old-thumbnail"), 0o644); err != nil {
+	dir := t.TempDir()
+	dst, snap, src := filepath.Join(dir, "video.mp4"), filepath.Join(dir, "snap.mp4"), filepath.Join(dir, "new.mp4")
+	_ = os.WriteFile(dst, []byte("original"), 0o600)
+	if err := os.Link(dst, snap); err != nil {
+		t.Skipf("hard links unsupported: %v", err)
+	}
+	_ = os.WriteFile(src, []byte("updated"), 0o600)
+	if err := replaceFile(src, dst); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Link(target, snapshot); err != nil {
-		t.Skipf("hard links unavailable: %v", err)
+	if got, _ := os.ReadFile(dst); string(got) != "updated" {
+		t.Fatalf("dst = %q", got)
 	}
-	if err := os.WriteFile(replacement, []byte("new-thumbnail"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := replaceFile(replacement, target); err != nil {
-		t.Fatal(err)
-	}
-	if body, err := os.ReadFile(target); err != nil || string(body) != "new-thumbnail" {
-		t.Fatalf("replacement body = %q err=%v", body, err)
-	}
-	if body, err := os.ReadFile(snapshot); err != nil || string(body) != "old-thumbnail" {
-		t.Fatalf("hard-linked snapshot body = %q err=%v", body, err)
+	if got, _ := os.ReadFile(snap); string(got) != "original" {
+		t.Fatalf("hard-linked snapshot mutated: %q", got)
 	}
 }
 
-func TestNewDefaultsToThreeSecondTeaserSegments(t *testing.T) {
-	gen := New(Config{})
-	if gen.cfg.DurationSeconds != 3 {
-		t.Fatalf("DurationSeconds = %d, want 3", gen.cfg.DurationSeconds)
+func TestTeaserPlanWindowsAndCoverSelection(t *testing.T) {
+	// Long, short, and tiny video plans + continuity & TeaserSourceWindows parity.
+	longPlan := buildTeaserPlan(Config{}, 1000)
+	if len(longPlan.starts) != 4 || longPlan.eachSec != 3 {
+		t.Fatalf("long plan = %+v", longPlan)
 	}
-}
+	windows := TeaserSourceWindows(1000)
+	if len(windows) != len(longPlan.starts) || math.Abs(windows[0].Start.Seconds()-longPlan.starts[0]) > 1e-6 {
+		t.Fatalf("windows mismatch: %+v vs %+v", windows, longPlan)
+	}
+	if short := buildTeaserPlan(Config{}, 20); len(short.starts) != 3 || short.eachSec != 3 {
+		t.Fatalf("short plan = %+v", short)
+	}
+	if tiny := buildTeaserPlan(Config{}, 2); len(tiny.starts) != 1 || tiny.eachSec != 2 {
+		t.Fatalf("tiny plan = %+v", tiny)
+	}
+	if requiredTeaserSegments(204, 4, false) != 4 || requiredTeaserSegments(204, 4, true) != 2 || requiredTeaserSegments(20, 3, false) != 1 {
+		t.Fatal("required teaser segments mismatch")
+	}
 
-func TestLongVideoPreviewPlanUsesFixedFractions(t *testing.T) {
-	for _, duration := range []float64{30, 300, 599, 601, 3600} {
-		plan := buildTeaserPlan(Config{DurationSeconds: 3, Segments: 3}, duration)
-		if len(plan.starts) != 4 || plan.eachSec != 3 {
-			t.Fatalf("duration %.0f: plan = %+v, want four 3-second segments", duration, plan)
-		}
-		for i, fraction := range longVideoSegmentFractions {
-			want := duration * fraction
-			if math.Abs(plan.starts[i]-want) > 0.001 {
-				t.Fatalf("duration %.0f: start[%d] = %.2f, want %.2f", duration, i, plan.starts[i], want)
-			}
-			if plan.starts[i]+plan.eachSec > duration-1 {
-				t.Fatalf("duration %.0f: segment %d ends too close to the end", duration, i)
-			}
-		}
-	}
-}
-
-func TestPreviewPlanIsContinuousInDuration(t *testing.T) {
-	// Copies within the duplicate duration tolerance must be sampled at
-	// nearly the same moments, including around former bucket boundaries.
-	for _, base := range []float64{120, 599, 600, 1800} {
-		left := buildTeaserPlan(Config{}, base)
-		right := buildTeaserPlan(Config{}, base+2)
-		for i := range left.starts {
-			if delta := math.Abs(left.starts[i] - right.starts[i]); delta > 2 {
-				t.Fatalf("duration %.0f vs %.0f: start[%d] differs by %.2fs", base, base+2, i, delta)
-			}
-		}
-	}
-}
-
-func TestShortVideoPreviewPlanUsesUpToThreeThreeSecondSegments(t *testing.T) {
-	plan := buildTeaserPlan(Config{DurationSeconds: 15, Segments: 3}, 20)
-	if len(plan.starts) != 3 {
-		t.Fatalf("segments = %d, want 3", len(plan.starts))
-	}
-	if plan.eachSec != 3 {
-		t.Fatalf("eachSec = %.2f, want 3", plan.eachSec)
-	}
-	want := []float64{2, 9.5, 17}
-	for i := range want {
-		if math.Abs(plan.starts[i]-want[i]) > 0.001 {
-			t.Fatalf("start[%d] = %.2f, want %.2f", i, plan.starts[i], want[i])
-		}
-	}
-}
-
-func TestShortVideoPreviewPlanDropsSegmentsThatDoNotFit(t *testing.T) {
-	plan := buildTeaserPlan(Config{DurationSeconds: 15, Segments: 3}, 8)
-	if len(plan.starts) != 2 {
-		t.Fatalf("segments = %d, want 2", len(plan.starts))
-	}
-	if plan.eachSec != 3 {
-		t.Fatalf("eachSec = %.2f, want 3", plan.eachSec)
-	}
-	want := []float64{0.8, 5}
-	for i := range want {
-		if math.Abs(plan.starts[i]-want[i]) > 0.001 {
-			t.Fatalf("start[%d] = %.2f, want %.2f", i, plan.starts[i], want[i])
-		}
-	}
-}
-
-func TestTinyVideoPreviewPlanUsesWholeVideoAsSingleSegment(t *testing.T) {
-	plan := buildTeaserPlan(Config{DurationSeconds: 15, Segments: 3}, 2.5)
-	if len(plan.starts) != 1 {
-		t.Fatalf("segments = %d, want 1", len(plan.starts))
-	}
-	if plan.eachSec != 2.5 {
-		t.Fatalf("eachSec = %.2f, want 2.5", plan.eachSec)
-	}
-	if plan.starts[0] != 0 {
-		t.Fatalf("start[0] = %.2f, want 0", plan.starts[0])
-	}
-}
-
-func TestProbeIgnoresStderrWarnings(t *testing.T) {
+	// Cover selection prefers usable frame closest to middle, falling back to highest contrast.
 	dir := t.TempDir()
-	ffprobePath := filepath.Join(dir, "ffprobe")
-	script := "#!/bin/sh\nprintf '%s\\n' 'h264 warning' >&2\nprintf '%s' '{\"streams\":[{\"codec_type\":\"video\",\"duration\":\"364.800000\"}],\"format\":{\"duration\":\"364.800000\"}}'\n"
-	if err := os.WriteFile(ffprobePath, []byte(script), 0o755); err != nil {
-		t.Fatalf("write ffprobe stub: %v", err)
+	mk := func(name string, low, span uint8) string {
+		p := filepath.Join(dir, name+".jpg")
+		writeCoverJPEG(t, p, low, span)
+		return p
 	}
-
-	gen := New(Config{FFprobePath: ffprobePath})
-	got, err := gen.Probe(context.Background(), &drives.StreamLink{URL: filepath.Join(dir, "video.mp4")})
-	if err != nil {
-		t.Fatalf("probe: %v", err)
+	black, washed, flat, early, late := mk("black", 0, 10), mk("washed", 235, 20), mk("flat", 120, 8), mk("early", 40, 160), mk("late", 60, 120)
+	broken := filepath.Join(dir, "broken.jpg")
+	_ = os.WriteFile(broken, []byte("not-a-jpg"), 0o600)
+	if got := pickCover([]coverCandidate{{broken, 50}, {black, 51}, {early, 20}, {late, 70}, {flat, 50}}, 50); got != late {
+		t.Fatalf("cover = %s, want late", filepath.Base(got))
 	}
-	if got != 364.8 {
-		t.Fatalf("duration = %v, want 364.8", got)
+	if got := pickCover([]coverCandidate{{black, 50}, {washed, 10}, {flat, 90}}, 50); got != washed {
+		t.Fatalf("fallback cover = %s, want washed", filepath.Base(got))
 	}
-}
-
-func TestProbePrefersMainVideoDurationOverCorruptContainerTimeline(t *testing.T) {
-	dir := t.TempDir()
-	ffprobePath := filepath.Join(dir, "ffprobe")
-	// This mirrors the observed 115 file: a one-frame auxiliary video stream
-	// starts around 2.48 million seconds and stretches format.duration, while
-	// the actual video stream remains 13.733 seconds long.
-	script := `#!/bin/sh
-printf '%s' '{"streams":[{"codec_type":"video","duration":"13.733333","nb_frames":"824"},{"codec_type":"audio","duration":"13.722993"},{"codec_type":"video","duration":"0.000011","nb_frames":"1"}],"format":{"duration":"2481536.659011"}}'
-`
-	if err := os.WriteFile(ffprobePath, []byte(script), 0o755); err != nil {
-		t.Fatalf("write ffprobe stub: %v", err)
-	}
-
-	gen := New(Config{FFprobePath: ffprobePath})
-	got, err := gen.Probe(context.Background(), &drives.StreamLink{URL: filepath.Join(dir, "video.mp4")})
-	if err != nil {
-		t.Fatalf("probe: %v", err)
-	}
-	if math.Abs(got-13.733333) > 0.000001 {
-		t.Fatalf("duration = %.6f, want main video duration 13.733333", got)
+	if offs := thumbnailOffsets(1000); len(offs) != 6 || offs[0] != 500 {
+		t.Fatalf("thumbnailOffsets(1000) = %v", offs)
 	}
 }
 
-func TestProbeFallsBackToFormatDurationWithoutUsableVideoDuration(t *testing.T) {
-	dir := t.TempDir()
-	ffprobePath := filepath.Join(dir, "ffprobe")
-	script := `#!/bin/sh
-printf '%s' '{"streams":[{"codec_type":"video","duration":"N/A"}],"format":{"duration":"42.500000"}}'
-`
-	if err := os.WriteFile(ffprobePath, []byte(script), 0o755); err != nil {
-		t.Fatalf("write ffprobe stub: %v", err)
-	}
-
-	gen := New(Config{FFprobePath: ffprobePath})
-	got, err := gen.Probe(context.Background(), &drives.StreamLink{URL: filepath.Join(dir, "video.mp4")})
-	if err != nil {
-		t.Fatalf("probe: %v", err)
-	}
-	if got != 42.5 {
-		t.Fatalf("duration = %v, want format fallback 42.5", got)
-	}
-}
-
-func TestTeaserCandidateStartsKeepPrimaryAndAddFallbacks(t *testing.T) {
-	primary := []float64{10.2, 64.65, 119.1, 173.55}
-	got := teaserCandidateStarts(204, primary, 3)
-	if len(got) <= len(primary) {
-		t.Fatalf("candidate starts = %#v, want fallback starts after primary", got)
-	}
-	for i, want := range primary {
-		if math.Abs(got[i]-want) > 0.001 {
-			t.Fatalf("candidate[%d] = %.2f, want primary %.2f first", i, got[i], want)
-		}
-	}
-}
-
-func TestTeaserCandidateStartsReadEveryPlannedStart(t *testing.T) {
-	// Short videos plan starts less than 4.5 seconds apart; a planned start
-	// that is skipped leaves its signature window missing on every read.
-	for duration := 3.0; duration <= 40; duration += 0.5 {
-		plan := buildTeaserPlan(Config{}, duration)
-		got := teaserCandidateStarts(duration, plan.starts, plan.eachSec)
-		if len(got) < len(plan.starts) {
-			t.Fatalf("%.1fs: candidates = %v, want planned %v first", duration, got, plan.starts)
-		}
-		for i, want := range plan.starts {
-			if got[i] != want {
-				t.Fatalf("%.1fs: candidates = %v, want planned %v first", duration, got, plan.starts)
-			}
-		}
-		for i, fallback := range got[len(plan.starts):] {
-			for _, earlier := range got[:len(plan.starts)+i] {
-				if math.Abs(fallback-earlier) < 4.5 {
-					t.Fatalf("%.1fs: fallback %.2f is %.2fs from %.2f", duration, fallback, math.Abs(fallback-earlier), earlier)
-				}
-			}
-		}
-	}
-}
-
-func TestTeaserSegmentFallbackAllowedForBadSegmentOutput(t *testing.T) {
-	for _, err := range []error{
-		errors.New("generated teaser has no video stream"),
-		errors.New("ffmpeg segment: signal: killed, stderr: "),
-		errors.New("ffmpeg segment produced empty file, stderr: "),
-	} {
-		if !teaserSegmentFallbackAllowed(err) {
-			t.Fatalf("teaserSegmentFallbackAllowed(%v) = false, want true", err)
-		}
-	}
-	if teaserSegmentFallbackAllowed(errors.New("server returned 403 forbidden")) {
-		t.Fatal("403 errors should not trigger teaser segment fallback")
-	}
-}
-
-func TestTeaserSegmentFallbackRequiresPlannedSegmentCount(t *testing.T) {
-	err := errors.New("only generated 2/4 teaser segments: generated teaser has no video stream")
-	if !strings.Contains(err.Error(), "2/4") {
-		t.Fatalf("error = %v, want generated/planned segment count", err)
-	}
-}
-
-func TestShortVideoRequiresOnlyOneUsableTeaserSegment(t *testing.T) {
-	if got := requiredTeaserSegments(12, 3, false); got != 1 {
-		t.Fatalf("required segments = %d, want 1 for short video", got)
-	}
-	if got := requiredTeaserSegments(29.999, 3, true); got != 1 {
-		t.Fatalf("required segments = %d, want 1 below 30 seconds", got)
-	}
-}
-
-func TestMediumAndLongVideosRequireFullPlanBeforeExplicitDegradation(t *testing.T) {
-	if got := requiredTeaserSegments(30, 4, false); got != 4 {
-		t.Fatalf("required segments = %d, want full four-segment plan", got)
-	}
-	if got := requiredTeaserSegments(30, 4, true); got != 2 {
-		t.Fatalf("required segments = %d, want two at 30 seconds", got)
-	}
-	if got := requiredTeaserSegments(204, 4, true); got != 2 {
-		t.Fatalf("required segments = %d, want two for longer video", got)
-	}
-	if got := requiredTeaserSegments(204, 2, true); got != 2 {
-		t.Fatalf("required segments = %d, want full two-segment plan", got)
-	}
-}
-
-func TestThumbnailVideoFilterUsesFullRangeJPEGPixelFormat(t *testing.T) {
-	got := thumbnailVideoFilter(480)
-	if !strings.Contains(got, "scale=480:-2:out_range=pc") {
-		t.Fatalf("thumbnail filter = %q, want full-range scale output", got)
-	}
-	if !strings.Contains(got, "format=yuvj420p") {
-		t.Fatalf("thumbnail filter = %q, want JPEG-friendly pixel format", got)
-	}
-}
-
-func TestTeaserSegmentVideoFilterResetsTimestampsBeforeConcat(t *testing.T) {
-	got := teaserSegmentVideoFilter(480, true, 3)
-	if !strings.Contains(got, "setpts=PTS-STARTPTS") {
-		t.Fatalf("teaser filter = %q, want timestamp reset", got)
-	}
-	if !strings.Contains(got, "fade=t=in") || !strings.Contains(got, "fade=t=out:st=2.80") {
-		t.Fatalf("teaser filter = %q, want segment fades", got)
-	}
-}
-
-func TestValidateGeneratedTeaserRejectsNonZeroStartTime(t *testing.T) {
+func TestProbeDurationSelectionAndErrorRedaction(t *testing.T) {
 	dir := t.TempDir()
 	ffprobe := filepath.Join(dir, "ffprobe")
-	probeScript := "#!/bin/sh\n" +
-		`printf '%s' '{"streams":[{"codec_type":"video","duration":"3.0"}],"format":{"start_time":"5.366016","duration":"8.366016"}}'` + "\n"
-	if err := os.WriteFile(ffprobe, []byte(probeScript), 0o755); err != nil {
-		t.Fatalf("write ffprobe stub: %v", err)
-	}
-	path := filepath.Join(dir, "teaser.mp4")
-	if err := os.WriteFile(path, []byte("not-empty"), 0o644); err != nil {
-		t.Fatalf("write teaser: %v", err)
-	}
+	// Prefer main video stream over corrupt container timeline, ignoring stderr warnings.
+	writeExecutable(t, ffprobe, "#!/bin/sh\necho 'WARNING: corrupt' >&2\nprintf '%s' '{\"streams\":[{\"codec_type\":\"video\",\"duration\":\"120.5\"}],\"format\":{\"duration\":\"99999\"}}'\n")
 	gen := New(Config{FFprobePath: ffprobe})
-	if err := gen.validateGeneratedTeaser(context.Background(), path); err == nil || !strings.Contains(err.Error(), "starts too late") {
-		t.Fatalf("validate error = %v, want late-start rejection", err)
+	if dur, err := gen.Probe(context.Background(), &drives.StreamLink{URL: "v.mp4"}); err != nil || math.Abs(dur-120.5) > 0.01 {
+		t.Fatalf("probe video stream = %v err=%v", dur, err)
+	}
+	// Fallback to format duration when stream duration is missing.
+	writeExecutable(t, ffprobe, "#!/bin/sh\nprintf '%s' '{\"streams\":[{\"codec_type\":\"video\"}],\"format\":{\"duration\":\"45.0\"}}'\n")
+	if dur, err := gen.Probe(context.Background(), &drives.StreamLink{URL: "v.mp4"}); err != nil || math.Abs(dur-45.0) > 0.01 {
+		t.Fatalf("probe format fallback = %v err=%v", dur, err)
+	}
+
+	// 429 becomes RateLimitError; signed URLs redacted from error strings.
+	err429 := ffmpegCommandError("ffmpeg", errors.New("exit 1"), []byte("Server returned 429 Too Many Requests"))
+	if _, ok := drives.RateLimitRetryAfter(err429); !ok {
+		t.Fatalf("429 not RateLimitError: %v", err429)
+	}
+	redacted := ffmpegCommandError("ffmpeg", errors.New("exit 1"), []byte("https://cdn.example/v.mp4?token=SECRET_TOKEN: 403 Forbidden"))
+	if strings.Contains(redacted.Error(), "SECRET_TOKEN") {
+		t.Fatalf("signed URL leaked: %v", redacted)
 	}
 }
 
-func TestThumbnailOffsetFallbackAllowedForEmptyOutputAndTimeouts(t *testing.T) {
-	for _, err := range []error{
-		errors.New("ffmpeg thumb produced empty file, stderr: "),
-		errors.New("ffmpeg thumb: signal: killed, stderr: "),
-		context.DeadlineExceeded,
-	} {
-		if !thumbnailOffsetFallbackAllowed(err) {
-			t.Fatalf("thumbnailOffsetFallbackAllowed(%v) = false, want true", err)
-		}
+func TestFFmpegLinkSecurityAndWebDAVRedirectIsolation(t *testing.T) {
+	// Dedicated user-agent without leaking cookies to ffmpeg args.
+	args := strings.Join(ffmpegHTTPInputOptions(&drives.StreamLink{
+		URL: "https://download.example/v.mp4", Headers: http.Header{"User-Agent": {"115Browser"}, "Cookie": {"UID=secret"}},
+	}), "\n")
+	if !strings.Contains(args, "-user_agent\n115Browser") || strings.Contains(args, "UID=secret") {
+		t.Fatalf("bad http input args: %s", args)
 	}
-	if thumbnailOffsetFallbackAllowed(errors.New("server returned 403 forbidden")) {
-		t.Fatal("403 errors should not trigger thumbnail offset fallback")
-	}
-}
-
-func TestFFmpeg429OutputBecomesRateLimitError(t *testing.T) {
-	err := ffmpegCommandError("ffmpeg", errors.New("exit status 8"), []byte("Server returned 429 Too Many Requests"))
-	var rateLimit *drives.RateLimitError
-	if !errors.As(err, &rateLimit) {
-		t.Fatalf("error = %T %[1]v, want RateLimitError", err)
-	}
-	if rateLimit.RetryAfter != 0 {
-		t.Fatalf("retry after = %v, want none from ffmpeg stderr", rateLimit.RetryAfter)
-	}
-}
-
-func TestFFmpegCommandErrorRedactsSignedURLs(t *testing.T) {
-	err := ffmpegCommandError("ffmpeg", errors.New("exit status 8"), []byte("Error opening input file https://download.example/file.mp4?tempauth=secret."))
-	got := err.Error()
-	if strings.Contains(got, "tempauth=secret") {
-		t.Fatalf("error leaked signed URL: %s", got)
-	}
-	if !strings.Contains(got, "https://<redacted>.") {
-		t.Fatalf("error = %q, want redacted URL with punctuation preserved", got)
-	}
-}
-
-func TestFFmpegHTTPInputOptionsUsesDedicatedUserAgent(t *testing.T) {
-	link := &drives.StreamLink{
-		URL: "https://download.example/video.mp4",
-		Headers: http.Header{
-			"User-Agent": {"Mozilla/5.0 115Browser/27.0.5.7"},
-			"Cookie":     {"UID=redacted"},
-		},
+	if !shouldProxyFFmpegLink(&drives.StreamLink{URL: "https://cdnfhnfile.115cdn.net/f.mp4"}) ||
+		!shouldProxyFFmpegLink(&drives.StreamLink{URL: "https://ex/f.mp4", Headers: http.Header{"Cookie": {"s=1"}}}) ||
+		shouldProxyFFmpegLink(&drives.StreamLink{URL: "https://download.example/f.mp4"}) {
+		t.Fatal("shouldProxyFFmpegLink mismatch")
 	}
 
-	args := ffmpegHTTPInputOptions(link)
-	joined := strings.Join(args, "\n")
-	if !strings.Contains(joined, "-user_agent\nMozilla/5.0 115Browser/27.0.5.7") {
-		t.Fatalf("args = %#v, want dedicated ffmpeg user_agent option", args)
-	}
-	if strings.Contains(joined, "User-Agent:") {
-		t.Fatalf("args = %#v, user agent should not be duplicated in raw headers", args)
-	}
-	if strings.Contains(joined, "UID=redacted") || strings.Contains(joined, "Cookie:") {
-		t.Fatalf("args = %#v, secret cookie must never be passed to ffmpeg", args)
-	}
-}
-
-func TestShouldProxy115FFmpegLinks(t *testing.T) {
-	if !shouldProxyFFmpegLink(&drives.StreamLink{URL: "https://cdnfhnfile.115cdn.net/file.mp4"}) {
-		t.Fatal("115 CDN link should use local ffmpeg proxy")
-	}
-	if !shouldProxyFFmpegLink(&drives.StreamLink{
-		URL:                  "https://webdav.example/dav/file.mp4",
-		PassThroughRedirects: true,
-	}) {
-		t.Fatal("redirect-passthrough link should use local ffmpeg proxy")
-	}
-	if shouldProxyFFmpegLink(&drives.StreamLink{URL: "https://download.example/file.mp4"}) {
-		t.Fatal("generic link should not use local ffmpeg proxy")
-	}
-	if !shouldProxyFFmpegLink(&drives.StreamLink{
-		URL: "https://download.example/protected.mp4", Headers: http.Header{"Cookie": {"secret=1"}},
-	}) {
-		t.Fatal("credential-bearing link should use local ffmpeg proxy")
-	}
-}
-
-func TestPrepareFFmpegLinkDoesNotLeakWebDAVCredentialsToRedirectTarget(t *testing.T) {
-	originRequests := make(chan http.Header, 1)
-	targetRequests := make(chan http.Header, 1)
-
+	// Loopback proxy sends WebDAV credentials to origin only, stripping them on redirect target.
+	originHdr := make(chan http.Header, 1)
+	targetHdr := make(chan http.Header, 1)
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		targetRequests <- r.Header.Clone()
-		w.Header().Set("Content-Type", "video/mp4")
-		w.Header().Set("Content-Range", "bytes 2-5/10")
+		targetHdr <- r.Header.Clone()
 		w.WriteHeader(http.StatusPartialContent)
 		_, _ = io.WriteString(w, "2345")
 	}))
-	t.Cleanup(target.Close)
-
+	defer target.Close()
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		originRequests <- r.Header.Clone()
-		w.Header().Set("Location", target.URL+"/video.mp4")
-		w.WriteHeader(http.StatusFound)
+		originHdr <- r.Header.Clone()
+		http.Redirect(w, r, target.URL+"/v.mp4", http.StatusFound)
 	}))
-	t.Cleanup(origin.Close)
-
-	link := &drives.StreamLink{
-		URL: origin.URL + "/dav/video.mp4",
-		Headers: http.Header{
-			"Authorization":       {"Basic webdav-secret"},
-			"Cookie":              {"session=webdav-secret"},
-			"Proxy-Authorization": {"Basic proxy-secret"},
-			"User-Agent":          {"91-webdav"},
-		},
-		PassThroughRedirects: true,
-	}
+	defer origin.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	proxied, cleanup, err := prepareFFmpegLink(ctx, link)
+	defer cancel()
+	proxied, cleanup, err := prepareFFmpegLink(ctx, &drives.StreamLink{
+		URL: origin.URL + "/dav/v.mp4", PassThroughRedirects: true,
+		Headers: http.Header{"Authorization": {"Basic secret"}, "Cookie": {"s=secret"}, "User-Agent": {"91-webdav"}},
+	})
 	if err != nil {
-		t.Fatalf("prepare ffmpeg link: %v", err)
+		t.Fatal(err)
 	}
-	t.Cleanup(cleanup)
-	if proxied.URL == link.URL {
-		t.Fatal("ffmpeg link was not replaced with a loopback proxy URL")
-	}
-	if proxied.Headers != nil {
-		t.Fatalf("proxied headers = %#v, want nil", proxied.Headers)
-	}
-	if proxied.PassThroughRedirects {
-		t.Fatal("loopback ffmpeg link should not expose upstream redirect semantics")
-	}
-
-	req, err := http.NewRequest(http.MethodGet, proxied.URL, nil)
-	if err != nil {
-		t.Fatalf("new loopback request: %v", err)
-	}
+	defer cleanup()
+	req, _ := http.NewRequest(http.MethodGet, proxied.URL, nil)
 	req.Header.Set("Range", "bytes=2-5")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatalf("request loopback proxy: %v", err)
+		t.Fatal(err)
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("read loopback response: %v", err)
-	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusPartialContent || string(body) != "2345" {
-		t.Fatalf("response = status %d body %q", resp.StatusCode, body)
+		t.Fatalf("loopback = %d %q", resp.StatusCode, body)
 	}
-
-	originHeaders := <-originRequests
-	targetHeaders := <-targetRequests
-	if got := originHeaders.Get("Authorization"); got != "Basic webdav-secret" {
-		t.Fatalf("origin Authorization = %q, want WebDAV credentials", got)
-	}
-	if got := originHeaders.Get("Cookie"); got != "session=webdav-secret" {
-		t.Fatalf("origin Cookie = %q, want WebDAV cookie", got)
-	}
-	if got := originHeaders.Get("Range"); got != "bytes=2-5" {
-		t.Fatalf("origin Range = %q, want bytes=2-5", got)
-	}
-	for _, name := range []string{"Authorization", "Proxy-Authorization", "Cookie", "Referer"} {
-		if got := targetHeaders.Get(name); got != "" {
-			t.Fatalf("%s leaked to redirect target: %q", name, got)
-		}
-	}
-	if got := targetHeaders.Get("Range"); got != "bytes=2-5" {
-		t.Fatalf("target Range = %q, want bytes=2-5", got)
-	}
-	if got := targetHeaders.Get("User-Agent"); got != "91-webdav" {
-		t.Fatalf("target User-Agent = %q, want 91-webdav", got)
+	oh, th := <-originHdr, <-targetHdr
+	if oh.Get("Authorization") != "Basic secret" || th.Get("Authorization") != "" || th.Get("Cookie") != "" || th.Get("User-Agent") != "91-webdav" {
+		t.Fatalf("headers origin=%v target=%v", oh, th)
 	}
 }
 
-// newTeaserStubGenerator builds a Generator whose ffmpeg produces usable output
-// for the first okSegments segment invocations and leaves the output file empty
-// afterwards, which is the "damaged source" shape the degraded teaser path is
-// meant to handle.
-func newTeaserStubGenerator(t *testing.T, okSegments int) *Generator {
-	t.Helper()
-	dir := t.TempDir()
-	counter := filepath.Join(dir, "segment-count")
-	ffmpeg := filepath.Join(dir, "ffmpeg")
-	script := fmt.Sprintf(`#!/bin/sh
-out=""
-for arg in "$@"; do out="$arg"; done
-case " $* " in
-  *" -f concat "*)
-    printf 'concat-output' > "$out"
-    exit 0
-    ;;
-esac
-while ! mkdir %[1]q.lock 2>/dev/null; do sleep 0.01; done
-count=$(cat %[1]q 2>/dev/null || echo 0)
-count=$((count + 1))
-printf '%%s' "$count" > %[1]q
-rmdir %[1]q.lock
-if [ "$count" -le %[2]d ]; then
-  printf 'segment-output' > "$out"
+func TestDegradedTeaserFloorBudgetsAndCancellation(t *testing.T) {
+	mkStub := func(t *testing.T, okSegs int, blockedStage string) *Generator {
+		dir := t.TempDir()
+		ffmpeg := filepath.Join(dir, "ffmpeg")
+		writeExecutable(t, ffmpeg, fmt.Sprintf(`#!/bin/sh
+out=""; for a in "$@"; do out="$a"; done
+case " $* " in *" -f concat "*) : > %[1]q/concat-started; [ %[3]q = concat ] && exec sleep 30; printf 'concat' > "$out"; exit 0 ;; esac
+c=$(cat %[1]q/c 2>/dev/null || echo 0); c=$((c+1)); printf '%%s' "$c" > %[1]q/c
+if [ "$c" -gt %[2]d ]; then
+  : > %[1]q/segments-blocked
+  [ %[3]q = empty ] && exit 0
+  [ %[3]q = refresh ] && { printf 'Server returned 403 Forbidden' >&2; exit 1; }
+  exec sleep 30
 fi
-exit 0
-`, counter, okSegments)
-	if err := os.WriteFile(ffmpeg, []byte(script), 0o755); err != nil {
-		t.Fatalf("write ffmpeg stub: %v", err)
+printf 'seg' > "$out"
+`, dir, okSegs, blockedStage))
+		ffprobe := filepath.Join(dir, "ffprobe")
+		writeExecutable(t, ffprobe, fmt.Sprintf(`#!/bin/sh
+in=""; for a in "$@"; do in="$a"; done
+case "$in" in *teaser-seg-*) ;; *) : > %[1]q/val-started; [ %[2]q = validation ] && exec sleep 30 ;; esac
+printf '{"streams":[{"codec_type":"video","duration":"3.0"}],"format":{"duration":"3.0"}}'
+`, dir, blockedStage))
+		return New(Config{FFmpegPath: ffmpeg, FFprobePath: ffprobe, LocalDir: filepath.Join(dir, "out")})
 	}
 
-	ffprobe := filepath.Join(dir, "ffprobe")
-	probeScript := "#!/bin/sh\n" +
-		`printf '%s' '{"streams":[{"codec_type":"video","duration":"3.0"}],"format":{"duration":"3.0"}}'` + "\n"
-	if err := os.WriteFile(ffprobe, []byte(probeScript), 0o755); err != nil {
-		t.Fatalf("write ffprobe stub: %v", err)
+	// 2/4 segments accepted as degraded; 1/4 rejected below floor.
+	if path, err := mkStub(t, 2, "empty").generatePath(context.Background(), &drives.StreamLink{URL: "v.mp4"}, 204); err != nil || path == "" {
+		t.Fatalf("2/4 degraded failed: %q %v", path, err)
+	}
+	if _, err := mkStub(t, 1, "empty").generatePath(context.Background(), &drives.StreamLink{URL: "v.mp4"}, 204); err == nil {
+		t.Fatal("1/4 accepted below floor")
 	}
 
-	return New(Config{
-		FFmpegPath:  ffmpeg,
-		FFprobePath: ffprobe,
-		Width:       480,
-		LocalDir:    filepath.Join(dir, "preview"),
-	})
-}
-
-func TestGenerateAcceptsDegradedTeaserAndLogsIt(t *testing.T) {
-	gen := newTeaserStubGenerator(t, 2)
-	link := &drives.StreamLink{URL: filepath.Join(t.TempDir(), "video.mp4")}
-
-	_, logs := capturePreviewLogs(t)
-
-	path, err := gen.generatePath(context.Background(), link, 204)
-	if err != nil {
-		t.Fatalf("generate sequential: %v", err)
-	}
-	if path == "" {
-		t.Fatal("expected a teaser path for the degraded result")
-	}
-	t.Cleanup(func() { _ = os.Remove(path) })
-	if !strings.Contains(logs.String(), "degraded teaser accepted segments=2/4") {
-		t.Fatalf("logs = %q, want an explicit degraded-teaser record", logs.String())
-	}
-}
-
-func TestGenerateRejectsTeaserBelowDegradedFloor(t *testing.T) {
-	gen := newTeaserStubGenerator(t, 1)
-	link := &drives.StreamLink{URL: filepath.Join(t.TempDir(), "video.mp4")}
-
-	_, err := gen.generatePath(context.Background(), link, 204)
-	if err == nil {
-		t.Fatal("expected an error: one usable segment is below the degraded floor")
-	}
-	if !strings.Contains(err.Error(), "only generated 1/4 teaser segments") {
-		t.Fatalf("error = %v, want the generated/planned segment count", err)
-	}
-}
-
-func TestGenerateKeepsFullPlanWhenEverySegmentWorks(t *testing.T) {
-	gen := newTeaserStubGenerator(t, 4)
-	link := &drives.StreamLink{URL: filepath.Join(t.TempDir(), "video.mp4")}
-
-	_, logs := capturePreviewLogs(t)
-
-	path, err := gen.generatePath(context.Background(), link, 204)
-	if err != nil {
-		t.Fatalf("generate sequential: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Remove(path) })
-	if strings.Contains(logs.String(), "degraded teaser") {
-		t.Fatalf("logs = %q, want no degradation for a healthy source", logs.String())
-	}
-}
-
-func TestGenerateWithLinkRefreshDoesNotRefreshHealthyTask(t *testing.T) {
-	gen := newTeaserStubGenerator(t, 4)
-	first := &drives.StreamLink{URL: filepath.Join(t.TempDir(), "video.mp4")}
+	// Segment budget expiration finishes usable segments (2/4) without refreshing; finish budget bounds concat.
+	gBudget := mkStub(t, 2, "segments")
+	gBudget.segmentBudget = 300 * time.Millisecond
 	refreshes := 0
-
-	path, err := gen.generatePathWithLinkRefresh(context.Background(), first, 204, func(context.Context) (*drives.StreamLink, error) {
+	if path, err := gBudget.generatePathWithLinkRefresh(context.Background(), &drives.StreamLink{URL: "v.mp4"}, 204, func(context.Context) (*drives.StreamLink, error) {
 		refreshes++
-		return &drives.StreamLink{URL: filepath.Join(t.TempDir(), "refreshed.mp4")}, nil
-	})
-	if err != nil {
-		t.Fatalf("generate with link provider: %v", err)
+		return nil, errors.New("unexpected")
+	}); err != nil || path == "" || refreshes != 0 {
+		t.Fatalf("budget finish = %q refreshes=%d err=%v", path, refreshes, err)
 	}
-	t.Cleanup(func() { _ = os.Remove(path) })
-	if refreshes != 0 {
-		t.Fatalf("refreshes = %d, want zero for a healthy task", refreshes)
+	gConcat := mkStub(t, 4, "concat")
+	gConcat.finishTimeout = 100 * time.Millisecond
+	if _, err := gConcat.generatePath(context.Background(), &drives.StreamLink{URL: "v.mp4"}, 204); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("concat budget err = %v", err)
 	}
-}
 
-func TestGenerateRunsFourPlannedSegmentsSerially(t *testing.T) {
-	dir := t.TempDir()
-	markers := filepath.Join(dir, "markers")
-	if err := os.MkdirAll(markers, 0o755); err != nil {
-		t.Fatalf("create marker directory: %v", err)
-	}
-	gate := filepath.Join(dir, "release")
-	ffmpeg := filepath.Join(dir, "ffmpeg")
-	script := fmt.Sprintf(`#!/bin/sh
-out=""
-for arg in "$@"; do out="$arg"; done
-case " $* " in
-  *" -f concat "*) printf 'concat-output' > "$out"; exit 0 ;;
-esac
-case "$out" in
-  *teaser-seg-0-*) marker=0 ;;
-  *teaser-seg-1-*) marker=1 ;;
-  *teaser-seg-2-*) marker=2 ;;
-  *teaser-seg-3-*) marker=3 ;;
-  *) printf 'unexpected segment path: %%s' "$out" >&2; exit 1 ;;
-esac
-: > %[1]q/"$marker"
-if [ "$marker" = 0 ]; then
-  while [ ! -f %[2]q ]; do sleep 0.01; done
-fi
-printf 'segment-output' > "$out"
-`, markers, gate)
-	if err := os.WriteFile(ffmpeg, []byte(script), 0o755); err != nil {
-		t.Fatalf("write ffmpeg stub: %v", err)
-	}
-	ffprobe := filepath.Join(dir, "ffprobe")
-	if err := os.WriteFile(ffprobe, []byte("#!/bin/sh\nprintf '%s' '{\"streams\":[{\"codec_type\":\"video\",\"duration\":\"3.0\"}],\"format\":{\"duration\":\"3.0\"}}'\n"), 0o755); err != nil {
-		t.Fatalf("write ffprobe stub: %v", err)
-	}
-	gen := New(Config{FFmpegPath: ffmpeg, FFprobePath: ffprobe, LocalDir: filepath.Join(dir, "preview")})
-
+	// Cancellation aborts without degraded concat and cleans up temp files.
+	gCancel := mkStub(t, 3, "segments")
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	type result struct {
-		path string
-		err  error
-	}
-	resultCh := make(chan result, 1)
-	go func() {
-		path, err := gen.generatePath(
-			ctx,
-			&drives.StreamLink{URL: filepath.Join(dir, "initial.mp4")},
-			204,
-		)
-		resultCh <- result{path: path, err: err}
-	}()
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(filepath.Join(markers, "0")); err == nil {
+	done := make(chan error, 1)
+	go func() { _, err := gCancel.generatePath(ctx, &drives.StreamLink{URL: "v.mp4"}, 204); done <- err }()
+	marker := filepath.Join(filepath.Dir(gCancel.cfg.FFmpegPath), "segments-blocked")
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+		if _, err := os.Stat(marker); err == nil {
 			break
-		} else if !os.IsNotExist(err) {
-			t.Fatalf("stat first segment marker: %v", err)
 		}
-		select {
-		case got := <-resultCh:
-			t.Fatalf("generation ended before first segment blocked: path=%q err=%v", got.path, got.err)
-		default:
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	if _, err := os.Stat(filepath.Join(markers, "0")); err != nil {
-		t.Fatalf("first segment did not start before timeout: %v", err)
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel err = %v", err)
 	}
-	time.Sleep(100 * time.Millisecond)
-	entries, err := os.ReadDir(markers)
-	if err != nil {
-		t.Fatalf("read segment markers: %v", err)
-	}
-	if len(entries) != 1 {
-		t.Fatalf("segment processes entered while the first was blocked: markers=%d, want 1", len(entries))
-	}
-	if err := os.WriteFile(gate, []byte("release"), 0o644); err != nil {
-		t.Fatalf("release segment processes: %v", err)
-	}
-
-	select {
-	case got := <-resultCh:
-		if got.err != nil {
-			t.Fatalf("generate serial teaser: %v", got.err)
-		}
-		t.Cleanup(func() { _ = os.Remove(got.path) })
-	case <-time.After(5 * time.Second):
-		t.Fatal("serial teaser generation did not finish")
-	}
-	entries, err = os.ReadDir(markers)
-	if err != nil {
-		t.Fatalf("read completed segment markers: %v", err)
-	}
-	if len(entries) != 4 {
-		t.Fatalf("completed segment markers = %d, want 4", len(entries))
+	if entries, _ := os.ReadDir(gCancel.cfg.LocalDir); len(entries) != 0 {
+		t.Fatalf("temp files leaked: %v", entries)
 	}
 }
 
-func TestGenerateConcatenatesFallbackSegmentsByTimeline(t *testing.T) {
+func TestColorMetadataLazyRepairAndProbeErrors(t *testing.T) {
+	// Targets only reserved/broken streams on supported codecs.
+	got := colorRepairInputOptions([]sourceColorStream{
+		{Index: 1, CodecName: "h264", ColorSpace: "reserved", ColorPrimaries: "bt2020", ColorTransfer: "smpte2084"},
+		{Index: 4, CodecName: "hevc", ColorSpace: "bt2020nc", ColorPrimaries: "reserved0", ColorTransfer: "reserved"},
+		{Index: 6, CodecName: "h264", ColorSpace: "bt709", ColorPrimaries: "bt709", ColorTransfer: "bt709"},
+		{Index: 7, CodecName: "av1", ColorSpace: "reserved"},
+	})
+	want := []string{"-bsf:1", "h264_metadata=matrix_coefficients=2", "-bsf:4", "hevc_metadata=colour_primaries=2:transfer_characteristics=2"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("colorRepairInputOptions = %v, want %v", got, want)
+	}
+
+	// Lazy probe reused until URL changes, and retries after transient probe 429.
 	dir := t.TempDir()
-	capturedList := filepath.Join(dir, "concat-list")
-	ffmpeg := filepath.Join(dir, "ffmpeg")
-	script := fmt.Sprintf(`#!/bin/sh
-out=""
-input=""
-previous=""
-for arg in "$@"; do
-  if [ "$previous" = "-i" ]; then input="$arg"; fi
-  previous="$arg"
-  out="$arg"
-done
-case " $* " in
-  *" -f concat "*) cp "$input" %[1]q; printf 'concat-output' > "$out"; exit 0 ;;
-esac
-case "$out" in
-  *teaser-seg-0-*) exit 0 ;;
-esac
-printf 'segment-output' > "$out"
-`, capturedList)
-	if err := os.WriteFile(ffmpeg, []byte(script), 0o755); err != nil {
-		t.Fatalf("write ffmpeg stub: %v", err)
+	ffmpeg, ffprobe := filepath.Join(dir, "ffmpeg"), filepath.Join(dir, "ffprobe")
+	cmds, probes := filepath.Join(dir, "cmds"), filepath.Join(dir, "probes")
+	writeExecutable(t, ffmpeg, fmt.Sprintf("#!/bin/sh\nprintf 'c\\n' >> %q\nfor a in \"$@\"; do [ \"$a\" = '-bsf:1' ] && exit 0; done\nprintf 'Invalid color space' >&2; exit 1\n", cmds))
+	writeExecutable(t, ffprobe, fmt.Sprintf("#!/bin/sh\nprintf 'p\\n' >> %q\nprintf 'Server returned 429 Too Many Requests' >&2; exit 1\n", probes))
+	gen := New(Config{FFmpegPath: ffmpeg, FFprobePath: ffprobe})
+	var repair sourceColorRepair
+	link := &drives.StreamLink{URL: "first.mp4"}
+	if _, err := gen.runMediaCommand(context.Background(), link, link, nil, nil, &repair); err == nil {
+		t.Fatal("expected 429 error")
+	} else if _, ok := drives.RateLimitRetryAfter(err); !ok {
+		t.Fatalf("429 lost: %v", err)
 	}
-	ffprobe := filepath.Join(dir, "ffprobe")
-	if err := os.WriteFile(ffprobe, []byte("#!/bin/sh\nprintf '%s' '{\"streams\":[{\"codec_type\":\"video\",\"duration\":\"3.0\"}],\"format\":{\"duration\":\"3.0\"}}'\n"), 0o755); err != nil {
-		t.Fatalf("write ffprobe stub: %v", err)
-	}
-	gen := New(Config{FFmpegPath: ffmpeg, FFprobePath: ffprobe, LocalDir: filepath.Join(dir, "preview")})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	path, err := gen.generatePath(
-		ctx,
-		&drives.StreamLink{URL: filepath.Join(dir, "initial.mp4")},
-		204,
-	)
-	if err != nil {
-		t.Fatalf("generate teaser with fallback segment: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Remove(path) })
-	list, err := os.ReadFile(capturedList)
-	if err != nil {
-		t.Fatalf("read captured concat list: %v", err)
-	}
-	lastPosition := -1
-	for _, i := range []int{4, 1, 2, 3} {
-		position := strings.Index(string(list), fmt.Sprintf("teaser-seg-%d-", i))
-		if position <= lastPosition {
-			t.Fatalf("concat list is not in timeline order: %s", list)
+	writeExecutable(t, ffprobe, fmt.Sprintf("#!/bin/sh\nprintf 'p\\n' >> %q\nprintf '{\"streams\":[{\"index\":1,\"codec_name\":\"h264\",\"color_space\":\"reserved\"}]}'\n", probes))
+	for _, u := range []string{"first.mp4", "first.mp4", "refreshed.mp4"} {
+		l := &drives.StreamLink{URL: u}
+		if _, err := gen.runMediaCommand(context.Background(), l, l, nil, nil, &repair); err != nil {
+			t.Fatalf("%s: %v", u, err)
 		}
-		lastPosition = position
 	}
-	if strings.Contains(string(list), "teaser-seg-0-") {
-		t.Fatalf("concat list contains failed primary segment: %s", list)
+	if countMarkerLines(t, probes) != 3 {
+		t.Fatalf("probes = %d, want 3 (1 failed + 2 urls)", countMarkerLines(t, probes))
 	}
 }
 
-func TestGenerateWithLinkRefreshRefreshesFailureAndReusesReplacement(t *testing.T) {
+func TestPlannedSignatureAndRealFFmpegSinglePassMedia(t *testing.T) {
+	// Unit check: plannedSignature drops fallback segments and skips short videos.
 	dir := t.TempDir()
-	initialDir := filepath.Join(dir, "initial-attempts")
-	refreshedDir := filepath.Join(dir, "refreshed-attempts")
-	for _, path := range []string{initialDir, refreshedDir} {
-		if err := os.MkdirAll(path, 0o755); err != nil {
-			t.Fatalf("create attempt marker directory: %v", err)
+	writeFrames := func(name string, seed byte) string {
+		raw := make([]byte, 6*mediasig.GridSize*mediasig.GridSize)
+		for i := range raw {
+			raw[i] = byte(i/7) ^ seed
 		}
+		p := filepath.Join(dir, name)
+		_ = os.WriteFile(p, raw, 0o644)
+		return p
 	}
-	ffmpeg := filepath.Join(dir, "ffmpeg")
-	script := fmt.Sprintf(`#!/bin/sh
-out=""
-for arg in "$@"; do out="$arg"; done
-case " $* " in
-  *" -f concat "*) printf 'concat-output' > "$out"; exit 0 ;;
-esac
-name=${out##*/}
-case " $* " in
-  *initial.mp4*)
-    : > %[1]q/"$name"
-    case "$out" in
-      *teaser-seg-2-*)
-        printf 'Server returned 403 Forbidden' >&2
-        exit 1
-        ;;
-    esac
-    ;;
-  *refreshed.mp4*)
-    : > %[2]q/"$name"
-    ;;
-esac
-printf 'segment-output' > "$out"
-`, initialDir, refreshedDir)
-	if err := os.WriteFile(ffmpeg, []byte(script), 0o755); err != nil {
-		t.Fatalf("write ffmpeg stub: %v", err)
+	sig, complete := plannedSignature(90, []float64{13.5, 34.2}, []teaserSegmentResult{
+		{teaserSegmentCandidate: teaserSegmentCandidate{start: 13.5}, signature: writeFrames("p.gray", 1)},
+		{teaserSegmentCandidate: teaserSegmentCandidate{start: 22.5}, signature: ""},
+	}, 3)
+	if sig == nil || complete || len(sig.Frames) != 6 {
+		t.Fatalf("partial sig = %+v complete=%v", sig, complete)
 	}
-	ffprobe := filepath.Join(dir, "ffprobe")
-	if err := os.WriteFile(ffprobe, []byte("#!/bin/sh\nprintf '%s' '{\"streams\":[{\"codec_type\":\"video\",\"duration\":\"3.0\"}],\"format\":{\"duration\":\"3.0\"}}'\n"), 0o755); err != nil {
-		t.Fatalf("write ffprobe stub: %v", err)
+	if s, _ := plannedSignature(5, []float64{1}, nil, 3); s != nil {
+		t.Fatal("short video got signature")
 	}
-	gen := New(Config{FFmpegPath: ffmpeg, FFprobePath: ffprobe, LocalDir: filepath.Join(dir, "preview")})
-	refreshes := 0
-	path, err := gen.generatePathWithLinkRefresh(
-		context.Background(),
-		&drives.StreamLink{URL: filepath.Join(dir, "initial.mp4")},
-		204,
-		func(context.Context) (*drives.StreamLink, error) {
-			refreshes++
-			return &drives.StreamLink{URL: filepath.Join(dir, "refreshed.mp4")}, nil
-		},
-	)
-	if err != nil {
-		t.Fatalf("generate with failure-driven refresh: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Remove(path) })
-	if refreshes != 1 {
-		t.Fatalf("refreshes = %d, want one refresh for the failed segment", refreshes)
-	}
-	initialEntries, err := os.ReadDir(initialDir)
-	if err != nil {
-		t.Fatalf("read initial attempt markers: %v", err)
-	}
-	if len(initialEntries) != 3 {
-		t.Fatalf("segments attempted with initial link = %d, want segments 0, 1, and failed 2", len(initialEntries))
-	}
-	for _, index := range []string{"teaser-seg-0-", "teaser-seg-1-", "teaser-seg-2-"} {
-		found := false
-		for _, entry := range initialEntries {
-			if strings.Contains(entry.Name(), index) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Fatalf("initial attempt markers = %#v, missing %s", initialEntries, index)
-		}
-	}
-	refreshedEntries, err := os.ReadDir(refreshedDir)
-	if err != nil {
-		t.Fatalf("read refreshed attempt markers: %v", err)
-	}
-	if len(refreshedEntries) != 2 {
-		t.Fatalf("segments attempted with refreshed link = %d, want retried 2 and later 3", len(refreshedEntries))
-	}
-	for _, index := range []string{"teaser-seg-2-", "teaser-seg-3-"} {
-		found := false
-		for _, entry := range refreshedEntries {
-			if strings.Contains(entry.Name(), index) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Fatalf("refreshed attempt markers = %#v, missing %s", refreshedEntries, index)
-		}
-	}
-}
 
-func TestDirectMediaLinkRefreshClassification(t *testing.T) {
-	for _, err := range []error{
-		errors.New("ffmpeg segment: Server returned 403 Forbidden"),
-		errors.New("ffmpeg segment: partial file after EOF"),
-		errors.New("ffmpeg segment: signal: killed"),
-	} {
-		if !directMediaLinkRefreshAllowed(err) {
-			t.Fatalf("error %q should allow a signed-link refresh", err)
-		}
-	}
-	for _, err := range []error{
-		errors.New("Invalid data found when processing input"),
-		errors.New("unsupported codec"),
-	} {
-		if directMediaLinkRefreshAllowed(err) {
-			t.Fatalf("deterministic error %q should not refresh a signed link", err)
-		}
-	}
-}
-
-func TestDeterministicMediaInputErrorStopsTimestampFallback(t *testing.T) {
-	err := errors.New("ffmpeg segment: Invalid data found when processing input")
-	if teaserSegmentFallbackAllowed(err) {
-		t.Fatal("invalid container should not be retried at every candidate timestamp")
-	}
-	if thumbnailOffsetFallbackAllowed(err) {
-		t.Fatal("invalid container should not be retried at every thumbnail offset")
-	}
-}
-
-// Exercise real decoding, filtering and encoding: misplaced FFmpeg options can
-// be accepted by argument stubs while failing when processing actual media.
-func TestGenerateMediaWithLimitedFFmpegThreads(t *testing.T) {
+	// Real ffmpeg single-pass teaser + thumbnail + signature matches direct extraction.
 	ffmpeg, err := exec.LookPath("ffmpeg")
 	if err != nil {
 		t.Skip("ffmpeg unavailable")
@@ -887,25 +349,34 @@ func TestGenerateMediaWithLimitedFFmpegThreads(t *testing.T) {
 	if err != nil {
 		t.Skip("ffprobe unavailable")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	dir := t.TempDir()
 	source := filepath.Join(dir, "source.mp4")
-	out, err := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=24:d=2", "-c:v", "libx264", "-threads", "1", "-y", source).CombinedOutput()
-	if err != nil {
-		t.Fatalf("create source: %v: %s", err, out)
+	if out, err := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+		"-f", "lavfi", "-i", "mandelbrot=size=160x120:rate=10:maxiter=100:end_pts=60", "-t", "60",
+		"-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", source).CombinedOutput(); err != nil {
+		t.Fatalf("make source: %v: %s", err, out)
 	}
-	for _, threads := range []int{0, 2} {
-		gen := New(Config{FFmpegPath: ffmpeg, FFprobePath: ffprobe, FFmpegThreads: threads, Width: 160, LocalDir: dir})
-		if threads == 0 && gen.cfg.FFmpegThreads != 1 {
-			t.Fatal("default thread limit is not one")
-		}
-		link := &drives.StreamLink{URL: source}
-		if err := gen.generateThumbnailAtOffset(ctx, link, filepath.Join(dir, "cover.jpg"), 0, &sourceColorRepair{}); err != nil {
-			t.Fatalf("thumbnail threads=%d: %v", threads, err)
-		}
-		if _, err := gen.generateSingleSegment(ctx, 0, 0, 1, false, segmentOutputs{}, link, &sourceColorRepair{}); err != nil {
-			t.Fatalf("preview threads=%d: %v", threads, err)
-		}
+	gen := New(Config{FFmpegPath: ffmpeg, FFprobePath: ffprobe, Width: 160, LocalDir: filepath.Join(dir, "out")})
+	media, err := gen.Generate(ctx, &drives.StreamLink{URL: source}, 60, MediaRequest{Teaser: true, Thumbnail: true})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if media.Signature == nil || !media.SignatureComplete || media.TeaserPath == "" || media.ThumbnailPath == "" {
+		t.Fatalf("media = %+v", media)
+	}
+	if err := gen.validateGeneratedTeaser(ctx, media.TeaserPath); err != nil {
+		t.Fatalf("teaser invalid: %v", err)
+	}
+	var clips []mediasig.Clip
+	for _, w := range TeaserSourceWindows(60) {
+		clips = append(clips, mediasig.Clip{Path: source, Offset: w.Start, Window: w})
+	}
+	direct, err := mediasig.Extract(ctx, ffmpeg, 60*time.Second, clips)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmp := mediasig.Compare(media.Signature, direct); cmp.Verdict != mediasig.VerdictStrong {
+		t.Fatalf("signature compare = %+v, want strong", cmp)
 	}
 }

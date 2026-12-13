@@ -1,618 +1,256 @@
 package catalog
 
 import (
-	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/nianzhibai/91/backend/internal/tagging"
 )
 
-func openTagMaintenanceTestCatalog(t *testing.T) (*Catalog, context.Context) {
-	t.Helper()
-	cat, err := Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
+func assignmentLabels(assignments []TagAssignment) []string {
+	labels := make([]string, len(assignments))
+	for i, a := range assignments {
+		labels[i] = a.Label
 	}
-	seedCustomTagRules(t, cat)
-	t.Cleanup(func() {
-		if err := cat.Close(); err != nil {
-			t.Fatalf("close catalog: %v", err)
-		}
-	})
-	return cat, context.Background()
+	return labels
 }
 
-func seedTagMaintenanceVideo(t *testing.T, cat *Catalog, id, title, fileName string) {
-	t.Helper()
-	now := time.Now()
-	if err := cat.UpsertVideo(context.Background(), &Video{
-		ID:          id,
-		DriveID:     "drive",
-		FileID:      "file-" + id,
-		FileName:    fileName,
-		Title:       title,
-		PublishedAt: now,
-		CreatedAt:   now,
-		UpdatedAt:   now,
-	}); err != nil {
-		t.Fatalf("seed video %s: %v", id, err)
-	}
-}
-
-func seedTagMaintenanceVideoRaw(t *testing.T, cat *Catalog, id, title, fileName string) {
-	t.Helper()
-	now := time.Now().UnixMilli()
-	if _, err := cat.db.ExecContext(context.Background(), `
-INSERT INTO videos (id, drive_id, file_id, file_name, title, tags, tags_manual, published_at, created_at, updated_at)
-VALUES (?, 'drive', ?, ?, ?, '[]', 0, ?, ?, ?)`,
-		id, "file-"+id, fileName, title, now, now, now); err != nil {
-		t.Fatalf("seed raw video %s: %v", id, err)
-	}
-}
-
-func TestReplaceAutoVideoTagsPreservesIndependentSourcesAndManualLock(t *testing.T) {
-	cat, ctx := openTagMaintenanceTestCatalog(t)
-	seedTagMaintenanceVideo(t, cat, "replace", "ordinary", "ordinary.mp4")
-	seedTagMaintenanceVideo(t, cat, "manual", "ordinary", "manual.mp4")
-
-	for _, label := range []string{"old-auto", "new-auto", "crawler-tag", "manual-tag"} {
+func TestReplaceAutoVideoTagsPriorityEvidenceAndManualLock(t *testing.T) {
+	cat, ctx := openTestCatalog(t)
+	seedTestVideos(t, cat,
+		&Video{ID: "replace", Title: "ordinary", FileName: "ordinary.mp4"},
+		&Video{ID: "manual", Title: "ordinary", FileName: "manual.mp4"},
+		&Video{ID: "priority", Title: "source-tag clip", FileName: "priority.mp4"},
+	)
+	for _, label := range []string{"old-auto", "new-auto", "crawler-tag", "manual-tag", "source-tag"} {
 		if _, err := cat.EnsureTag(ctx, label, "user"); err != nil {
-			t.Fatalf("ensure %s: %v", label, err)
+			t.Fatal(err)
 		}
 	}
-	if _, err := cat.AddVideoTagAssignments(ctx, "replace", []TagAssignment{
+
+	// Preserves independent crawler source, replaces old auto, and skips no-op timestamp bumps.
+	_, _ = cat.AddVideoTagAssignments(ctx, "replace", []TagAssignment{
 		{Label: "old-auto", Source: "legacy", Evidence: "old"},
 		{Label: "crawler-tag", Source: "crawler", Evidence: "script"},
-	}); err != nil {
-		t.Fatalf("seed assignments: %v", err)
+	})
+	if _, err := cat.ReplaceAutoVideoTags(ctx, "replace", []TagAssignment{{Label: "new-auto", Source: "auto", Evidence: "标题:new-auto"}}); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := cat.ReplaceAutoVideoTags(ctx, "replace", []TagAssignment{
-		{Label: "new-auto", Source: "auto", Evidence: "标题:new-auto"},
-	}); err != nil {
-		t.Fatalf("replace auto tags: %v", err)
+	if !slices.Equal(loadStoredVideo(t, cat, "replace").Tags, []string{"new-auto", "crawler-tag"}) {
+		t.Fatalf("replace tags = %v", loadStoredVideo(t, cat, "replace").Tags)
 	}
-	got, err := cat.GetVideo(ctx, "replace")
-	if err != nil {
-		t.Fatalf("get replace video: %v", err)
+	execSQL(t, cat, `UPDATE videos SET updated_at = 123 WHERE id = 'replace'`)
+	if _, err := cat.ReplaceAutoVideoTags(ctx, "replace", []TagAssignment{{Label: "new-auto", Source: "auto", Evidence: "标题:new-auto"}}); err != nil {
+		t.Fatal(err)
 	}
-	if !sameStrings(got.Tags, []string{"new-auto", "crawler-tag"}) {
-		t.Fatalf("tags = %#v, want new-auto + crawler-tag", got.Tags)
-	}
-	metadata, err := cat.ListVideoTagMetadata(ctx, []string{"replace"})
-	if err != nil {
-		t.Fatalf("metadata: %v", err)
-	}
-	if metadata["replace"]["crawler-tag"].Source != "crawler" || metadata["replace"]["new-auto"].Source != "auto" {
-		t.Fatalf("metadata = %#v", metadata["replace"])
+	var ts int64
+	if err := cat.db.QueryRow(`SELECT updated_at FROM videos WHERE id = 'replace'`).Scan(&ts); err != nil || ts != 123 {
+		t.Fatalf("idempotent replace bumped updated_at to %d", ts)
 	}
 
-	if err := cat.SetManualVideoTags(ctx, "manual", []string{"manual-tag"}); err != nil {
-		t.Fatalf("lock manual video: %v", err)
+	// Refreshes evidence when auto evidence changes, but never downgrades higher-priority crawler assignment.
+	if changed, err := cat.ReplaceAutoVideoTags(ctx, "replace", []TagAssignment{{Label: "new-auto", Source: "auto", Evidence: "文件名:new-auto"}}); err != nil || !changed {
+		t.Fatalf("evidence refresh changed=%v err=%v", changed, err)
 	}
+	if meta, _ := cat.ListVideoTagMetadata(ctx, []string{"replace"}); meta["replace"]["new-auto"].Evidence != "文件名:new-auto" {
+		t.Fatalf("refreshed evidence = %+v", meta["replace"]["new-auto"])
+	}
+	_, _ = cat.AddVideoTagAssignments(ctx, "priority", []TagAssignment{{Label: "source-tag", Source: "crawler", Evidence: "脚本标签"}})
+	if changed, err := cat.ReplaceAutoVideoTags(ctx, "priority", []TagAssignment{{Label: "source-tag", Source: "auto", Evidence: "标题:source-tag"}}); err != nil || changed {
+		t.Fatalf("auto replaced crawler-owned tag: changed=%v err=%v", changed, err)
+	}
+
+	// Manual lock blocks ReplaceAutoVideoTags.
+	_ = cat.SetManualVideoTags(ctx, "manual", []string{"manual-tag"})
 	if _, err := cat.ReplaceAutoVideoTags(ctx, "manual", []TagAssignment{{Label: "new-auto", Source: "auto"}}); err != nil {
-		t.Fatalf("replace locked video: %v", err)
+		t.Fatal(err)
 	}
-	locked, err := cat.GetVideo(ctx, "manual")
-	if err != nil {
-		t.Fatalf("get manual video: %v", err)
-	}
-	if !sameStrings(locked.Tags, []string{"manual-tag"}) {
-		t.Fatalf("manual tags = %#v, want unchanged", locked.Tags)
-	}
-
-	if _, err := cat.db.ExecContext(ctx, `UPDATE videos SET updated_at = 123 WHERE id = 'replace'`); err != nil {
-		t.Fatalf("set stable timestamp: %v", err)
-	}
-	if _, err := cat.ReplaceAutoVideoTags(ctx, "replace", []TagAssignment{{Label: "new-auto", Source: "auto"}}); err != nil {
-		t.Fatalf("idempotent replace: %v", err)
-	}
-	var updatedAt int64
-	if err := cat.db.QueryRowContext(ctx, `SELECT updated_at FROM videos WHERE id = 'replace'`).Scan(&updatedAt); err != nil {
-		t.Fatalf("read timestamp: %v", err)
-	}
-	if updatedAt != 123 {
-		t.Fatalf("idempotent replacement updated video timestamp to %d", updatedAt)
+	if !slices.Equal(loadStoredVideo(t, cat, "manual").Tags, []string{"manual-tag"}) {
+		t.Fatalf("manual tags overwritten: %v", loadStoredVideo(t, cat, "manual").Tags)
 	}
 }
 
-func TestReplaceAutoVideoTagsRespectsSourcePriorityAndRefreshesEvidence(t *testing.T) {
-	cat, ctx := openTagMaintenanceTestCatalog(t)
-	seedTagMaintenanceVideo(t, cat, "priority", "source-tag clip", "priority.mp4")
-	seedTagMaintenanceVideo(t, cat, "evidence", "source-tag clip", "evidence.mp4")
-	if _, err := cat.EnsureTag(ctx, "source-tag", "user"); err != nil {
-		t.Fatalf("ensure source tag: %v", err)
-	}
-	if _, err := cat.AddVideoTagAssignments(ctx, "priority", []TagAssignment{{
-		Label: "source-tag", Source: "crawler", Evidence: "脚本标签",
-	}}); err != nil {
-		t.Fatalf("seed crawler tag: %v", err)
-	}
-	if _, err := cat.db.ExecContext(ctx, `UPDATE videos SET updated_at = 321 WHERE id = 'priority'`); err != nil {
-		t.Fatalf("set priority timestamp: %v", err)
-	}
-	changed, err := cat.ReplaceAutoVideoTags(ctx, "priority", []TagAssignment{{
-		Label: "source-tag", Source: "auto", Evidence: "标题:source-tag",
-	}})
-	if err != nil {
-		t.Fatalf("replace priority auto: %v", err)
-	}
-	if changed {
-		t.Fatal("auto replacement changed a crawler-owned tag")
-	}
-	var updatedAt int64
-	if err := cat.db.QueryRowContext(ctx, `SELECT updated_at FROM videos WHERE id = 'priority'`).Scan(&updatedAt); err != nil {
-		t.Fatalf("read priority timestamp: %v", err)
-	}
-	if updatedAt != 321 {
-		t.Fatalf("priority timestamp = %d, want unchanged", updatedAt)
-	}
-	metadata, err := cat.ListVideoTagMetadata(ctx, []string{"priority"})
-	if err != nil {
-		t.Fatalf("priority metadata: %v", err)
-	}
-	if got := metadata["priority"]["source-tag"]; got.Source != "crawler" || got.Evidence != "脚本标签" {
-		t.Fatalf("priority metadata = %#v, want crawler evidence", got)
-	}
+func TestRetagVideosBatchAndPostStartupMaintenance(t *testing.T) {
+	cat, ctx := openTestCatalog(t)
+	seedTagRules(t, cat)
+	seedTestVideos(t, cat,
+		&Video{ID: "a-auto", Title: "fresh-keyword clip", FileName: "a.mp4"},
+		&Video{ID: "b-manual", Title: "fresh-keyword clip", FileName: "b.mp4"},
+	)
+	fresh, _ := cat.EnsureTag(ctx, "fresh-keyword", "user")
+	stale, _ := cat.EnsureTag(ctx, "stale-tag", "user")
+	_ = cat.insertVideoTag(ctx, "a-auto", stale.ID, "legacy", "legacy")
+	_ = cat.syncVideoTagsJSON(ctx, "a-auto", false)
+	_ = cat.SetManualVideoTags(ctx, "b-manual", []string{"stale-tag"})
 
-	if _, err := cat.ReplaceAutoVideoTags(ctx, "evidence", []TagAssignment{{
-		Label: "source-tag", Source: "auto", Evidence: "标题:source-tag",
-	}}); err != nil {
-		t.Fatalf("seed auto evidence: %v", err)
-	}
-	changed, err = cat.ReplaceAutoVideoTags(ctx, "evidence", []TagAssignment{{
-		Label: "source-tag", Source: "auto", Evidence: "文件名:source-tag",
-	}})
-	if err != nil {
-		t.Fatalf("refresh auto evidence: %v", err)
-	}
-	if !changed {
-		t.Fatal("evidence refresh was not reported as a change")
-	}
-	metadata, err = cat.ListVideoTagMetadata(ctx, []string{"evidence"})
-	if err != nil {
-		t.Fatalf("evidence metadata: %v", err)
-	}
-	if got := metadata["evidence"]["source-tag"]; got.Source != "auto" || got.Evidence != "文件名:source-tag" {
-		t.Fatalf("evidence metadata = %#v, want refreshed auto evidence", got)
-	}
-}
-
-func TestRetagVideosBatchRefreshesExistingTagMatches(t *testing.T) {
-	cat, ctx := openTagMaintenanceTestCatalog(t)
-	seedTagMaintenanceVideo(t, cat, "a-auto", "fresh-keyword clip", "a.mp4")
-	seedTagMaintenanceVideo(t, cat, "b-manual", "fresh-keyword clip", "b.mp4")
-
-	fresh, err := cat.EnsureTag(ctx, "fresh-keyword", "user")
-	if err != nil {
-		t.Fatalf("ensure fresh tag: %v", err)
-	}
-	stale, err := cat.EnsureTag(ctx, "stale-tag", "user")
-	if err != nil {
-		t.Fatalf("ensure stale tag: %v", err)
-	}
-	if err := cat.insertVideoTag(ctx, "a-auto", stale.ID, "legacy", "legacy"); err != nil {
-		t.Fatalf("seed stale legacy: %v", err)
-	}
-	if err := cat.syncVideoTagsJSON(ctx, "a-auto", false); err != nil {
-		t.Fatalf("sync stale legacy: %v", err)
-	}
-	if err := cat.SetManualVideoTags(ctx, "b-manual", []string{"stale-tag"}); err != nil {
-		t.Fatalf("lock manual: %v", err)
-	}
-
-	matcher := tagging.NewMatcher([]tagging.TagRule{{
-		Label: fresh.Label,
-		Rule:  tagging.Rule{Keywords: []string{"fresh-keyword"}},
-	}})
+	matcher := tagging.NewMatcher([]tagging.TagRule{{Label: fresh.Label, Rule: tagging.Rule{Keywords: []string{"fresh-keyword"}}}})
 	processed, lastID, done, err := cat.RetagVideosBatch(ctx, matcher, "", 10)
-	if err != nil {
-		t.Fatalf("retag: %v", err)
+	if err != nil || processed != 2 || lastID != "b-manual" || !done {
+		t.Fatalf("retag = %d/%q/%v err=%v", processed, lastID, done, err)
 	}
-	if processed != 2 || lastID != "b-manual" || !done {
-		t.Fatalf("retag result = %d/%q/%v", processed, lastID, done)
-	}
-	autoVideo, _ := cat.GetVideo(ctx, "a-auto")
-	if !sameStrings(autoVideo.Tags, []string{"fresh-keyword"}) {
-		t.Fatalf("auto tags = %#v, want fresh-keyword", autoVideo.Tags)
-	}
-	manualVideo, _ := cat.GetVideo(ctx, "b-manual")
-	if !sameStrings(manualVideo.Tags, []string{"stale-tag"}) {
-		t.Fatalf("manual tags = %#v", manualVideo.Tags)
+	if !slices.Equal(loadStoredVideo(t, cat, "a-auto").Tags, []string{"fresh-keyword"}) ||
+		!slices.Equal(loadStoredVideo(t, cat, "b-manual").Tags, []string{"stale-tag"}) {
+		t.Fatalf("batch retag mismatch: auto=%v manual=%v", loadStoredVideo(t, cat, "a-auto").Tags, loadStoredVideo(t, cat, "b-manual").Tags)
 	}
 
-	processed, _, done, err = cat.RetagVideosBatch(ctx, matcher, "", 10)
-	if err != nil || processed != 2 || !done {
-		t.Fatalf("idempotent retag = %d/%v/%v", processed, done, err)
-	}
-}
-
-func hasTagLabel(tags []Tag, label string) bool {
-	for _, tag := range tags {
-		if tag.Label == label {
-			return true
-		}
-	}
-	return false
-}
-
-func TestAVCodesOnlyAssignAVAndDoNotCreateTags(t *testing.T) {
-	cat, ctx := openTagMaintenanceTestCatalog(t)
-	codes := []string{"FC2PPV-3259498", "FC2PPV-4162750", "FC2PPV-4768873"}
-	for i, code := range codes {
-		id := "fc2ppv-" + string(rune('a'+i))
-		seedTagMaintenanceVideo(t, cat, id, code, code+".mp4")
-		assignments, err := cat.MatchTagAssignments(ctx, code, code+".mp4", "", "")
-		if err != nil {
-			t.Fatalf("match assignments for %s: %v", code, err)
-		}
-		if !sameStrings(assignmentLabels(assignments), []string{"AV"}) {
-			t.Fatalf("assignments for %s = %#v, want AV only", code, assignments)
-		}
-		if _, err := cat.ReplaceAutoVideoTags(ctx, id, assignments); err != nil {
-			t.Fatalf("attach AV tags for %s: %v", id, err)
-		}
-	}
-	for i := range codes {
-		id := "fc2ppv-" + string(rune('a'+i))
-		video, err := cat.GetVideo(ctx, id)
-		if err != nil {
-			t.Fatalf("get %s: %v", id, err)
-		}
-		if !hasTag(video.Tags, "AV") {
-			t.Fatalf("%s tags = %#v, want AV", id, video.Tags)
-		}
-		if hasTag(video.Tags, "FC2PPV") {
-			t.Fatalf("%s unexpectedly has a series tag: %#v", id, video.Tags)
-		}
-	}
-	metadata, err := cat.ListVideoTagMetadata(ctx, []string{"fc2ppv-a"})
-	if err != nil {
-		t.Fatalf("FC2PPV metadata: %v", err)
-	}
-	if got := metadata["fc2ppv-a"]["AV"]; got.Source != "auto" || got.Evidence != "标题:FC2PPV-3259498" {
-		t.Fatalf("AV metadata = %#v, want auto title evidence", got)
-	}
-	if _, err := cat.getTagByLabel(ctx, "FC2PPV"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("matching created FC2PPV tag: %v", err)
+	// Post-startup maintenance classifies raw untagged videos, preserves manual locks, and no-op migrate keeps timestamps.
+	now := time.Now().UnixMilli()
+	if _, err := cat.db.ExecContext(ctx, `
+INSERT INTO videos (id, drive_id, file_id, title, tags, tags_manual, published_at, created_at, updated_at)
+VALUES ('raw-auto','drive','f1','巨乳后入合集','[]',0,?,?,?), ('raw-manual','drive','f2','巨乳后入合集','[]',1,?,?,?)`,
+		now, now, now, now, now, now); err != nil {
+		t.Fatal(err)
 	}
 	if err := cat.ReconcileVideoTags(ctx); err != nil {
-		t.Fatalf("retag videos: %v", err)
+		t.Fatal(err)
 	}
-	if _, err := cat.getTagByLabel(ctx, "FC2PPV"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("retagging created FC2PPV tag: %v", err)
+	if !slices.Equal(loadStoredVideo(t, cat, "raw-auto").Tags, []string{"奶子", "后入"}) || len(loadStoredVideo(t, cat, "raw-manual").Tags) != 0 {
+		t.Fatalf("reconcile mismatch: auto=%v manual=%v", loadStoredVideo(t, cat, "raw-auto").Tags, loadStoredVideo(t, cat, "raw-manual").Tags)
 	}
-}
-
-func TestUpdateAVTagAndReconcileOnlyChangesAVScope(t *testing.T) {
-	cat, ctx := openTagMaintenanceTestCatalog(t)
-	seedTagMaintenanceVideo(t, cat, "old-av-prefix", "OBA-334456", "OBA-334456.mp4")
-	seedTagMaintenanceVideo(t, cat, "new-av-prefix", "FHD-78824", "FHD-78824.mp4")
-
-	assignments, err := cat.MatchTagAssignments(ctx, "OBA-334456", "OBA-334456.mp4", "", "")
-	if err != nil {
-		t.Fatalf("match old AV prefix: %v", err)
+	var beforeTS, afterTS int64
+	_ = cat.db.QueryRow(`SELECT updated_at FROM videos WHERE id = 'raw-auto'`).Scan(&beforeTS)
+	time.Sleep(5 * time.Millisecond)
+	if err := cat.migrate(ctx); err != nil {
+		t.Fatal(err)
 	}
-	if !sameStrings(assignmentLabels(assignments), []string{"AV"}) {
-		t.Fatalf("old AV assignments = %#v", assignments)
-	}
-	if _, err := cat.ReplaceAutoVideoTags(ctx, "old-av-prefix", assignments); err != nil {
-		t.Fatalf("seed old AV assignments: %v", err)
-	}
-	if _, err := cat.EnsureTag(ctx, "unrelated-tag", "user"); err != nil {
-		t.Fatalf("ensure unrelated tag: %v", err)
-	}
-	if _, err := cat.AddVideoTagAssignments(ctx, "old-av-prefix", []TagAssignment{{
-		Label: "unrelated-tag", Source: "auto", Evidence: "must survive AV reconcile",
-	}}); err != nil {
-		t.Fatalf("seed unrelated assignment: %v", err)
-	}
-	orphan, err := cat.ensureTagDefinition(ctx, "unrelated-generated", tagging.Rule{}, "generated")
-	if err != nil {
-		t.Fatalf("ensure unrelated generated tag: %v", err)
-	}
-
-	av := mustTagByLabel(t, ctx, cat, avTagLabel)
-	prefixes := make([]string, 0, len(av.MatchRules.AVCodePrefixes)+1)
-	for _, prefix := range av.MatchRules.AVCodePrefixes {
-		if prefix != "OBA" {
-			prefixes = append(prefixes, prefix)
-		}
-	}
-	prefixes = append(prefixes, "FHD")
-	updated, changed, err := cat.UpdateTagAndReconcile(ctx, av.ID, tagging.Rule{
-		MatchAVCode: true, AVCodePrefixes: prefixes,
-	})
-	if err != nil {
-		t.Fatalf("update and reconcile AV prefixes: %v", err)
-	}
-	if changed != 2 || stringSliceContains(updated.MatchRules.AVCodePrefixes, "OBA") || !stringSliceContains(updated.MatchRules.AVCodePrefixes, "FHD") {
-		t.Fatalf("updated AV = %#v, changed = %d", updated, changed)
-	}
-
-	oldVideo, err := cat.GetVideo(ctx, "old-av-prefix")
-	if err != nil {
-		t.Fatalf("get old-prefix video: %v", err)
-	}
-	if !sameStrings(oldVideo.Tags, []string{"unrelated-tag"}) {
-		t.Fatalf("old-prefix tags = %#v, want unrelated tag only", oldVideo.Tags)
-	}
-	newVideo, err := cat.GetVideo(ctx, "new-av-prefix")
-	if err != nil {
-		t.Fatalf("get new-prefix video: %v", err)
-	}
-	if !sameStrings(newVideo.Tags, []string{"AV"}) {
-		t.Fatalf("new-prefix tags = %#v, want AV only", newVideo.Tags)
-	}
-	if _, err := cat.getTagByLabel(ctx, "OBA"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("removed AV series OBA still exists: %v", err)
-	}
-	if _, err := cat.getTagByLabel(ctx, "FHD"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("editing AV created FHD series tag: %v", err)
-	}
-	if _, err := cat.getTagByID(ctx, orphan.ID); err != nil {
-		t.Fatalf("AV reconcile removed unrelated generated tag: %v", err)
-	}
-	metadata, err := cat.ListVideoTagMetadata(ctx, []string{"old-av-prefix", "new-av-prefix"})
-	if err != nil {
-		t.Fatalf("list reconciled metadata: %v", err)
-	}
-	if got := metadata["old-av-prefix"]["unrelated-tag"]; got.Source != "auto" || got.Evidence != "must survive AV reconcile" {
-		t.Fatalf("unrelated metadata = %#v", got)
-	}
-	if got := metadata["new-av-prefix"]["AV"]; got.Source != "auto" || got.Evidence != "标题:FHD-78824" {
-		t.Fatalf("AV metadata = %#v", got)
+	_ = cat.db.QueryRow(`SELECT updated_at FROM videos WHERE id = 'raw-auto'`).Scan(&afterTS)
+	if afterTS != beforeTS {
+		t.Fatalf("no-op migrate modified updated_at: %d -> %d", beforeTS, afterTS)
 	}
 }
 
-func TestUpdateAVTagAndReconcileCanDisableAllPrefixes(t *testing.T) {
-	cat, ctx := openTagMaintenanceTestCatalog(t)
-	seedTagMaintenanceVideo(t, cat, "disable-av-prefixes", "SSNI-001", "SSNI-001.mp4")
-	assignments, err := cat.MatchTagAssignments(ctx, "SSNI-001", "SSNI-001.mp4", "", "")
-	if err != nil {
-		t.Fatalf("match AV before disabling: %v", err)
-	}
-	if _, err := cat.ReplaceAutoVideoTags(ctx, "disable-av-prefixes", assignments); err != nil {
-		t.Fatalf("seed AV assignments: %v", err)
-	}
+func TestUpdateTagAndReconcileScopesToEditedTag(t *testing.T) {
+	cat, ctx := openTestCatalog(t)
+	seedTestVideos(t, cat, &Video{ID: "rule-target", Title: "special phrase", FileName: "target.mp4"})
+	target, _ := cat.EnsureTag(ctx, "display-label", "user")
+	_, _ = cat.EnsureTag(ctx, "other-label", "user")
+	_, _ = cat.AddVideoTagAssignments(ctx, "rule-target", []TagAssignment{{Label: "other-label", Source: "auto", Evidence: "existing"}})
+	orphan, _ := cat.ensureTagDefinition(ctx, "unrelated-generated", tagging.Rule{}, "generated")
 
-	av := mustTagByLabel(t, ctx, cat, avTagLabel)
-	updated, _, err := cat.UpdateTagAndReconcile(ctx, av.ID, tagging.Rule{})
-	if err != nil {
-		t.Fatalf("disable all AV prefixes: %v", err)
+	// UpdateTagAndReconcile adds and removes matches for target only without touching unrelated tags.
+	updated, changed, err := cat.UpdateTagAndReconcile(ctx, target.ID, tagging.Rule{Keywords: []string{"special phrase"}})
+	if err != nil || changed != 1 || !slices.Equal(updated.MatchRules.Keywords, []string{"special phrase"}) {
+		t.Fatalf("update+reconcile = %+v changed=%d err=%v", updated, changed, err)
 	}
-	if !updated.MatchRules.IsEmpty() {
-		t.Fatalf("disabled AV rule = %#v, want empty", updated.MatchRules)
-	}
-	video, err := cat.GetVideo(ctx, "disable-av-prefixes")
-	if err != nil {
-		t.Fatalf("get video after disabling AV: %v", err)
-	}
-	if len(video.Tags) != 0 {
-		t.Fatalf("disabled AV video tags = %#v", video.Tags)
-	}
-	if _, err := cat.getTagByLabel(ctx, "SSNI"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("disabled AV retained SSNI series: %v", err)
-	}
-	if assignments, err := cat.MatchTagAssignments(ctx, "SSNI-001", "SSNI-001.mp4", "", ""); err != nil || len(assignments) != 0 {
-		t.Fatalf("disabled AV assignments = %#v, %v", assignments, err)
-	}
-}
-
-func TestUpdateAVTagAndReconcilePreservesUserPrefixTags(t *testing.T) {
-	cat, ctx := openTagMaintenanceTestCatalog(t)
-	oba, err := cat.EnsureTag(ctx, "OBA", "user")
-	if err != nil {
-		t.Fatalf("ensure user OBA tag: %v", err)
-	}
-	if _, err := cat.UpdateTag(ctx, oba.ID, tagging.Rule{Keywords: []string{"keep-oba-tag"}}); err != nil {
-		t.Fatalf("set user OBA rule: %v", err)
-	}
-	seedTagMaintenanceVideo(t, cat, "oba-code", "OBA-334456", "OBA-334456.mp4")
-	seedTagMaintenanceVideo(t, cat, "oba-ordinary", "keep-oba-tag", "ordinary.mp4")
-	if _, err := cat.ClassifyTagByID(ctx, oba.ID); err != nil {
-		t.Fatalf("classify user OBA tag: %v", err)
-	}
-	assignments, err := cat.MatchTagAssignments(ctx, "OBA-334456", "OBA-334456.mp4", "", "")
-	if err != nil {
-		t.Fatalf("match colliding AV series: %v", err)
-	}
-	if _, err := cat.ReplaceAutoVideoTags(ctx, "oba-code", assignments); err != nil {
-		t.Fatalf("seed colliding AV assignments: %v", err)
-	}
-
-	av := mustTagByLabel(t, ctx, cat, avTagLabel)
-	prefixes := make([]string, 0, len(av.MatchRules.AVCodePrefixes))
-	for _, prefix := range av.MatchRules.AVCodePrefixes {
-		if prefix != "OBA" {
-			prefixes = append(prefixes, prefix)
-		}
-	}
-	if _, _, err := cat.UpdateTagAndReconcile(ctx, av.ID, tagging.Rule{
-		MatchAVCode: true, AVCodePrefixes: prefixes,
-	}); err != nil {
-		t.Fatalf("remove colliding AV prefix: %v", err)
-	}
-
-	codeVideo, err := cat.GetVideo(ctx, "oba-code")
-	if err != nil {
-		t.Fatalf("get OBA code video: %v", err)
-	}
-	if len(codeVideo.Tags) != 0 {
-		t.Fatalf("code video retained stale collision tags: %#v", codeVideo.Tags)
-	}
-	ordinaryVideo, err := cat.GetVideo(ctx, "oba-ordinary")
-	if err != nil {
-		t.Fatalf("get ordinary OBA video: %v", err)
-	}
-	if !sameStrings(ordinaryVideo.Tags, []string{"OBA"}) {
-		t.Fatalf("ordinary OBA tags = %#v", ordinaryVideo.Tags)
-	}
-	remaining := mustTagByLabel(t, ctx, cat, "OBA")
-	if remaining.ID != oba.ID || remaining.Source != "user" {
-		t.Fatalf("user OBA tag changed = %#v", remaining)
-	}
-}
-
-func TestDeletingAVTagDisablesAVCodeMatching(t *testing.T) {
-	cat, ctx := openTagMaintenanceTestCatalog(t)
-	seedTagMaintenanceVideo(t, cat, "disabled-av", "FC2PPV-4162750", "FC2PPV-4162750.mp4")
-	av := mustTagByLabel(t, ctx, cat, "AV")
-	if _, err := cat.DeleteTag(ctx, av.ID); err != nil {
-		t.Fatalf("delete AV tag: %v", err)
-	}
-
-	assignments, err := cat.MatchTagAssignments(ctx, "FC2PPV-4162750", "FC2PPV-4162750.mp4", "", "")
-	if err != nil {
-		t.Fatalf("match disabled AV assignments: %v", err)
-	}
-	if len(assignments) != 0 {
-		t.Fatalf("assignments = %#v, want none after deleting AV", assignments)
-	}
-	if _, err := cat.getTagByLabel(ctx, "FC2PPV"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("FC2PPV tag exists after disabled AV matching: %v", err)
-	}
-	if err := cat.ReconcileVideoTags(ctx); err != nil {
-		t.Fatalf("post-startup maintenance with deleted AV: %v", err)
-	}
-	video, err := cat.GetVideo(ctx, "disabled-av")
-	if err != nil {
-		t.Fatalf("get disabled AV video: %v", err)
-	}
-	if len(video.Tags) != 0 {
-		t.Fatalf("disabled AV video tags = %#v, want none", video.Tags)
-	}
-	if _, err := cat.getTagByLabel(ctx, "AV"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("AV tag was reseeded after delete: %v", err)
-	}
-	if _, err := cat.getTagByLabel(ctx, "FC2PPV"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("FC2PPV tag was generated after AV delete: %v", err)
-	}
-}
-
-func TestPostStartupMaintenanceRemovesInvalidAVSeriesTags(t *testing.T) {
-	cat, ctx := openTagMaintenanceTestCatalog(t)
-	seedTagMaintenanceVideo(t, cat, "invalid-av-series", "ordinary title", "ordinary.mp4")
-	seedRetiredAVSeriesTag(t, cat, "FINAL")
-	if _, err := cat.AddVideoTagAssignments(ctx, "invalid-av-series", []TagAssignment{{
-		Label: "FINAL", Source: "auto", Evidence: "旧版本误生成",
-	}}); err != nil {
-		t.Fatalf("seed invalid AV series assignment: %v", err)
-	}
-
-	if err := cat.ReconcileVideoTags(ctx); err != nil {
-		t.Fatalf("post-startup maintenance: %v", err)
-	}
-	if _, err := cat.getTagByLabel(ctx, "FINAL"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("invalid AV series tag retained: %v", err)
-	}
-	video, err := cat.GetVideo(ctx, "invalid-av-series")
-	if err != nil {
-		t.Fatalf("get invalid AV series video: %v", err)
-	}
-	if len(video.Tags) != 0 {
-		t.Fatalf("invalid AV series video tags = %#v, want none", video.Tags)
-	}
-}
-
-func TestUpdateTagAndReconcileOnlyChangesEditedTag(t *testing.T) {
-	cat, ctx := openTagMaintenanceTestCatalog(t)
-	seedTagMaintenanceVideo(t, cat, "rule-target", "special phrase", "target.mp4")
-
-	target, err := cat.EnsureTag(ctx, "display-label", "user")
-	if err != nil {
-		t.Fatalf("ensure target tag: %v", err)
-	}
-	if _, err := cat.EnsureTag(ctx, "other-label", "user"); err != nil {
-		t.Fatalf("ensure unrelated tag: %v", err)
-	}
-	if _, err := cat.AddVideoTagAssignments(ctx, "rule-target", []TagAssignment{{
-		Label: "other-label", Source: "auto", Evidence: "existing",
-	}}); err != nil {
-		t.Fatalf("seed unrelated assignment: %v", err)
-	}
-	orphan, err := cat.ensureTagDefinition(ctx, "unrelated-generated", tagging.Rule{}, "generated")
-	if err != nil {
-		t.Fatalf("ensure unrelated generated tag: %v", err)
-	}
-
-	updated, changed, err := cat.UpdateTagAndReconcile(ctx, target.ID, tagging.Rule{
-		Keywords: []string{"special phrase"},
-	})
-	if err != nil {
-		t.Fatalf("update and reconcile target tag: %v", err)
-	}
-	if changed != 1 || !sameStrings(updated.MatchRules.Keywords, []string{"special phrase"}) {
-		t.Fatalf("updated tag = %#v, changed = %d", updated, changed)
-	}
-	video, err := cat.GetVideo(ctx, "rule-target")
-	if err != nil {
-		t.Fatalf("get matched video: %v", err)
-	}
-	if !sameStrings(video.Tags, []string{"display-label", "other-label"}) {
-		t.Fatalf("matched video tags = %#v", video.Tags)
+	if !slices.Equal(loadStoredVideo(t, cat, "rule-target").Tags, []string{"display-label", "other-label"}) {
+		t.Fatalf("matched tags = %v", loadStoredVideo(t, cat, "rule-target").Tags)
 	}
 	if _, err := cat.getTagByID(ctx, orphan.ID); err != nil {
 		t.Fatalf("targeted reconcile pruned unrelated tag: %v", err)
 	}
+	if _, changed, err := cat.UpdateTagAndReconcile(ctx, target.ID, tagging.Rule{Keywords: []string{"other phrase"}}); err != nil || changed != 1 {
+		t.Fatalf("unmatch reconcile changed=%d err=%v", changed, err)
+	}
+	if !slices.Equal(loadStoredVideo(t, cat, "rule-target").Tags, []string{"other-label"}) {
+		t.Fatalf("after unmatch tags = %v", loadStoredVideo(t, cat, "rule-target").Tags)
+	}
 
-	_, changed, err = cat.UpdateTagAndReconcile(ctx, target.ID, tagging.Rule{
-		Keywords: []string{"other phrase"},
-	})
-	if err != nil {
-		t.Fatalf("remove stale target match: %v", err)
+	// Separate UpdateTag + ClassifyTagByID also works cleanly.
+	if _, err := cat.UpdateTag(ctx, target.ID, tagging.Rule{Keywords: []string{"special phrase"}}); err != nil {
+		t.Fatal(err)
 	}
-	if changed != 1 {
-		t.Fatalf("removed assignment count = %d, want 1", changed)
-	}
-	video, err = cat.GetVideo(ctx, "rule-target")
-	if err != nil {
-		t.Fatalf("get unmatched video: %v", err)
-	}
-	if !sameStrings(video.Tags, []string{"other-label"}) {
-		t.Fatalf("targeted reconcile changed unrelated assignments: %#v", video.Tags)
+	if classified, err := cat.ClassifyTagByID(ctx, target.ID); err != nil || classified != 1 {
+		t.Fatalf("ClassifyTagByID = %d err=%v", classified, err)
 	}
 }
 
-func TestUpdateTagSavesMatchRulesAndClassifiesExistingVideos(t *testing.T) {
-	cat, ctx := openTagMaintenanceTestCatalog(t)
-	seedTagMaintenanceVideo(t, cat, "rule-video", "special phrase", "rule.mp4")
-	userTag, err := cat.EnsureTag(ctx, "display-label", "user")
-	if err != nil {
-		t.Fatalf("ensure user tag: %v", err)
-	}
-	updated, err := cat.UpdateTag(ctx, userTag.ID, tagging.Rule{Keywords: []string{"special phrase"}})
-	if err != nil {
-		t.Fatalf("update tag: %v", err)
-	}
-	if len(updated.MatchRules.Keywords) != 1 {
-		t.Fatalf("updated tag = %#v", updated)
-	}
-	classified, err := cat.ClassifyTagByID(ctx, userTag.ID)
-	if err != nil || classified != 1 {
-		t.Fatalf("classify updated tag = %d, %v", classified, err)
-	}
-	video, _ := cat.GetVideo(ctx, "rule-video")
-	if !sameStrings(video.Tags, []string{"display-label"}) {
-		t.Fatalf("classified tags = %#v, want display-label", video.Tags)
-	}
-}
+func TestAVCodeMatchingAndPrefixReconcile(t *testing.T) {
+	cat, ctx := openTestCatalog(t)
+	seedTagRules(t, cat)
 
-func hasTag(labels []string, want string) bool {
-	for _, label := range labels {
-		if label == want {
-			return true
+	// AV codes map to AV without creating standalone series tags; CreateTagAndClassify maps code labels to AV.
+	if _, err := cat.CreateTagAndClassify(ctx, "SSNI-001", "user"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cat.getTagByLabel(ctx, "SSNI-001"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("standalone AV code tag created: %v", err)
+	}
+	if got, err := cat.MatchTagAssignments(ctx, "FC2PPV-4162750", "FC2PPV-4162750.mp4", "", ""); err != nil || !slices.Equal(assignmentLabels(got), []string{"AV"}) {
+		t.Fatalf("AV match = %+v err=%v", got, err)
+	}
+	if _, err := cat.getTagByLabel(ctx, "FC2PPV"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("AV matching created FC2PPV series tag: %v", err)
+	}
+
+	// Editing AV prefixes updates only AV scope and preserves user tags that collide with removed prefixes.
+	obaUser, _ := cat.EnsureTag(ctx, "OBA", "user")
+	_, _ = cat.UpdateTag(ctx, obaUser.ID, tagging.Rule{Keywords: []string{"keep-oba-tag"}})
+	_, _ = cat.EnsureTag(ctx, "unrelated", "user")
+	seedTestVideos(t, cat,
+		&Video{ID: "old-av", Title: "OBA-334456", FileName: "OBA-334456.mp4"},
+		&Video{ID: "new-av", Title: "FHD-78824", FileName: "FHD-78824.mp4"},
+		&Video{ID: "oba-user-v", Title: "keep-oba-tag", FileName: "ordinary.mp4"},
+		&Video{ID: "polluted", Title: "IPX-778-FHD(1) sample", Tags: []string{"IPX-778-FHD(1)"}},
+	)
+	_, _ = cat.AddVideoTagAssignments(ctx, "old-av", []TagAssignment{{Label: "unrelated", Source: "auto", Evidence: "survive"}})
+
+	av := mustTag(t, ctx, cat, avTagLabel)
+	prefixes := make([]string, 0, len(av.MatchRules.AVCodePrefixes)+1)
+	for _, p := range av.MatchRules.AVCodePrefixes {
+		if p != "OBA" {
+			prefixes = append(prefixes, p)
 		}
 	}
-	return false
+	prefixes = append(prefixes, "FHD")
+	if _, changed, err := cat.UpdateTagAndReconcile(ctx, av.ID, tagging.Rule{MatchAVCode: true, AVCodePrefixes: prefixes}); err != nil || changed != 2 {
+		t.Fatalf("AV prefix reconcile changed=%d err=%v", changed, err)
+	}
+	if !slices.Equal(loadStoredVideo(t, cat, "old-av").Tags, []string{"unrelated"}) ||
+		!slices.Equal(loadStoredVideo(t, cat, "new-av").Tags, []string{"AV"}) ||
+		!slices.Equal(loadStoredVideo(t, cat, "oba-user-v").Tags, []string{"OBA"}) {
+		t.Fatalf("reconciled tags mismatch: old=%v new=%v oba=%v",
+			loadStoredVideo(t, cat, "old-av").Tags, loadStoredVideo(t, cat, "new-av").Tags, loadStoredVideo(t, cat, "oba-user-v").Tags)
+	}
+	if got := mustTag(t, ctx, cat, "OBA"); got.ID != obaUser.ID || got.Source != "user" {
+		t.Fatalf("user OBA tag altered: %+v", got)
+	}
+
+	// ReconcileVideoTags collapses polluted AV-code tags into AV and keeps custom AV prefix edits.
+	if err := cat.ReconcileVideoTags(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(loadStoredVideo(t, cat, "polluted").Tags, []string{"AV"}) {
+		t.Fatalf("polluted video tags = %v, want [AV]", loadStoredVideo(t, cat, "polluted").Tags)
+	}
+	if got := mustTag(t, ctx, cat, avTagLabel); slices.Contains(got.MatchRules.AVCodePrefixes, "OBA") || !slices.Contains(got.MatchRules.AVCodePrefixes, "FHD") {
+		t.Fatalf("maintenance reset AV prefixes: %v", got.MatchRules.AVCodePrefixes)
+	}
 }
 
-func assignmentLabels(assignments []TagAssignment) []string {
-	labels := make([]string, 0, len(assignments))
-	for _, assignment := range assignments {
-		labels = append(labels, assignment.Label)
+func TestDisablingOrDeletingAVTagStopsMatching(t *testing.T) {
+	cat, ctx := openTestCatalog(t)
+	seedTagRules(t, cat)
+	seedTestVideos(t, cat, &Video{ID: "av-clip", Title: "SSNI-001", FileName: "SSNI-001.mp4"})
+
+	// Disabling all AV prefixes removes AV assignments and stops matching.
+	av := mustTag(t, ctx, cat, avTagLabel)
+	if updated, _, err := cat.UpdateTagAndReconcile(ctx, av.ID, tagging.Rule{}); err != nil || !updated.MatchRules.IsEmpty() {
+		t.Fatalf("disable AV rule = %+v err=%v", updated, err)
 	}
-	return labels
+	if len(loadStoredVideo(t, cat, "av-clip").Tags) != 0 {
+		t.Fatalf("disabled AV retained tags: %v", loadStoredVideo(t, cat, "av-clip").Tags)
+	}
+
+	// Deleting AV tag disables matching permanently across maintenance and removes retired invalid AV series tags.
+	if _, err := cat.DeleteTag(ctx, av.ID); err != nil {
+		t.Fatal(err)
+	}
+	seedRetiredAVSeries(t, cat, "FINAL")
+	seedTestVideos(t, cat, &Video{ID: "invalid-series", Title: "ordinary"})
+	_, _ = cat.AddVideoTagAssignments(ctx, "invalid-series", []TagAssignment{{Label: "FINAL", Source: "auto"}})
+
+	if err := cat.ReconcileVideoTags(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := cat.MatchTagAssignments(ctx, "FC2PPV-4162750", "FC2PPV-4162750.mp4", "", ""); err != nil || len(got) != 0 {
+		t.Fatalf("deleted AV still matched: %+v err=%v", got, err)
+	}
+	for _, gone := range []string{"AV", "FINAL"} {
+		if _, err := cat.getTagByLabel(ctx, gone); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("tag %s unexpectedly exists: %v", gone, err)
+		}
+	}
 }

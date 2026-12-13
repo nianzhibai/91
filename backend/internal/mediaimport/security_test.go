@@ -13,31 +13,20 @@ import (
 
 type staticResolver map[string][]netip.Addr
 
-func (r staticResolver) LookupNetIP(
-	_ context.Context,
-	_, host string,
-) ([]netip.Addr, error) {
+func (r staticResolver) LookupNetIP(_ context.Context, _, host string) ([]netip.Addr, error) {
 	return append([]netip.Addr{}, r[host]...), nil
 }
 
-func TestURLPolicyRejectsPrivateSpecialAndMixedDNSAnswers(t *testing.T) {
+func TestURLPolicyBlocksSSRFAndInvalidLinks(t *testing.T) {
 	policy := newURLPolicy()
 	policy.resolver = staticResolver{
-		"public.example": {
-			netip.MustParseAddr("93.184.216.34"),
-		},
-		"mixed.example": {
-			netip.MustParseAddr("93.184.216.34"),
-			netip.MustParseAddr("127.0.0.1"),
-		},
+		"public.example": {netip.MustParseAddr("93.184.216.34")},
+		"mixed.example":  {netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("127.0.0.1")},
 	}
 
 	allowed, err := policy.validate(context.Background(), "https://public.example/video.mp4?token=secret#fragment")
-	if err != nil {
-		t.Fatalf("public URL rejected: %v", err)
-	}
-	if allowed.Fragment != "" || allowed.RawQuery != "token=secret" {
-		t.Fatalf("normalized URL = %q", allowed.String())
+	if err != nil || allowed.Fragment != "" || allowed.RawQuery != "token=secret" {
+		t.Fatalf("public URL = %v err=%v", allowed, err)
 	}
 
 	for _, raw := range []string{
@@ -50,15 +39,6 @@ func TestURLPolicyRejectsPrivateSpecialAndMixedDNSAnswers(t *testing.T) {
 		"http://[fc00::1]/video.mp4",
 		"http://224.0.0.1/video.mp4",
 		"https://mixed.example/video.mp4",
-	} {
-		if _, err := policy.validate(context.Background(), raw); !IsValidationError(err) {
-			t.Errorf("%q error = %v, want validation rejection", raw, err)
-		}
-	}
-}
-
-func TestURLPolicyRejectsUnsupportedOrCredentialedLinks(t *testing.T) {
-	for _, raw := range []string{
 		"ftp://example.com/video.mp4",
 		"https://user:password@example.com/video.mp4",
 		"https://example.com/live.M3U8?token=secret",
@@ -67,50 +47,33 @@ func TestURLPolicyRejectsUnsupportedOrCredentialedLinks(t *testing.T) {
 		"https:///video.mp4",
 		"https://example.com:70000/video.mp4",
 	} {
-		u, parseErr := url.Parse(raw)
-		if parseErr != nil {
-			continue
-		}
-		if err := validateURLShape(u); !IsValidationError(err) {
+		if _, err := policy.validate(context.Background(), raw); !IsValidationError(err) {
 			t.Errorf("%q error = %v, want validation rejection", raw, err)
 		}
 	}
-}
 
-func TestSourceLabelNeverIncludesQueryFragmentOrUserInfo(t *testing.T) {
-	u, err := url.Parse("https://cdn.example:8443/path/video.mp4?token=very-secret#fragment")
-	if err != nil {
-		t.Fatal(err)
-	}
-	label := sourceLabel(u)
-	if label != "cdn.example:8443/path/video.mp4" {
+	u := mustURL(t, "https://cdn.example:8443/path/video.mp4?token=very-secret#fragment")
+	if label := sourceLabel(u); label != "cdn.example:8443/path/video.mp4" || strings.Contains(label, "secret") || strings.Contains(label, "?") {
 		t.Fatalf("source label = %q", label)
-	}
-	if strings.Contains(label, "secret") || strings.Contains(label, "?") {
-		t.Fatalf("source label leaked query: %q", label)
 	}
 }
 
 func TestRedirectPolicyLimitsHopsAndRevalidatesTarget(t *testing.T) {
 	cat, err := catalog.Open(t.TempDir() + "/catalog.db")
 	if err != nil {
-		t.Fatalf("open catalog: %v", err)
+		t.Fatal(err)
 	}
 	defer cat.Close()
 	manager, err := New(Config{Catalog: cat, UploadDir: t.TempDir()})
 	if err != nil {
-		t.Fatalf("new manager: %v", err)
+		t.Fatal(err)
 	}
-	manager.policy.resolver = staticResolver{
-		"public.example": {netip.MustParseAddr("93.184.216.34")},
-	}
+	manager.policy.resolver = staticResolver{"public.example": {netip.MustParseAddr("93.184.216.34")}}
 
 	target := &http.Request{URL: mustURL(t, "https://public.example/video.mp4")}
-	via := make([]*http.Request, maxRedirects+1)
-	if err := manager.client.CheckRedirect(target, via); !IsValidationError(err) {
+	if err := manager.client.CheckRedirect(target, make([]*http.Request, maxRedirects+1)); !IsValidationError(err) {
 		t.Fatalf("redirect limit error = %v", err)
 	}
-
 	privateTarget := &http.Request{URL: mustURL(t, "http://127.0.0.1/video.mp4")}
 	if err := manager.client.CheckRedirect(privateTarget, nil); !IsValidationError(err) {
 		t.Fatalf("private redirect error = %v", err)
@@ -119,6 +82,9 @@ func TestRedirectPolicyLimitsHopsAndRevalidatesTarget(t *testing.T) {
 
 func mustURL(t *testing.T, raw string) *url.URL {
 	t.Helper()
+	if raw == "" {
+		return nil
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		t.Fatal(err)

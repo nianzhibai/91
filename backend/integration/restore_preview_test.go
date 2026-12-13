@@ -41,232 +41,157 @@ func testRestoredPreviewWithDatabaseDirectories(t *testing.T, sourceDBDir, targe
 	ctx := context.Background()
 	root := t.TempDir()
 
+	// Seed source with legacy video-site.db name to confirm backups restore into 91.db.
 	sourceRoot := filepath.Join(root, "source")
-	sourceFileConfig := relativeStorageConfig(sourceDBDir)
-	sourceRuntimeStorage := mustResolveStorage(t, sourceFileConfig.Storage, sourceRoot)
-	// Archived payloads are filename-independent: simulate a backup created by
-	// the old server and restore it into the current 91.db layout.
-	sourceRuntimeStorage.DBPath = filepath.Join(sourceRuntimeStorage.DBDir, "video-site.db")
-	mustWriteConfig(t, filepath.Join(sourceRoot, "config.yaml"), sourceFileConfig)
-	if err := os.MkdirAll(sourceRuntimeStorage.LocalPreviewDir, 0o755); err != nil {
+	sourceCfg := relativeStorageConfig(sourceDBDir)
+	sourceStorage := mustResolveStorage(t, sourceCfg.Storage, sourceRoot)
+	sourceStorage.DBPath = filepath.Join(sourceStorage.DBDir, "video-site.db")
+	sourceCat, sourceMgr := openBackupNode(t, sourceRoot, sourceCfg, sourceStorage)
+
+	previewRef := "nested/" + mediaasset.PreviewFilename("video-1")
+	mustWriteBytes(t, filepath.Join(sourceStorage.LocalPreviewDir, previewRef), []byte("restored-preview"), 0o644)
+	now := time.Now()
+	if err := sourceCat.UpsertVideo(ctx, &catalog.Video{
+		ID: "video-1", DriveID: "drive-1", FileID: "file-1", Title: "Restored video",
+		PreviewLocal: previewRef, PreviewStatus: "ready", PublishedAt: now, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(sourceRuntimeStorage.DBDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	sourceCatalog, err := catalog.Open(sourceRuntimeStorage.DBPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sourceManager, err := backup.NewManager(backup.Config{
-		Catalog:        sourceCatalog,
-		AppConfig:      sourceFileConfig,
-		RuntimeStorage: sourceRuntimeStorage,
-		ConfigPath:     filepath.Join(sourceRoot, "config.yaml"),
-		AppVersion:     "integration-test",
-		RestartManaged: true,
-	})
-	if err != nil {
-		_ = sourceCatalog.Close()
+	scriptPath := filepath.Join(filepath.Dir(sourceStorage.LocalPreviewDir), "crawler-scripts", "demo.py")
+	mustWriteBytes(t, scriptPath, []byte("CRAWLER_NAME = 'Restored crawler'\nCRAWLER_PROTOCOL = 'crawler.v3'\n"), 0o600)
+	if err := sourceCat.UpsertDrive(ctx, &catalog.Drive{
+		ID: "crawler", Kind: "scriptcrawler", Name: "Restored crawler", Credentials: map[string]string{"script_file": "demo.py"},
+	}); err != nil {
 		t.Fatal(err)
 	}
 
-	previewReference := "nested/" + mediaasset.PreviewFilename("video-1")
-	previewPath := filepath.Join(sourceRuntimeStorage.LocalPreviewDir, previewReference)
-	if err := os.MkdirAll(filepath.Dir(previewPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(previewPath, []byte("restored-preview"), 0o644); err != nil {
-		sourceManager.Close()
-		_ = sourceCatalog.Close()
-		t.Fatal(err)
-	}
-	now := time.Now()
-	if err := sourceCatalog.UpsertVideo(ctx, &catalog.Video{
-		ID:            "video-1",
-		DriveID:       "drive-1",
-		FileID:        "file-1",
-		Title:         "Restored video",
-		PreviewLocal:  previewReference,
-		PreviewStatus: "ready",
-		PublishedAt:   now,
-		CreatedAt:     now,
-		UpdatedAt:     now,
-	}); err != nil {
-		sourceManager.Close()
-		_ = sourceCatalog.Close()
-		t.Fatal(err)
-	}
-	scriptPath := filepath.Join(filepath.Dir(sourceRuntimeStorage.LocalPreviewDir), "crawler-scripts", "demo.py")
-	if err := os.MkdirAll(filepath.Dir(scriptPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(scriptPath, []byte("CRAWLER_NAME = 'Restored crawler'\nCRAWLER_PROTOCOL = 'crawler.v3'\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := sourceCatalog.UpsertDrive(ctx, &catalog.Drive{ID: "crawler", Kind: "scriptcrawler", Name: "Restored crawler", Credentials: map[string]string{"script_file": "demo.py"}}); err != nil {
-		t.Fatal(err)
-	}
-	record := createBackup(t, sourceManager)
-	archive, _, archiveName, err := sourceManager.OpenBackup(record.ID)
+	record := createBackup(t, sourceMgr)
+	archive, _, archiveName, err := sourceMgr.OpenBackup(record.ID)
 	if err != nil {
-		sourceManager.Close()
-		_ = sourceCatalog.Close()
 		t.Fatal(err)
 	}
 
 	targetRoot := filepath.Join(root, "target")
-	targetFileConfig := relativeStorageConfig(targetDBDir)
-	targetRuntimeStorage := mustResolveStorage(t, targetFileConfig.Storage, targetRoot)
+	targetCfg := relativeStorageConfig(targetDBDir)
+	targetStorage := mustResolveStorage(t, targetCfg.Storage, targetRoot)
 	targetConfigPath := filepath.Join(targetRoot, "config.yaml")
-	mustWriteConfig(t, targetConfigPath, targetFileConfig)
-	if err := os.MkdirAll(targetRuntimeStorage.LocalPreviewDir, 0o755); err != nil {
-		_ = archive.Close()
-		sourceManager.Close()
-		_ = sourceCatalog.Close()
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(targetRuntimeStorage.DBDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	targetCatalog, err := catalog.Open(targetRuntimeStorage.DBPath)
-	if err != nil {
-		_ = archive.Close()
-		sourceManager.Close()
-		_ = sourceCatalog.Close()
-		t.Fatal(err)
-	}
-	targetManager, err := backup.NewManager(backup.Config{
-		Catalog:        targetCatalog,
-		AppConfig:      targetFileConfig,
-		RuntimeStorage: targetRuntimeStorage,
-		ConfigPath:     targetConfigPath,
-		AppVersion:     "integration-test",
-		RestartManaged: true,
-	})
-	if err != nil {
-		_ = archive.Close()
-		_ = targetCatalog.Close()
-		sourceManager.Close()
-		_ = sourceCatalog.Close()
-		t.Fatal(err)
-	}
-	targetArchivePath := filepath.Join(
-		targetRuntimeStorage.DataDir,
-		"backups",
-		archiveName,
-	)
-	targetArchive, err := os.Create(targetArchivePath)
+	targetCat, targetMgr := openBackupNode(t, targetRoot, targetCfg, targetStorage)
+
+	targetArchive, err := os.Create(filepath.Join(targetStorage.DataDir, "backups", archiveName))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := io.Copy(targetArchive, archive); err != nil {
-		_ = targetArchive.Close()
-		t.Fatal(err)
-	}
-	if err := targetArchive.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := archive.Close(); err != nil {
-		t.Fatal(err)
-	}
-	sourceManager.Close()
-	if err := sourceCatalog.Close(); err != nil {
-		t.Fatal(err)
+	_, copyErr := io.Copy(targetArchive, archive)
+	_ = targetArchive.Close()
+	_ = archive.Close()
+	sourceMgr.Close()
+	_ = sourceCat.Close()
+	if copyErr != nil {
+		t.Fatal(copyErr)
 	}
 
-	if _, err := targetManager.PrepareRestore(ctx, record.ID); err != nil {
+	if _, err := targetMgr.PrepareRestore(ctx, record.ID); err != nil {
 		t.Fatal(err)
 	}
-	targetManager.Close()
-	if err := targetCatalog.Close(); err != nil {
+	targetMgr.Close()
+	if err := targetCat.Close(); err != nil {
 		t.Fatal(err)
 	}
-	applied, err := backup.ApplyPendingRestore(targetRuntimeStorage.DataDir)
-	if err != nil {
-		t.Fatal(err)
+	applied, err := backup.ApplyPendingRestore(targetStorage.DataDir)
+	if err != nil || applied == nil {
+		t.Fatalf("apply pending restore: applied=%v err=%v", applied, err)
 	}
-	if applied == nil {
-		t.Fatal("restore was not applied")
-	}
-	restoredCatalog, err := catalog.Open(targetRuntimeStorage.DBPath)
+	restoredCat, err := catalog.Open(targetStorage.DBPath)
 	if err != nil {
 		_ = backup.RollbackAppliedRestore(applied, err)
 		t.Fatal(err)
 	}
-	defer restoredCatalog.Close()
+	t.Cleanup(func() { _ = restoredCat.Close() })
 	if err := backup.CommitAppliedRestore(applied); err != nil {
 		t.Fatal(err)
 	}
 
-	restoredVideo, err := restoredCatalog.GetVideo(ctx, "video-1")
-	if err != nil {
-		t.Fatal(err)
+	restoredVideo, err := restoredCat.GetVideo(ctx, "video-1")
+	if err != nil || restoredVideo.PreviewLocal != previewRef {
+		t.Fatalf("restored video = %+v, err=%v", restoredVideo, err)
 	}
-	wantPreviewPath := previewReference
-	if restoredVideo.PreviewLocal != wantPreviewPath {
-		t.Fatalf("restored preview path = %q, want %q", restoredVideo.PreviewLocal, wantPreviewPath)
-	}
-	if changed, err := restoredCatalog.MigrateManagedPaths(ctx, targetRuntimeStorage.LocalPreviewDir); err != nil || changed != 0 {
+	if changed, err := restoredCat.MigrateManagedPaths(ctx, targetStorage.LocalPreviewDir); err != nil || changed != 0 {
 		t.Fatalf("restored portable references changed at startup: changed=%d err=%v", changed, err)
 	}
-	crawler, err := restoredCatalog.GetDrive(ctx, "crawler")
+	crawler, err := restoredCat.GetDrive(ctx, "crawler")
 	if err != nil || crawler.Credentials["script_file"] != "demo.py" || crawler.Credentials["script_path"] != "" {
-		t.Fatalf("restored crawler reference = %+v, err=%v", crawler, err)
+		t.Fatalf("restored crawler = %+v, err=%v", crawler, err)
 	}
-	resolvedScript, err := scriptcrawler.ScriptPath(crawler.Credentials, filepath.Join(filepath.Dir(targetRuntimeStorage.LocalPreviewDir), "crawler-scripts"))
+	resolvedScript, err := scriptcrawler.ScriptPath(crawler.Credentials, filepath.Join(filepath.Dir(targetStorage.LocalPreviewDir), "crawler-scripts"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if metadata, err := scriptcrawler.ReadMetadata(resolvedScript); err != nil || metadata.Name != "Restored crawler" {
 		t.Fatalf("restored script metadata = %+v, err=%v", metadata, err)
 	}
-	restoredFileConfig, err := config.Load(targetConfigPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if restoredFileConfig.Storage != targetFileConfig.Storage {
-		t.Fatalf("restored file storage config = %+v, want %+v", restoredFileConfig.Storage, targetFileConfig.Storage)
+	if restoredFileCfg, err := config.Load(targetConfigPath); err != nil || restoredFileCfg.Storage != targetCfg.Storage {
+		t.Fatalf("restored file storage = %+v, err=%v", restoredFileCfg, err)
 	}
 
 	const sessionToken = "integration-session"
-	userID, err := restoredCatalog.CreateUser(ctx, "integration-admin", "unused-password-hash", "admin")
+	userID, err := restoredCat.CreateUser(ctx, "integration-admin", "unused-password-hash", "admin")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := restoredCatalog.CreateSession(ctx, sessionToken, time.Hour, userID); err != nil {
+	if err := restoredCat.CreateSession(ctx, sessionToken, time.Hour, userID); err != nil {
 		t.Fatal(err)
 	}
-	authenticator := &auth.Authenticator{Catalog: restoredCatalog}
-	server := &api.Server{
-		Catalog:  restoredCatalog,
-		Proxy:    proxy.New(proxy.NewRegistry()),
-		LocalDir: targetRuntimeStorage.LocalPreviewDir,
-	}
 	router := chi.NewRouter()
-	server.RegisterRoutes(router, authenticator)
-	request := httptest.NewRequest(http.MethodGet, "/p/preview/video-1", nil)
-	request.AddCookie(&http.Cookie{Name: "vs_admin", Value: sessionToken})
-	response := httptest.NewRecorder()
-
-	router.ServeHTTP(response, request)
-
-	if response.Code != http.StatusOK {
-		t.Fatalf("preview status = %d, body = %s", response.Code, response.Body.String())
+	(&api.Server{
+		Catalog: restoredCat, Proxy: proxy.New(proxy.NewRegistry()), LocalDir: targetStorage.LocalPreviewDir,
+	}).RegisterRoutes(router, &auth.Authenticator{Catalog: restoredCat})
+	req := httptest.NewRequest(http.MethodGet, "/p/preview/video-1", nil)
+	req.AddCookie(&http.Cookie{Name: "vs_admin", Value: sessionToken})
+	resp := httptest.NewRecorder()
+	router.ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK || resp.Body.String() != "restored-preview" {
+		t.Fatalf("preview status=%d body=%q", resp.Code, resp.Body.String())
 	}
-	if response.Body.String() != "restored-preview" {
-		t.Fatalf("preview body = %q", response.Body.String())
-	}
+
 	if targetDBDir != "" {
 		for _, name := range []string{"backups", ".backup-snapshots", ".restore-staging", "previews"} {
-			if _, err := os.Stat(filepath.Join(targetRuntimeStorage.DBDir, name)); !os.IsNotExist(err) {
-				t.Fatalf("restore placed non-database data in db_dir: %s, err=%v", name, err)
+			if _, err := os.Stat(filepath.Join(targetStorage.DBDir, name)); !os.IsNotExist(err) {
+				t.Fatalf("restore placed non-database data in db_dir: %s (%v)", name, err)
 			}
 		}
-		if _, err := os.Stat(filepath.Join(targetRuntimeStorage.DataDir, "91.db")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(targetStorage.DataDir, "91.db")); !os.IsNotExist(err) {
 			t.Fatalf("restore created database outside db_dir: %v", err)
 		}
 	}
+}
+
+func openBackupNode(t *testing.T, root string, cfg *config.Config, storage config.Storage) (*catalog.Catalog, *backup.Manager) {
+	t.Helper()
+	configPath := filepath.Join(root, "config.yaml")
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWriteBytes(t, configPath, data, 0o600)
+	for _, dir := range []string{storage.LocalPreviewDir, storage.DBDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cat, err := catalog.Open(storage.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cat.Close() })
+	mgr, err := backup.NewManager(backup.Config{
+		Catalog: cat, AppConfig: cfg, RuntimeStorage: storage,
+		ConfigPath: configPath, AppVersion: "integration-test", RestartManaged: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Close)
+	return cat, mgr
 }
 
 func relativeStorageConfig(dbDir string) *config.Config {
@@ -275,14 +200,10 @@ func relativeStorageConfig(dbDir string) *config.Config {
 		dbRoot = "./data"
 	}
 	return &config.Config{
-		Server: config.Server{
-			Listen: "127.0.0.1:9192",
-		},
+		Server: config.Server{Listen: "127.0.0.1:9192"},
 		Storage: config.Storage{
-			DataDir:         "./data",
-			DBDir:           dbDir,
-			DBPath:          filepath.Join(dbRoot, "91.db"),
-			LocalPreviewDir: filepath.Join("data", "previews"),
+			DataDir: "./data", DBDir: dbDir,
+			DBPath: filepath.Join(dbRoot, "91.db"), LocalPreviewDir: filepath.Join("data", "previews"),
 		},
 	}
 }
@@ -296,16 +217,12 @@ func mustResolveStorage(t *testing.T, storage config.Storage, root string) confi
 	return resolved
 }
 
-func mustWriteConfig(t *testing.T, path string, cfg *config.Config) {
+func mustWriteBytes(t *testing.T, path string, data []byte, perm os.FileMode) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	data, err := yaml.Marshal(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	if err := os.WriteFile(path, data, perm); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -317,19 +234,17 @@ func createBackup(t *testing.T, manager *backup.Manager) backup.BackupRecord {
 	}
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
-		status := manager.Current()
-		if status != nil && status.State == "completed" {
-			result, err := manager.List(context.Background())
-			if err != nil {
-				t.Fatal(err)
+		if status := manager.Current(); status != nil {
+			switch status.State {
+			case "completed":
+				result, err := manager.List(context.Background())
+				if err != nil || len(result.Backups) == 0 {
+					t.Fatalf("completed backup missing archive: %v", err)
+				}
+				return result.Backups[0]
+			case "failed", "canceled":
+				t.Fatalf("backup ended as %s: %s", status.State, status.Error)
 			}
-			if len(result.Backups) == 0 {
-				t.Fatal("backup completed without archive")
-			}
-			return result.Backups[0]
-		}
-		if status != nil && (status.State == "failed" || status.State == "canceled") {
-			t.Fatalf("backup ended as %s: %s", status.State, status.Error)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
