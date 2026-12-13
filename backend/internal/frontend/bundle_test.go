@@ -187,6 +187,27 @@ func TestCorruptedBundleIsRejected(t *testing.T) {
 	}
 }
 
+func testBundleVersions(t *testing.T, webVersion, nostalgicVersion string) string {
+	t.Helper()
+	packager, err := New(t.TempDir(), "", "1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	official, err := packager.Install(bytes.NewReader(testNamedArchive(t, "web", webVersion, "1.0.0", "official-"+webVersion, nil)), InstallOptions{Repository: officialRepository})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nostalgic, err := packager.Install(bytes.NewReader(testNamedArchive(t, "nostalgic", nostalgicVersion, "1.0.0", "nostalgic-"+nostalgicVersion, nil)), InstallOptions{Repository: nostalgicRepository})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle := filepath.Join(t.TempDir(), "dist")
+	if err := packager.WriteBundle(bundle, official.ID(), []string{official.ID(), nostalgic.ID()}); err != nil {
+		t.Fatal(err)
+	}
+	return bundle
+}
+
 func TestInvalidBundleIndexFailsExplicitly(t *testing.T) {
 	bundle := testBundle(t)
 	if err := os.WriteFile(filepath.Join(bundle, BundleFile), []byte(`{"formatVersion":1,"default":"../web"}`), 0644); err != nil {
@@ -197,5 +218,88 @@ func TestInvalidBundleIndexFailsExplicitly(t *testing.T) {
 	}
 	if _, err := BuiltinSite(bundle); err == nil {
 		t.Fatal("invalid default resolved")
+	}
+}
+
+func TestRetainBuiltinAdvancesActiveBundledFrontend(t *testing.T) {
+	dataDir := t.TempDir()
+
+	// Start on v1 bundle and switch to the non-default builtin frontend.
+	m1, err := New(dataDir, testBundleVersions(t, "1.0.0", "1.0.0"), "1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m1.RetainBuiltin(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m1.Activate("nostalgic@1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Upgrading to v2 bundle advances the active non-default builtin frontend
+	// and retains the previous version for rollback.
+	bundleV2 := testBundleVersions(t, "1.1.0", "1.1.0")
+	m2, err := New(dataDir, bundleV2, "1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m2.RetainBuiltin(); err != nil {
+		t.Fatal(err)
+	}
+	status, err := m2.Status()
+	if err != nil || status.Active != "nostalgic@1.1.0" || status.Previous == nil || *status.Previous != "nostalgic@1.0.0" {
+		t.Fatalf("after bundle upgrade: %+v %v", status, err)
+	}
+
+	// An explicit rollback survives subsequent restarts on the same bundle.
+	if err := m2.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m2.RetainBuiltin(); err != nil {
+		t.Fatal(err)
+	}
+	status, err = m2.Status()
+	if err != nil || status.Active != "nostalgic@1.0.0" {
+		t.Fatalf("rollback was overwritten on restart: %+v %v", status, err)
+	}
+
+	// A newer manually installed version is never downgraded by a lower bundle.
+	newer, err := m2.Install(bytes.NewReader(testNamedArchive(t, "nostalgic", "1.3.0", "1.0.0", "manual-1.3.0", nil)), InstallOptions{Repository: nostalgicRepository})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m2.Activate(newer.ID()); err != nil {
+		t.Fatal(err)
+	}
+	m3, err := New(dataDir, testBundleVersions(t, "1.2.0", "1.2.0"), "1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m3.RetainBuiltin(); err != nil {
+		t.Fatal(err)
+	}
+	status, err = m3.Status()
+	if err != nil || status.Active != "nostalgic@1.3.0" {
+		t.Fatalf("newer active version was downgraded: %+v %v", status, err)
+	}
+
+	// A third-party frontend stays untouched when bundled frontends upgrade.
+	community, err := m3.Install(bytes.NewReader(testNamedArchive(t, "community", "1.0.0", "1.0.0", "community", nil)), InstallOptions{Repository: "owner/community"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m3.Activate(community.ID()); err != nil {
+		t.Fatal(err)
+	}
+	m4, err := New(dataDir, testBundleVersions(t, "1.4.0", "1.4.0"), "1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m4.RetainBuiltin(); err != nil {
+		t.Fatal(err)
+	}
+	status, err = m4.Status()
+	if err != nil || status.Active != community.ID() {
+		t.Fatalf("third-party frontend changed on upgrade: %+v %v", status, err)
 	}
 }

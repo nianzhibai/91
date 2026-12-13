@@ -93,32 +93,37 @@ func (m *Manager) WriteBundle(output, defaultID string, ids []string) error {
 
 // retainBundle copies every bundled release, including its source repository,
 // into the managed data directory so it can be enabled without downloading.
-func (m *Manager) retainBundle() error {
+func (m *Manager) retainBundle() ([]Release, error) {
 	entries, err := os.ReadDir(filepath.Join(m.bundle, "releases"))
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var added []Release
 	for _, entry := range entries {
 		if !entry.IsDir() || !validID(entry.Name()) {
-			return fmt.Errorf("unexpected frontend bundle entry %q", entry.Name())
+			return nil, fmt.Errorf("unexpected frontend bundle entry %q", entry.Name())
 		}
 		directory := filepath.Join(m.bundle, "releases", entry.Name())
 		var release Release
 		data, err := os.ReadFile(filepath.Join(directory, "release.json"))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if err := json.Unmarshal(data, &release); err != nil {
-			return err
+			return nil, err
 		}
 		if release.ID() != entry.Name() || release.ContentHash == "" {
-			return fmt.Errorf("bundled frontend %s has invalid release metadata", entry.Name())
+			return nil, fmt.Errorf("bundled frontend %s has invalid release metadata", entry.Name())
 		}
-		if err := m.retain(filepath.Join(directory, "site"), release); err != nil {
-			return fmt.Errorf("bundled frontend %s: %w", entry.Name(), err)
+		stored, created, err := m.retain(filepath.Join(directory, "site"), release)
+		if err != nil {
+			return nil, fmt.Errorf("bundled frontend %s: %w", entry.Name(), err)
+		}
+		if created {
+			added = append(added, stored)
 		}
 	}
-	return nil
+	return added, nil
 }
 
 func copyTree(source, target string) error {

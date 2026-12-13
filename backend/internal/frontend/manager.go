@@ -297,43 +297,50 @@ func (m *Manager) Install(reader io.Reader, options InstallOptions) (Release, er
 			return err
 		}
 		release = Release{Manifest: manifest, Repository: options.Repository, SHA256: digest, ContentHash: contentHash, InstalledAt: time.Now().UTC().Format(time.RFC3339)}
-		return m.store(staging, release)
+		_, err = m.store(staging, release)
+		return err
 	})
 	return release, err
 }
 
-func (m *Manager) store(staging string, release Release) error {
+func (m *Manager) store(staging string, release Release) (bool, error) {
 	target := filepath.Join(m.root, "releases", release.ID())
 	if data, err := os.ReadFile(filepath.Join(target, "release.json")); err == nil {
 		var existing Release
 		if json.Unmarshal(data, &existing) != nil || existing.ContentHash != release.ContentHash {
-			return errors.New("frontend version already exists with different content; publish a new version")
+			return false, errors.New("frontend version already exists with different content; publish a new version")
 		}
 		// An identical bundled/local copy may acquire its source when installed
 		// from GitHub. Retaining the builtin must not erase a known source.
 		if release.Repository != "" && release.Repository != existing.Repository {
 			existing.Repository = release.Repository
 			existing.SHA256 = release.SHA256
-			return writeJSONFile(filepath.Join(target, "release.json"), existing)
+			return false, writeJSONFile(filepath.Join(target, "release.json"), existing)
 		}
-		return nil
+		return false, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+		return false, err
 	}
 	if err := writeJSONFile(filepath.Join(staging, "release.json"), release); err != nil {
-		return err
+		return false, err
 	}
 	if err := os.Rename(staging, target); err != nil {
-		return err
+		return false, err
 	}
-	return atomicfile.SyncDirectory(filepath.Dir(target))
+	return true, atomicfile.SyncDirectory(filepath.Dir(target))
 }
 
 // RetainBuiltin preserves shipped frontends before later application upgrades
-// replace the bundled directory. No selection is changed by this operation.
+// replace the bundled directory. When an application upgrade ships a newer
+// version of an active bundled frontend, the selection advances to it once
+// while keeping the previous version available for rollback.
 func (m *Manager) RetainBuiltin() error {
 	if m.bundle != "" {
-		return m.retainBundle()
+		added, err := m.retainBundle()
+		if err != nil || len(added) == 0 {
+			return err
+		}
+		return m.advanceBuiltinSelection(added)
 	}
 	if m.builtin == "" {
 		return nil
@@ -341,20 +348,60 @@ func (m *Manager) RetainBuiltin() error {
 	if _, err := os.Stat(filepath.Join(m.builtin, "frontend.json")); errors.Is(err, os.ErrNotExist) {
 		return nil // A custom site without a manifest is served but not versioned.
 	}
-	return m.retain(m.builtin, Release{})
+	release, added, err := m.retain(m.builtin, Release{})
+	if err != nil || !added {
+		return err
+	}
+	return m.advanceBuiltinSelection([]Release{release})
+}
+
+// advanceBuiltinSelection upgrades an active builtin frontend when a newly
+// shipped release with the same name has a higher version. Already-retained
+// releases are not passed here, so a later manual rollback stays in effect
+// across restarts until a newer application release arrives.
+func (m *Manager) advanceBuiltinSelection(added []Release) error {
+	return m.withLock(func() error {
+		selection, err := m.selection()
+		if err != nil || selection.Active == "" {
+			return nil
+		}
+		activeName, activeVersion, ok := strings.Cut(selection.Active, "@")
+		if !ok {
+			return nil
+		}
+		var best Release
+		found := false
+		for _, release := range added {
+			if release.Name != activeName || semver.Compare("v"+release.Version, "v"+activeVersion) <= 0 {
+				continue
+			}
+			if !found || semver.Compare("v"+release.Version, "v"+best.Version) > 0 {
+				best, found = release, true
+			}
+		}
+		if !found {
+			return nil
+		}
+		if _, err := m.directory(best.ID()); err != nil {
+			return nil
+		}
+		previous := selection.Active
+		return writeJSONFile(filepath.Join(m.root, "selection.json"), Selection{Active: best.ID(), Previous: &previous})
+	})
 }
 
 // retain stores a shipped site. Metadata from a bundle must match its files.
-func (m *Manager) retain(site string, release Release) error {
+func (m *Manager) retain(site string, release Release) (Release, bool, error) {
 	manifest, err := readManifest(site, m.apiVersion)
 	if err != nil {
-		return err
+		return Release{}, false, err
 	}
 	if release.Name != "" && release.Manifest != manifest {
-		return errors.New("release metadata does not match frontend.json")
+		return Release{}, false, errors.New("release metadata does not match frontend.json")
 	}
 	release.Manifest = manifest
-	return m.withLock(func() error {
+	var added bool
+	err = m.withLock(func() error {
 		contentHash, err := treeDigest(site)
 		if err != nil {
 			return err
@@ -372,8 +419,10 @@ func (m *Manager) retain(site string, release Release) error {
 		if err := copyTree(site, filepath.Join(staging, "site")); err != nil {
 			return err
 		}
-		return m.store(staging, release)
+		added, err = m.store(staging, release)
+		return err
 	})
+	return release, added, err
 }
 
 // installedFrom returns the newest installed release from repository that this

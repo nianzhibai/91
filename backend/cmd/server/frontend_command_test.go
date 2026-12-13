@@ -290,22 +290,7 @@ func TestBundleDirectoryServesItsDefaultFrontend(t *testing.T) {
 }
 
 func TestAPIUpgradeFallsBackFromIncompatibleActiveFrontend(t *testing.T) {
-	dataDir := t.TempDir()
-
-	// Previous deployment on API 1.0.0 where the admin explicitly activated alt@1.0.1.
-	v1Manager, err := frontend.New(dataDir, "", "1.0.0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacyAlt, err := v1Manager.Install(bytes.NewReader(frontendFixtureForAPI(t, "alt", "1.0.1", "1.0.0", "2.0.0")), frontend.InstallOptions{Repository: "https://github.com/owner/alt"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := v1Manager.Activate(legacyAlt.ID()); err != nil {
-		t.Fatal(err)
-	}
-
-	// New application release on API 2.0.0 shipping default@2.0.0 and alt@2.0.0.
+	// New application release on current API shipping nostalgic (default) and alt.
 	packager, err := frontend.New(t.TempDir(), "", httpapi.Version)
 	if err != nil {
 		t.Fatal(err)
@@ -322,38 +307,90 @@ func TestAPIUpgradeFallsBackFromIncompatibleActiveFrontend(t *testing.T) {
 	if err := packager.WriteBundle(bundle, newDefault.ID(), []string{newDefault.ID(), newAlt.ID()}); err != nil {
 		t.Fatal(err)
 	}
-
 	t.Setenv("VIDEO_FRONTEND_DIR", bundle)
 	t.Setenv("VIDEO_FRONTEND_MODE", "auto")
-	v2Manager, err := frontend.New(dataDir, bundle, httpapi.Version)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := v2Manager.RetainBuiltin(); err != nil {
-		t.Fatal(err)
-	}
 
-	router := chi.NewRouter()
-	if err := mountFrontend(router, v2Manager); err != nil {
-		t.Fatal(err)
-	}
-	response := httptest.NewRecorder()
-	router.ServeHTTP(response, httptest.NewRequest("GET", "/", nil))
-	if response.Code != http.StatusOK || !bytes.Contains(response.Body.Bytes(), []byte(newDefault.BaseURL())) {
-		t.Fatalf("expected fallback to new default bundle: %d %s", response.Code, response.Body.String())
-	}
+	t.Run("third-party falls back to default", func(t *testing.T) {
+		dataDir := t.TempDir()
+		v1Manager, err := frontend.New(dataDir, "", "1.0.0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyCustom, err := v1Manager.Install(bytes.NewReader(frontendFixtureForAPI(t, "custom", "1.0.1", "1.0.0", "2.0.0")), frontend.InstallOptions{Repository: "https://github.com/owner/custom"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := v1Manager.Activate(legacyCustom.ID()); err != nil {
+			t.Fatal(err)
+		}
 
-	frontends, err := v2Manager.Frontends()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(frontends) != 2 {
-		t.Fatalf("expected 2 compatible frontends, got %+v", frontends)
-	}
-	if frontends[0].Name != "alt" || frontends[0].Version != "2.0.0" || frontends[0].Active || frontends[0].ID != "alt@2.0.0" {
-		t.Fatalf("unexpected alt entry: %+v", frontends[0])
-	}
-	if frontends[1].Name != "nostalgic" || frontends[1].Version != "2.0.0" || !frontends[1].Active || frontends[1].ID != "" {
-		t.Fatalf("unexpected default entry: %+v", frontends[1])
-	}
+		v2Manager, err := frontend.New(dataDir, bundle, httpapi.Version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := v2Manager.RetainBuiltin(); err != nil {
+			t.Fatal(err)
+		}
+		router := chi.NewRouter()
+		if err := mountFrontend(router, v2Manager); err != nil {
+			t.Fatal(err)
+		}
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest("GET", "/", nil))
+		if response.Code != http.StatusOK || !bytes.Contains(response.Body.Bytes(), []byte(newDefault.BaseURL())) {
+			t.Fatalf("expected fallback to new default bundle: %d %s", response.Code, response.Body.String())
+		}
+		frontends, err := v2Manager.Frontends()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(frontends) != 2 {
+			t.Fatalf("expected 2 compatible frontends, got %+v", frontends)
+		}
+		if frontends[0].Name != "alt" || frontends[0].Version != "2.0.0" || frontends[0].Active || frontends[0].ID != "alt@2.0.0" {
+			t.Fatalf("unexpected alt entry: %+v", frontends[0])
+		}
+		if frontends[1].Name != "nostalgic" || frontends[1].Version != "2.0.0" || !frontends[1].Active || frontends[1].ID != "" {
+			t.Fatalf("unexpected default entry: %+v", frontends[1])
+		}
+	})
+
+	t.Run("bundled non-default upgrades in place", func(t *testing.T) {
+		dataDir := t.TempDir()
+		v1Manager, err := frontend.New(dataDir, "", "1.0.0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyAlt, err := v1Manager.Install(bytes.NewReader(frontendFixtureForAPI(t, "alt", "1.0.1", "1.0.0", "2.0.0")), frontend.InstallOptions{Repository: "https://github.com/owner/alt"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := v1Manager.Activate(legacyAlt.ID()); err != nil {
+			t.Fatal(err)
+		}
+
+		v2Manager, err := frontend.New(dataDir, bundle, httpapi.Version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := v2Manager.RetainBuiltin(); err != nil {
+			t.Fatal(err)
+		}
+		router := chi.NewRouter()
+		if err := mountFrontend(router, v2Manager); err != nil {
+			t.Fatal(err)
+		}
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest("GET", "/", nil))
+		if response.Code != http.StatusOK || !bytes.Contains(response.Body.Bytes(), []byte(newAlt.BaseURL())) {
+			t.Fatalf("expected active bundled alt to advance: %d %s", response.Code, response.Body.String())
+		}
+		frontends, err := v2Manager.Frontends()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(frontends) != 2 || frontends[0].Name != "alt" || frontends[0].Version != "2.0.0" || !frontends[0].Active {
+			t.Fatalf("expected alt@2.0.0 active, got %+v", frontends)
+		}
+	})
 }
