@@ -429,15 +429,23 @@ test("GPU selection, switching, idempotency, cancellation, and overlay conflict 
 
   succeeded(f.run(["gpu"], { TEST_READY_GPU: "vaapi" }));
   assert.deepEqual(f.raw().services[service].devices.map((d: any) => d.source).sort(), [vaapiDevice, "/dev/fuse"]);
-  assert.deepEqual(f.raw().services[service].deploy?.resources?.reservations?.devices ?? [], []);
+  assert.equal(f.raw().services[service].deploy, undefined);
 
-  const stale = fixture(t);
-  const staleCfg = parse(readFileSync(stale.target, "utf8"));
-  Object.assign(staleCfg.services[service], { devices: ["/dev/fuse:/dev/fuse", "/dev/dri:/dev/dri"], runtime: "nvidia" });
-  writeFileSync(stale.target, JSON.stringify(staleCfg));
-  succeeded(stale.run(["gpu"]));
-  assert.equal(stale.raw().services[service].runtime, undefined);
-  assert.deepEqual(stale.raw().services[service].devices.map((d: any) => d.source), ["/dev/fuse"]);
+  // Subsequent CPU fallback on the same deployment works after NVIDIA -> VAAPI cleanup.
+  succeeded(f.run(["gpu"]));
+  assert.equal(f.raw().services[service].deploy, undefined);
+  assert.deepEqual(f.raw().services[service].devices.map((d: any) => d.source), ["/dev/fuse"]);
+
+  // Leaving NVIDIA preserves sibling deploy settings, removes empty devices lists, and self-heals Compose v2 null reservation devices.
+  const keepOut = f.functions(`json -n '{
+      pruned: ({devices:["/dev/dri:/dev/dri"],deploy:{resources:{limits:{cpus:"2"},reservations:{devices:[{driver:"nvidia"}]}}}} | remove_gpu),
+      healed: ({services:{"91":{deploy:{resources:{reservations:{devices:null}}}}}} | configure_gpu("keep";"";[];{}))
+    }'`);
+  succeeded(keepOut);
+  const parsed = JSON.parse(keepOut.stdout);
+  assert.equal(parsed.pruned.devices, undefined);
+  assert.deepEqual(parsed.pruned.deploy, { resources: { limits: { cpus: "2" } } });
+  assert.equal(parsed.healed.services[service].deploy, undefined);
 
   // EOF/q aborts without changes.
   const cancel = fixture(t);

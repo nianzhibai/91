@@ -77,13 +77,25 @@ def gpu_modes:
    if $rockchip == false and any((.devices // [])[]; (device_source | is_dri) or (device_target | is_dri))
    then "vaapi" else empty end];
 
+def prune_empty_deploy_devices:
+  if (.deploy.resources.reservations | type == "object" and has("devices") and ((.devices // []) | length == 0)) then
+    del(.deploy.resources.reservations.devices) |
+    (if (.deploy.resources.reservations | length) == 0 then del(.deploy.resources.reservations) else . end) |
+    (if (.deploy.resources | length) == 0 then del(.deploy.resources) else . end) |
+    (if (.deploy | length) == 0 then del(.deploy) else . end)
+  else . end;
+
 def remove_gpu:
   del(.gpus) |
   (if .runtime == "nvidia" then del(.runtime) else . end) |
-  (if has("devices") then .devices |= map(select(is_gpu_mapping | not)) else . end) |
+  (if has("devices") then
+     .devices |= ((. // []) | map(select(is_gpu_mapping | not))) |
+     if (.devices | length) == 0 then del(.devices) else . end
+   else . end) |
   (if .deploy.resources.reservations.devices != null then
      .deploy.resources.reservations.devices |= map(select(.driver != "nvidia"))
    else . end) |
+  prune_empty_deploy_devices |
   .environment |= (environment_map | del(.NVIDIA_DRIVER_CAPABILITIES, .NVIDIA_VISIBLE_DEVICES, .CUDA_VISIBLE_DEVICES));
 
 def merge_deployment($template; $local):
@@ -100,7 +112,7 @@ def merge_deployment($template; $local):
 
 def configure_gpu($mode; $device; $devices; $template):
   .services[$service] |= (
-    if $mode == "keep" then .
+    if $mode == "keep" then prune_empty_deploy_devices
     elif $mode == "cpu" then remove_gpu
     else
       (.environment | environment_map | .NVIDIA_DRIVER_CAPABILITIES // "") as $capabilities |
