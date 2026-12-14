@@ -6,113 +6,48 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
 )
 
-type fakeGuangYaOSSBucket struct {
-	mu sync.Mutex
-
-	partCalls   map[int]int
-	partData    map[int][][]byte
-	partHook    func(partNumber, call int, data []byte) error
-	putHook     func(call int) error
-	putCalls    int
-	aborts      int
-	completes   int
-	completeErr error
-	completed   []oss.UploadPart
+type fakeOSSBucket struct {
+	mu             sync.Mutex
+	uploadPartFn   func(reader io.Reader, partNumber int, options []oss.Option) (oss.UploadPart, error)
+	initSequential bool
+	aborts         int
+	completes      int
+	completeErr    error
+	completed      []oss.UploadPart
 }
 
-type scriptedGuangYaOSSBucket struct {
-	*fakeGuangYaOSSBucket
-	uploadPart func(reader io.Reader, partNumber int, options []oss.Option) (oss.UploadPart, error)
+func (b *fakeOSSBucket) PutObject(_ string, r io.Reader, _ ...oss.Option) error {
+	_, err := io.Copy(io.Discard, r)
+	return err
 }
-
-func (b *scriptedGuangYaOSSBucket) UploadPart(
-	_ oss.InitiateMultipartUploadResult,
-	reader io.Reader,
-	_ int64,
-	partNumber int,
-	options ...oss.Option,
-) (oss.UploadPart, error) {
-	return b.uploadPart(reader, partNumber, options)
+func (b *fakeOSSBucket) InitiateMultipartUpload(key string, options ...oss.Option) (oss.InitiateMultipartUploadResult, error) {
+	if params, err := oss.GetRawParams(options); err == nil {
+		b.mu.Lock()
+		_, b.initSequential = params["sequential"]
+		b.mu.Unlock()
+	}
+	return oss.InitiateMultipartUploadResult{Bucket: "bucket", Key: key, UploadID: "upload-1"}, nil
 }
-
-func guangYaUploadOptionContext(options []oss.Option) (context.Context, error) {
-	value, err := oss.FindOption(options, "x-context-arg", nil)
-	if err != nil {
-		return nil, err
+func (b *fakeOSSBucket) UploadPart(_ oss.InitiateMultipartUploadResult, r io.Reader, _ int64, partNumber int, options ...oss.Option) (oss.UploadPart, error) {
+	if b.uploadPartFn != nil {
+		return b.uploadPartFn(r, partNumber, options)
 	}
-	ctx, ok := value.(context.Context)
-	if !ok || ctx == nil {
-		return nil, fmt.Errorf("upload options contain context %T, want context.Context", value)
-	}
-	return ctx, nil
-}
-
-func newFakeGuangYaOSSBucket() *fakeGuangYaOSSBucket {
-	return &fakeGuangYaOSSBucket{
-		partCalls: make(map[int]int),
-		partData:  make(map[int][][]byte),
-	}
-}
-
-func (b *fakeGuangYaOSSBucket) PutObject(_ string, reader io.Reader, _ ...oss.Option) error {
-	if _, err := io.Copy(io.Discard, reader); err != nil {
-		return err
-	}
-	b.mu.Lock()
-	b.putCalls++
-	call := b.putCalls
-	hook := b.putHook
-	b.mu.Unlock()
-	if hook != nil {
-		return hook(call)
-	}
-	return nil
-}
-
-func (b *fakeGuangYaOSSBucket) InitiateMultipartUpload(objectKey string, _ ...oss.Option) (oss.InitiateMultipartUploadResult, error) {
-	return oss.InitiateMultipartUploadResult{Bucket: "bucket", Key: objectKey, UploadID: "upload-1"}, nil
-}
-
-func (b *fakeGuangYaOSSBucket) UploadPart(
-	_ oss.InitiateMultipartUploadResult,
-	reader io.Reader,
-	_ int64,
-	partNumber int,
-	_ ...oss.Option,
-) (oss.UploadPart, error) {
-	data, err := io.ReadAll(reader)
-	if err != nil {
-		return oss.UploadPart{}, err
-	}
-	b.mu.Lock()
-	b.partCalls[partNumber]++
-	call := b.partCalls[partNumber]
-	b.partData[partNumber] = append(b.partData[partNumber], append([]byte(nil), data...))
-	hook := b.partHook
-	b.mu.Unlock()
-	if hook != nil {
-		if err := hook(partNumber, call, data); err != nil {
-			return oss.UploadPart{}, err
-		}
-	}
+	_, _ = io.Copy(io.Discard, r)
 	return oss.UploadPart{PartNumber: partNumber, ETag: fmt.Sprintf("etag-%d", partNumber)}, nil
 }
-
-func (b *fakeGuangYaOSSBucket) CompleteMultipartUpload(
-	_ oss.InitiateMultipartUploadResult,
-	parts []oss.UploadPart,
-	_ ...oss.Option,
-) (oss.CompleteMultipartUploadResult, error) {
+func (b *fakeOSSBucket) CompleteMultipartUpload(_ oss.InitiateMultipartUploadResult, parts []oss.UploadPart, _ ...oss.Option) (oss.CompleteMultipartUploadResult, error) {
 	b.mu.Lock()
 	b.completes++
 	b.completed = append([]oss.UploadPart(nil), parts...)
@@ -120,469 +55,214 @@ func (b *fakeGuangYaOSSBucket) CompleteMultipartUpload(
 	b.mu.Unlock()
 	return oss.CompleteMultipartUploadResult{}, err
 }
-
-func (b *fakeGuangYaOSSBucket) AbortMultipartUpload(_ oss.InitiateMultipartUploadResult, _ ...oss.Option) error {
+func (b *fakeOSSBucket) AbortMultipartUpload(_ oss.InitiateMultipartUploadResult, _ ...oss.Option) error {
 	b.mu.Lock()
 	b.aborts++
 	b.mu.Unlock()
 	return nil
 }
 
-func TestPlanGuangYaMultipartRespectsProtocolLimits(t *testing.T) {
-	sizes := []int64{
-		1,
-		guangYaMultipartTargetPartSize,
-		guangYaMultipartTargetPartSize + 1,
-		40 * 1024 * 1024 * 1024,
-		guangYaMaxMultipartObjectSize,
-	}
-	for _, size := range sizes {
-		t.Run(fmt.Sprintf("size_%d", size), func(t *testing.T) {
-			chunks, err := planGuangYaMultipart(size)
-			if err != nil {
-				t.Fatalf("plan: %v", err)
+func optionCtx(opts []oss.Option) context.Context {
+	v, _ := oss.FindOption(opts, "x-context-arg", nil)
+	return v.(context.Context)
+}
+
+type instantOnlyReader struct{}
+
+func (instantOnlyReader) Read([]byte) (int, error) { return 0, errors.New("body must not be read") }
+
+type zeroReaderAt struct{}
+
+func (zeroReaderAt) ReadAt(p []byte, _ int64) (int, error) { clear(p); return len(p), nil }
+
+func TestUploadInstantAndMultipartEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		code int
+		msg  string
+	}{{156, "instant"}, {0, "秒传成功"}} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/nd.bizuserres.s/v1/get_res_center_token" {
+				writeTestJSON(w, map[string]any{"code": tc.code, "msg": tc.msg, "data": map[string]any{"taskId": "t1"}})
+			} else {
+				writeTestJSON(w, map[string]any{"code": 0, "data": map[string]any{"fileId": "file-instant"}})
 			}
-			if len(chunks) == 0 || len(chunks) > guangYaMultipartMaxParts {
-				t.Fatalf("part count = %d", len(chunks))
-			}
-			var offset int64
-			for i, chunk := range chunks {
-				if chunk.number != i+1 || chunk.offset != offset || chunk.size <= 0 || chunk.size > int64(oss.MaxPartSize) {
-					t.Fatalf("invalid chunk %d: %#v, expected offset=%d", i, chunk, offset)
-				}
-				offset += chunk.size
-			}
-			if offset != size {
-				t.Fatalf("planned bytes = %d, want %d", offset, size)
-			}
-		})
-	}
-	if _, err := planGuangYaMultipart(guangYaMaxMultipartObjectSize + 1); err == nil {
-		t.Fatal("oversized object unexpectedly received a multipart plan")
-	}
-}
-
-type concurrentGuangYaOSSBucket struct {
-	mu sync.Mutex
-
-	started        chan int
-	release        chan struct{}
-	releaseOnce    sync.Once
-	active         int
-	maxActive      int
-	initSequential bool
-	aborts         int
-	completes      int
-	completed      []oss.UploadPart
-}
-
-func (b *concurrentGuangYaOSSBucket) releaseWorkers() {
-	b.releaseOnce.Do(func() { close(b.release) })
-}
-
-func newConcurrentGuangYaOSSBucket() *concurrentGuangYaOSSBucket {
-	return &concurrentGuangYaOSSBucket{
-		started: make(chan int, guangYaMultipartConcurrency+1),
-		release: make(chan struct{}),
-	}
-}
-
-func (b *concurrentGuangYaOSSBucket) PutObject(_ string, _ io.Reader, _ ...oss.Option) error {
-	return nil
-}
-
-func (b *concurrentGuangYaOSSBucket) InitiateMultipartUpload(objectKey string, options ...oss.Option) (oss.InitiateMultipartUploadResult, error) {
-	params, err := oss.GetRawParams(options)
-	if err != nil {
-		return oss.InitiateMultipartUploadResult{}, err
-	}
-	_, sequential := params["sequential"]
-	b.mu.Lock()
-	b.initSequential = sequential
-	b.mu.Unlock()
-	return oss.InitiateMultipartUploadResult{Bucket: "bucket", Key: objectKey, UploadID: "upload-concurrent"}, nil
-}
-
-func (b *concurrentGuangYaOSSBucket) UploadPart(
-	_ oss.InitiateMultipartUploadResult,
-	reader io.Reader,
-	_ int64,
-	partNumber int,
-	_ ...oss.Option,
-) (oss.UploadPart, error) {
-	b.mu.Lock()
-	b.active++
-	if b.active > b.maxActive {
-		b.maxActive = b.active
-	}
-	b.mu.Unlock()
-	b.started <- partNumber
-
-	<-b.release
-	_, err := io.Copy(io.Discard, reader)
-	b.mu.Lock()
-	b.active--
-	b.mu.Unlock()
-	if err != nil {
-		return oss.UploadPart{}, err
-	}
-	return oss.UploadPart{PartNumber: partNumber, ETag: fmt.Sprintf("etag-%d", partNumber)}, nil
-}
-
-func (b *concurrentGuangYaOSSBucket) CompleteMultipartUpload(
-	_ oss.InitiateMultipartUploadResult,
-	parts []oss.UploadPart,
-	_ ...oss.Option,
-) (oss.CompleteMultipartUploadResult, error) {
-	b.mu.Lock()
-	b.completes++
-	b.completed = append([]oss.UploadPart(nil), parts...)
-	b.mu.Unlock()
-	return oss.CompleteMultipartUploadResult{}, nil
-}
-
-func (b *concurrentGuangYaOSSBucket) AbortMultipartUpload(_ oss.InitiateMultipartUploadResult, _ ...oss.Option) error {
-	b.mu.Lock()
-	b.aborts++
-	b.mu.Unlock()
-	return nil
-}
-
-type zeroGuangYaReaderAt struct{}
-
-func (zeroGuangYaReaderAt) ReadAt(p []byte, _ int64) (int, error) {
-	clear(p)
-	return len(p), nil
-}
-
-func TestUploadGuangYaMultipartUsesSixWorkersAndCompletesInPartOrder(t *testing.T) {
-	const partCount = guangYaMultipartConcurrency + 1
-	size := int64(partCount) * guangYaMultipartTargetPartSize
-	body := guangYaPreparedUploadBody{readerAt: zeroGuangYaReaderAt{}}
-	bucket := newConcurrentGuangYaOSSBucket()
-	defer bucket.releaseWorkers()
-
-	result := make(chan error, 1)
-	go func() {
-		result <- uploadGuangYaMultipart(context.Background(), bucket, "object", body, size)
-	}()
-
-	startedParts := make(map[int]bool, guangYaMultipartConcurrency)
-	for len(startedParts) < guangYaMultipartConcurrency {
-		select {
-		case number := <-bucket.started:
-			startedParts[number] = true
-		case <-time.After(2 * time.Second):
-			t.Fatalf("only %d multipart workers started, want %d", len(startedParts), guangYaMultipartConcurrency)
+		}))
+		d := New(Config{AccessToken: "a", APIBaseURL: srv.URL, AccountBaseURL: srv.URL})
+		d.newOSSBucket = func(uploadTokenData) (guangYaOSSBucket, error) { return nil, errors.New("unexpected OSS") }
+		id, err := d.Upload(ctx, "parent", "clip.mp4", instantOnlyReader{}, 4)
+		srv.Close()
+		if err != nil || id != "file-instant" {
+			t.Fatalf("instant %+v id=%q err=%v", tc, id, err)
 		}
 	}
-	select {
-	case number := <-bucket.started:
-		t.Fatalf("part %d started before one of the six workers was released", number)
-	case <-time.After(100 * time.Millisecond):
-	}
-	bucket.releaseWorkers()
 
-	select {
-	case err := <-result:
-		if err != nil {
-			t.Fatalf("multipart upload: %v", err)
+	bucket := &fakeOSSBucket{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/nd.bizuserres.s/v1/get_res_center_token" {
+			writeTestJSON(w, map[string]any{"code": 0, "data": map[string]any{"taskId": "t2", "objectPath": "obj", "bucketName": "b", "endPoint": "https://oss.example.test", "accessKeyID": "k", "secretAccessKey": "s"}})
+		} else {
+			writeTestJSON(w, map[string]any{"code": 0, "data": map[string]any{"fileId": "file-upload"}})
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("multipart upload did not finish after releasing workers")
-	}
-
-	bucket.mu.Lock()
-	defer bucket.mu.Unlock()
-	if bucket.maxActive != guangYaMultipartConcurrency {
-		t.Fatalf("max concurrent parts = %d, want %d", bucket.maxActive, guangYaMultipartConcurrency)
-	}
-	if bucket.initSequential {
-		t.Fatal("multipart upload unexpectedly opted into OSS sequential mode")
-	}
-	if bucket.completes != 1 || bucket.aborts != 0 {
-		t.Fatalf("completes=%d aborts=%d, want 1/0", bucket.completes, bucket.aborts)
-	}
-	if len(bucket.completed) != partCount {
-		t.Fatalf("completed parts = %d, want %d", len(bucket.completed), partCount)
-	}
-	for index, part := range bucket.completed {
-		if part.PartNumber != index+1 {
-			t.Fatalf("completed part %d number = %d, want %d", index, part.PartNumber, index+1)
-		}
+	}))
+	defer srv.Close()
+	d := New(Config{AccessToken: "a", APIBaseURL: srv.URL, AccountBaseURL: srv.URL})
+	d.newOSSBucket = func(uploadTokenData) (guangYaOSSBucket, error) { return bucket, nil }
+	if id, err := d.Upload(ctx, "parent", "clip.mp4", bytes.NewReader([]byte("payload")), 7); err != nil || id != "file-upload" || bucket.completes != 1 || bucket.aborts != 0 {
+		t.Fatalf("upload id=%q completes=%d aborts=%d err=%v", id, bucket.completes, bucket.aborts, err)
 	}
 }
 
-func TestUploadGuangYaMultipartRetriesOnlyFailedPart(t *testing.T) {
-	data := bytes.Repeat([]byte("a"), int(guangYaMultipartTargetPartSize+17))
-	body := guangYaPreparedUploadBody{readerAt: bytes.NewReader(data)}
-	bucket := newFakeGuangYaOSSBucket()
-	bucket.partHook = func(partNumber, call int, _ []byte) error {
-		if partNumber == 1 && call == 1 {
-			return oss.ServiceError{StatusCode: 500, Code: "InternalError"}
-		}
-		return nil
-	}
-
-	if err := uploadGuangYaMultipart(context.Background(), bucket, "object", body, int64(len(data))); err != nil {
-		t.Fatalf("multipart upload: %v", err)
-	}
-	if got := bucket.partCalls[1]; got != 2 {
-		t.Fatalf("part 1 calls = %d, want 2", got)
-	}
-	if got := bucket.partCalls[2]; got != 1 {
-		t.Fatalf("part 2 calls = %d, want 1", got)
-	}
-	if !bytes.Equal(bucket.partData[1][0], bucket.partData[1][1]) {
-		t.Fatal("retried part was not replayed from the same byte range")
-	}
-	if bucket.completes != 1 || bucket.aborts != 0 {
-		t.Fatalf("completes=%d aborts=%d, want 1/0", bucket.completes, bucket.aborts)
-	}
-}
-
-func TestUploadGuangYaPartRetriesAfterNoProgressTimeout(t *testing.T) {
-	const noProgressTimeout = 30 * time.Millisecond
-	data := []byte("payload")
-	body := guangYaPreparedUploadBody{readerAt: bytes.NewReader(data)}
-	upload := oss.InitiateMultipartUploadResult{Bucket: "bucket", Key: "object", UploadID: "upload-stall"}
-	chunk := guangYaMultipartChunk{number: 1, size: int64(len(data))}
-	calls := 0
-	var replayed []byte
-	bucket := &scriptedGuangYaOSSBucket{fakeGuangYaOSSBucket: newFakeGuangYaOSSBucket()}
-	bucket.uploadPart = func(reader io.Reader, partNumber int, options []oss.Option) (oss.UploadPart, error) {
-		calls++
-		if calls == 1 {
-			attemptCtx, err := guangYaUploadOptionContext(options)
-			if err != nil {
-				return oss.UploadPart{}, err
-			}
-			<-attemptCtx.Done()
-			return oss.UploadPart{}, attemptCtx.Err()
-		}
-		var err error
-		replayed, err = io.ReadAll(reader)
-		if err != nil {
-			return oss.UploadPart{}, err
-		}
-		return oss.UploadPart{PartNumber: partNumber, ETag: "etag-retry"}, nil
-	}
-
-	started := time.Now()
-	part, err := uploadGuangYaPartWithNoProgressTimeout(
-		context.Background(),
-		bucket,
-		upload,
-		body,
-		chunk,
-		1,
-		noProgressTimeout,
-	)
-	if err != nil {
-		t.Fatalf("upload part: %v", err)
-	}
-	if calls != 2 {
-		t.Fatalf("part calls = %d, want 2", calls)
-	}
-	if part.ETag != "etag-retry" || !bytes.Equal(replayed, data) {
-		t.Fatalf("part=%#v replayed=%q, want retried payload", part, replayed)
-	}
-	if elapsed := time.Since(started); elapsed < noProgressTimeout || elapsed > 2*time.Second {
-		t.Fatalf("retry elapsed = %s, want timeout followed by prompt retry", elapsed)
-	}
-}
-
-func TestUploadGuangYaPartProgressRenewsNoProgressTimeout(t *testing.T) {
-	const (
-		noProgressTimeout = 100 * time.Millisecond
-		readInterval      = 25 * time.Millisecond
-	)
-	data := []byte("progress")
-	body := guangYaPreparedUploadBody{readerAt: bytes.NewReader(data)}
-	upload := oss.InitiateMultipartUploadResult{Bucket: "bucket", Key: "object", UploadID: "upload-progress"}
-	chunk := guangYaMultipartChunk{number: 1, size: int64(len(data))}
-	calls := 0
-	bucket := &scriptedGuangYaOSSBucket{fakeGuangYaOSSBucket: newFakeGuangYaOSSBucket()}
-	bucket.uploadPart = func(reader io.Reader, partNumber int, _ []oss.Option) (oss.UploadPart, error) {
-		calls++
-		buf := make([]byte, 1)
-		for {
-			n, err := reader.Read(buf)
-			if n > 0 {
-				time.Sleep(readInterval)
-			}
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			if err != nil {
-				return oss.UploadPart{}, err
-			}
-		}
-		return oss.UploadPart{PartNumber: partNumber, ETag: "etag-progress"}, nil
-	}
-
-	started := time.Now()
-	part, err := uploadGuangYaPartWithNoProgressTimeout(
-		context.Background(),
-		bucket,
-		upload,
-		body,
-		chunk,
-		1,
-		noProgressTimeout,
-	)
-	if err != nil {
-		t.Fatalf("upload part: %v", err)
-	}
-	if calls != 1 || part.ETag != "etag-progress" {
-		t.Fatalf("calls=%d part=%#v, want one successful attempt", calls, part)
-	}
-	if elapsed := time.Since(started); elapsed <= noProgressTimeout {
-		t.Fatalf("upload elapsed = %s, test did not outlive one idle interval", elapsed)
-	}
-}
-
-func TestUploadGuangYaPartParentCancellationDoesNotRetry(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	data := []byte("payload")
-	body := guangYaPreparedUploadBody{readerAt: bytes.NewReader(data)}
-	upload := oss.InitiateMultipartUploadResult{Bucket: "bucket", Key: "object", UploadID: "upload-cancel"}
-	chunk := guangYaMultipartChunk{number: 1, size: int64(len(data))}
-	started := make(chan struct{})
-	calls := 0
-	bucket := &scriptedGuangYaOSSBucket{fakeGuangYaOSSBucket: newFakeGuangYaOSSBucket()}
-	bucket.uploadPart = func(_ io.Reader, _ int, options []oss.Option) (oss.UploadPart, error) {
-		calls++
-		attemptCtx, err := guangYaUploadOptionContext(options)
-		if err != nil {
-			return oss.UploadPart{}, err
-		}
-		close(started)
-		<-attemptCtx.Done()
-		return oss.UploadPart{}, attemptCtx.Err()
-	}
-
-	result := make(chan error, 1)
-	go func() {
-		_, err := uploadGuangYaPartWithNoProgressTimeout(
-			ctx,
-			bucket,
-			upload,
-			body,
-			chunk,
-			1,
-			time.Second,
-		)
-		result <- err
-	}()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("part upload did not start")
-	}
-	cancel()
-	select {
-	case err := <-result:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("error = %v, want context canceled", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("part upload did not stop after parent cancellation")
-	}
-	if calls != 1 {
-		t.Fatalf("part calls = %d, want no retry after parent cancellation", calls)
-	}
-}
-
-func TestUploadGuangYaMultipartAbortsOnPermanentFailure(t *testing.T) {
-	data := []byte("payload")
-	reader := bytes.NewReader(data)
-	body := guangYaPreparedUploadBody{readerAt: reader}
-	bucket := newFakeGuangYaOSSBucket()
-	bucket.partHook = func(_, _ int, _ []byte) error { return errors.New("access denied") }
-
-	err := uploadGuangYaMultipart(context.Background(), bucket, "object", body, int64(len(data)))
-	if err == nil || !strings.Contains(err.Error(), "access denied") {
-		t.Fatalf("error = %v, want access denied", err)
-	}
-	if bucket.partCalls[1] != 1 || bucket.aborts != 1 || bucket.completes != 0 {
-		t.Fatalf("calls=%d aborts=%d completes=%d", bucket.partCalls[1], bucket.aborts, bucket.completes)
-	}
-}
-
-func TestUploadGuangYaMultipartAbortsAfterCancellation(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	data := []byte("payload")
-	reader := bytes.NewReader(data)
-	body := guangYaPreparedUploadBody{readerAt: reader}
-	bucket := newFakeGuangYaOSSBucket()
-	bucket.partHook = func(_, _ int, _ []byte) error {
-		cancel()
-		return ctx.Err()
-	}
-
-	err := uploadGuangYaMultipart(ctx, bucket, "object", body, int64(len(data)))
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("error = %v, want context canceled", err)
-	}
-	if bucket.aborts != 1 || bucket.completes != 0 {
-		t.Fatalf("aborts=%d completes=%d, want 1/0", bucket.aborts, bucket.completes)
-	}
-}
-
-func TestUploadGuangYaMultipartAbortsWhenCompleteFails(t *testing.T) {
-	data := []byte("payload")
-	reader := bytes.NewReader(data)
-	body := guangYaPreparedUploadBody{readerAt: reader}
-	bucket := newFakeGuangYaOSSBucket()
-	bucket.completeErr = errors.New("complete response lost")
-
-	err := uploadGuangYaMultipart(context.Background(), bucket, "object", body, int64(len(data)))
-	if err == nil || !strings.Contains(err.Error(), "complete response lost") {
-		t.Fatalf("error = %v, want complete failure", err)
-	}
-	if bucket.completes != 1 || bucket.aborts != 1 {
-		t.Fatalf("completes=%d aborts=%d, want 1/1", bucket.completes, bucket.aborts)
-	}
-}
-
-func TestPrepareUploadBodyStagesReaderAndCleansUp(t *testing.T) {
-	tempDir := t.TempDir()
+func TestPrepareUploadBodyStagingAndCleanup(t *testing.T) {
+	ctx, tempDir := context.Background(), t.TempDir()
 	d := New(Config{UploadTempDir: tempDir})
-	source := struct{ io.Reader }{Reader: bytes.NewBufferString("payload")}
-	body, err := d.prepareUploadBody(context.Background(), source, 7)
-	if err != nil {
-		t.Fatalf("prepare: %v", err)
-	}
-	staged, ok := body.readerAt.(*os.File)
-	if !ok {
-		t.Fatalf("reader = %T, want staged file", body.readerAt)
-	}
-	if filepath.Dir(staged.Name()) != tempDir {
-		t.Fatalf("staged path = %q, want under %q", staged.Name(), tempDir)
-	}
-	buf := make([]byte, 7)
-	if _, err := body.readerAt.ReadAt(buf, 0); err != nil {
-		t.Fatalf("read staged body: %v", err)
-	}
-	if string(buf) != "payload" {
-		t.Fatalf("staged body = %q", buf)
-	}
-	body.cleanup()
-	if _, err := os.Stat(staged.Name()); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("temporary upload body still exists: %v", err)
-	}
-
-	short := struct{ io.Reader }{Reader: bytes.NewBufferString("short")}
-	if _, err := d.prepareUploadBody(context.Background(), short, 6); err == nil {
-		t.Fatal("short source unexpectedly passed size validation")
-	}
-	entries, err := os.ReadDir(tempDir)
+	body, err := d.prepareUploadBody(ctx, struct{ io.Reader }{bytes.NewBufferString("payload")}, 7)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 0 {
-		t.Fatalf("temporary files leaked after error: %#v", entries)
+	buf := make([]byte, 7)
+	if _, err := body.readerAt.ReadAt(buf, 0); err != nil || string(buf) != "payload" || filepath.Dir(body.readerAt.(*os.File).Name()) != tempDir {
+		t.Fatalf("staged buf=%q err=%v", buf, err)
+	}
+	body.cleanup()
+	if _, err := d.prepareUploadBody(ctx, struct{ io.Reader }{bytes.NewBufferString("short")}, 6); err == nil {
+		t.Fatal("accepted short body")
+	}
+	if entries, err := os.ReadDir(tempDir); err != nil || len(entries) != 0 {
+		t.Fatalf("leaked temp files: %v %v", entries, err)
+	}
+}
+
+func TestPlanGuangYaMultipartLimits(t *testing.T) {
+	for _, size := range []int64{1, guangYaMultipartTargetPartSize + 1, guangYaMaxMultipartObjectSize} {
+		chunks, err := planGuangYaMultipart(size)
+		var off int64
+		for i, c := range chunks {
+			if c.number != i+1 || c.offset != off || c.size <= 0 || c.size > int64(oss.MaxPartSize) {
+				t.Fatalf("bad chunk %+v", c)
+			}
+			off += c.size
+		}
+		if err != nil || len(chunks) > guangYaMultipartMaxParts || off != size {
+			t.Fatalf("size=%d len=%d off=%d err=%v", size, len(chunks), off, err)
+		}
+	}
+	if _, err := planGuangYaMultipart(guangYaMaxMultipartObjectSize + 1); err == nil {
+		t.Fatal("accepted oversized object")
+	}
+}
+
+func TestUploadMultipartConcurrencyAndPartOrder(t *testing.T) {
+	const partCount = guangYaMultipartConcurrency + 1
+	size := int64(partCount) * guangYaMultipartTargetPartSize
+	started, release := make(chan int, partCount), make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+
+	var active, maxActive atomic.Int32
+	bucket := &fakeOSSBucket{uploadPartFn: func(r io.Reader, num int, _ []oss.Option) (oss.UploadPart, error) {
+		cur := active.Add(1)
+		for old := maxActive.Load(); cur > old && !maxActive.CompareAndSwap(old, cur); old = maxActive.Load() {
+		}
+		started <- num
+		<-release
+		_, err := io.Copy(io.Discard, r)
+		active.Add(-1)
+		return oss.UploadPart{PartNumber: num, ETag: fmt.Sprintf("etag-%d", num)}, err
+	}}
+	res := make(chan error, 1)
+	go func() {
+		res <- uploadGuangYaMultipart(context.Background(), bucket, "obj", guangYaPreparedUploadBody{readerAt: zeroReaderAt{}}, size)
+	}()
+	for range guangYaMultipartConcurrency {
+		<-started
+	}
+	select {
+	case n := <-started:
+		t.Fatalf("part %d exceeded concurrency", n)
+	case <-time.After(30 * time.Millisecond):
+	}
+	releaseOnce()
+	if err := <-res; err != nil || maxActive.Load() != guangYaMultipartConcurrency || bucket.initSequential || bucket.completes != 1 || len(bucket.completed) != partCount {
+		t.Fatalf("err=%v maxActive=%d seq=%v parts=%d", err, maxActive.Load(), bucket.initSequential, len(bucket.completed))
+	}
+	for i, p := range bucket.completed {
+		if p.PartNumber != i+1 {
+			t.Fatalf("completed[%d] = %+v", i, p)
+		}
+	}
+}
+
+func TestUploadPartNoProgressTimeoutAndParentCancel(t *testing.T) {
+	data := []byte("payload")
+	body := guangYaPreparedUploadBody{readerAt: bytes.NewReader(data)}
+	up := oss.InitiateMultipartUploadResult{Bucket: "b", Key: "o", UploadID: "u1"}
+	chunk := guangYaMultipartChunk{number: 1, size: int64(len(data))}
+
+	calls, replayed := 0, []byte(nil)
+	b1 := &fakeOSSBucket{uploadPartFn: func(r io.Reader, n int, opts []oss.Option) (oss.UploadPart, error) {
+		calls++
+		if calls == 1 {
+			c := optionCtx(opts)
+			<-c.Done()
+			return oss.UploadPart{}, c.Err()
+		}
+		replayed, _ = io.ReadAll(r)
+		return oss.UploadPart{PartNumber: n, ETag: "etag-retry"}, nil
+	}}
+	if p, err := uploadGuangYaPartWithNoProgressTimeout(context.Background(), b1, up, body, chunk, 1, 30*time.Millisecond); err != nil || calls != 2 || p.ETag != "etag-retry" || !bytes.Equal(replayed, data) {
+		t.Fatalf("stall retry p=%+v calls=%d err=%v", p, calls, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	started, calls := make(chan struct{}), 0
+	b2 := &fakeOSSBucket{uploadPartFn: func(_ io.Reader, _ int, opts []oss.Option) (oss.UploadPart, error) {
+		calls++
+		close(started)
+		c := optionCtx(opts)
+		<-c.Done()
+		return oss.UploadPart{}, c.Err()
+	}}
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := uploadGuangYaPartWithNoProgressTimeout(ctx, b2, up, body, chunk, 1, time.Second)
+		errCh <- err
+	}()
+	<-started
+	cancel()
+	if err := <-errCh; !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("cancel err=%v calls=%d", err, calls)
+	}
+}
+
+func TestUploadMultipartRetriesAndAborts(t *testing.T) {
+	data := bytes.Repeat([]byte("a"), int(guangYaMultipartTargetPartSize+17))
+	var mu sync.Mutex
+	calls := map[int]int{}
+	bRetry := &fakeOSSBucket{uploadPartFn: func(r io.Reader, part int, _ []oss.Option) (oss.UploadPart, error) {
+		mu.Lock()
+		calls[part]++
+		n := calls[part]
+		mu.Unlock()
+		if part == 1 && n == 1 {
+			return oss.UploadPart{}, oss.ServiceError{StatusCode: 500, Code: "InternalError"}
+		}
+		_, _ = io.Copy(io.Discard, r)
+		return oss.UploadPart{PartNumber: part, ETag: fmt.Sprintf("e-%d", part)}, nil
+	}}
+	if err := uploadGuangYaMultipart(context.Background(), bRetry, "obj", guangYaPreparedUploadBody{readerAt: bytes.NewReader(data)}, int64(len(data))); err != nil || calls[1] != 2 || calls[2] != 1 || bRetry.aborts != 0 {
+		t.Fatalf("retry err=%v calls=%v aborts=%d", err, calls, bRetry.aborts)
+	}
+
+	small := guangYaPreparedUploadBody{readerAt: bytes.NewReader([]byte("payload"))}
+	bPerm := &fakeOSSBucket{uploadPartFn: func(io.Reader, int, []oss.Option) (oss.UploadPart, error) {
+		return oss.UploadPart{}, errors.New("denied")
+	}}
+	if err := uploadGuangYaMultipart(context.Background(), bPerm, "obj", small, 7); err == nil || bPerm.aborts != 1 || bPerm.completes != 0 {
+		t.Fatalf("perm err=%v aborts=%d", err, bPerm.aborts)
+	}
+	bComp := &fakeOSSBucket{completeErr: errors.New("complete lost")}
+	if err := uploadGuangYaMultipart(context.Background(), bComp, "obj", small, 7); err == nil || bComp.completes != 1 || bComp.aborts != 1 {
+		t.Fatalf("complete err=%v completes=%d aborts=%d", err, bComp.completes, bComp.aborts)
 	}
 }

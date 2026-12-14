@@ -1,493 +1,305 @@
 package guangyapan
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/nianzhibai/91/backend/internal/drives"
 )
 
-type instantOnlyReader struct{}
+type accountRT func(*http.Request) (*http.Response, error)
 
-func (instantOnlyReader) Read([]byte) (int, error) {
-	return 0, errors.New("instant upload body must not be read")
-}
-
-func TestDriverRefreshListAndStream(t *testing.T) {
-	var refreshed bool
-	var listedRoot bool
-	updates := map[string]string{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/auth/token":
-			refreshed = true
-			writeTestJSON(w, map[string]any{
-				"access_token":  "new-access",
-				"refresh_token": "new-refresh",
-			})
-		case "/v1/user/me":
-			if got := r.Header.Get("Authorization"); got != "Bearer new-access" {
-				t.Fatalf("auth header = %q, want new access token", got)
-			}
-			writeTestJSON(w, map[string]any{"sub": "user-1"})
-		case "/userres/v1/file/get_file_list":
-			if got := r.Header.Get("Authorization"); got != "Bearer new-access" {
-				t.Fatalf("api auth header = %q, want new access token", got)
-			}
-			var body map[string]any
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Fatalf("decode list body: %v", err)
-			}
-			if body["parentId"] != "" {
-				t.Fatalf("parentId = %#v, want root empty string", body["parentId"])
-			}
-			listedRoot = true
-			writeTestJSON(w, map[string]any{
-				"code": 0,
-				"msg":  "success",
-				"data": map[string]any{
-					"total": 2,
-					"list": []map[string]any{
-						{"fileId": "dir-1", "parentId": "", "fileName": "Movies", "resType": 2},
-						{"fileId": "file-1", "parentId": "", "fileName": "clip.mp4", "fileSize": 123, "gcid": "0123456789abcdef0123456789abcdef01234567", "resType": 1, "utime": 1700000000},
-					},
-				},
-			})
-		case "/nd.bizuserres.s/v1/get_res_download_url":
-			writeTestJSON(w, map[string]any{
-				"code": 0,
-				"msg":  "success",
-				"data": map[string]any{"signedURL": "https://cdn.example.test/clip.mp4"},
-			})
-		default:
-			t.Fatalf("unexpected path %s", r.URL.Path)
-		}
-	}))
-	defer srv.Close()
-
-	d := New(Config{
-		ID:             "gy",
-		RefreshToken:   "old-refresh",
-		AccountBaseURL: srv.URL,
-		APIBaseURL:     srv.URL,
-		OnCredentialsUpdate: func(values map[string]string) {
-			for k, v := range values {
-				updates[k] = v
-			}
-		},
-	})
-	if err := d.Init(context.Background()); err != nil {
-		t.Fatalf("init: %v", err)
-	}
-	if !refreshed {
-		t.Fatal("refresh token endpoint was not called")
-	}
-	if updates["access_token"] != "new-access" || updates["refresh_token"] != "new-refresh" {
-		t.Fatalf("updates = %#v, want refreshed tokens", updates)
-	}
-
-	entries, err := d.List(context.Background(), "")
-	if err != nil {
-		t.Fatalf("list: %v", err)
-	}
-	if !listedRoot || len(entries) != 2 {
-		t.Fatalf("listedRoot=%v entries=%#v", listedRoot, entries)
-	}
-	if !entries[0].IsDir || entries[1].ID != "file-1" || entries[1].Size != 123 || entries[1].Hash != "0123456789ABCDEF0123456789ABCDEF01234567" {
-		t.Fatalf("entries = %#v", entries)
-	}
-
-	link, err := d.StreamURL(context.Background(), "file-1")
-	if err != nil {
-		t.Fatalf("stream url: %v", err)
-	}
-	if link.URL != "https://cdn.example.test/clip.mp4" {
-		t.Fatalf("stream url = %q", link.URL)
-	}
-}
-
-func TestDriverResolvesRootPath(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/user/me":
-			writeTestJSON(w, map[string]any{"sub": "user-1"})
-		case "/userres/v1/file/get_file_list":
-			var body map[string]any
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Fatalf("decode list body: %v", err)
-			}
-			parent, _ := body["parentId"].(string)
-			switch parent {
-			case "":
-				writeTestJSON(w, listTestResponse([]map[string]any{
-					{"fileId": "folder-a", "parentId": "", "fileName": "影视", "resType": 2},
-				}))
-			case "folder-a":
-				writeTestJSON(w, listTestResponse([]map[string]any{
-					{"fileId": "folder-b", "parentId": "folder-a", "fileName": "电影", "resType": 2},
-				}))
-			case "folder-b":
-				writeTestJSON(w, listTestResponse([]map[string]any{
-					{"fileId": "file-1", "parentId": "folder-b", "fileName": "movie.mp4", "fileSize": 456, "resType": 1},
-				}))
-			default:
-				t.Fatalf("unexpected parent %q", parent)
-			}
-		default:
-			t.Fatalf("unexpected path %s", r.URL.Path)
-		}
-	}))
-	defer srv.Close()
-
-	d := New(Config{
-		ID:             "gy",
-		RootID:         "configured-root",
-		RootPath:       "影视/电影",
-		AccessToken:    "access",
-		AccountBaseURL: srv.URL,
-		APIBaseURL:     srv.URL,
-	})
-	if err := d.Init(context.Background()); err != nil {
-		t.Fatalf("init: %v", err)
-	}
-	if d.RootID() != "folder-b" {
-		t.Fatalf("root id = %q, want folder-b", d.RootID())
-	}
-	entries, err := d.List(context.Background(), "")
-	if err != nil {
-		t.Fatalf("list resolved root: %v", err)
-	}
-	if len(entries) != 1 || entries[0].ID != "file-1" {
-		t.Fatalf("entries = %#v", entries)
-	}
-}
-
-func TestDriverSendSMSCodeUpdatesVerificationState(t *testing.T) {
-	updates := map[string]string{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/shield/captcha/init":
-			writeTestJSON(w, map[string]any{"captcha_token": "captcha-1"})
-		case "/v1/auth/verification":
-			writeTestJSON(w, map[string]any{"verification_id": "verify-1"})
-		default:
-			t.Fatalf("unexpected path %s", r.URL.Path)
-		}
-	}))
-	defer srv.Close()
-
-	d := New(Config{
-		ID:             "gy",
-		PhoneNumber:    "13800000000",
-		SendCode:       true,
-		AccountBaseURL: srv.URL,
-		APIBaseURL:     srv.URL,
-		OnCredentialsUpdate: func(values map[string]string) {
-			for k, v := range values {
-				updates[k] = v
-			}
-		},
-	})
-	err := d.Init(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "验证码已发送") {
-		t.Fatalf("init err = %v, want verification prompt", err)
-	}
-	if updates["captcha_token"] != "captcha-1" || updates["verification_id"] != "verify-1" || updates["send_code"] != "false" {
-		t.Fatalf("updates = %#v, want sms state saved", updates)
-	}
-	if updates["device_id"] == "" {
-		t.Fatalf("updates = %#v, want generated device id saved", updates)
-	}
-}
-
-func TestListHTTP429ReturnsRateLimitError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/userres/v1/file/get_file_list" {
-			t.Fatalf("unexpected path %s", r.URL.Path)
-		}
-		w.Header().Set("Retry-After", "120")
-		w.WriteHeader(http.StatusTooManyRequests)
-		writeTestJSON(w, map[string]any{"code": 429, "msg": "操作频繁，请稍后重试"})
-	}))
-	defer srv.Close()
-
-	d := New(Config{
-		ID:             "gy",
-		AccessToken:    "access",
-		AccountBaseURL: srv.URL,
-		APIBaseURL:     srv.URL,
-	})
-	_, err := d.List(context.Background(), "")
-	if err == nil {
-		t.Fatal("list succeeded, want rate limit error")
-	}
-	var rateLimit *drives.RateLimitError
-	if !errors.As(err, &rateLimit) {
-		t.Fatalf("error = %T %[1]v, want RateLimitError", err)
-	}
-	if rateLimit.RetryAfter != 2*time.Minute {
-		t.Fatalf("retry after = %s, want 2m", rateLimit.RetryAfter)
-	}
-}
-
-func TestListCode429ReturnsRateLimitError(t *testing.T) {
-	var calls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/userres/v1/file/get_file_list" {
-			t.Fatalf("unexpected path %s", r.URL.Path)
-		}
-		calls.Add(1)
-		writeTestJSON(w, map[string]any{"code": 429, "msg": "操作频繁，请稍后再试"})
-	}))
-	defer srv.Close()
-
-	d := New(Config{
-		ID:             "gy",
-		AccessToken:    "access",
-		AccountBaseURL: srv.URL,
-		APIBaseURL:     srv.URL,
-	})
-	_, err := d.List(context.Background(), "")
-	if err == nil {
-		t.Fatal("list succeeded, want rate limit error")
-	}
-	var rateLimit *drives.RateLimitError
-	if !errors.As(err, &rateLimit) {
-		t.Fatalf("error = %T %[1]v, want RateLimitError", err)
-	}
-	if rateLimit.RetryAfter < 9*time.Minute {
-		t.Fatalf("retry after = %s, want default provider cooldown", rateLimit.RetryAfter)
-	}
-	if _, err := d.List(context.Background(), ""); err == nil {
-		t.Fatal("follow-up list succeeded during provider cooldown")
-	}
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("upstream calls = %d, want 1 while cooldown is active", got)
-	}
-}
-
-func TestListInvalidToken403DoesNotReturnRateLimitError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/userres/v1/file/get_file_list" {
-			t.Fatalf("unexpected path %s", r.URL.Path)
-		}
-		w.WriteHeader(http.StatusForbidden)
-		writeTestJSON(w, map[string]any{"code": 401, "msg": "invalid access token"})
-	}))
-	defer srv.Close()
-
-	d := New(Config{
-		ID:             "gy",
-		AccessToken:    "access",
-		AccountBaseURL: srv.URL,
-		APIBaseURL:     srv.URL,
-	})
-	_, err := d.List(context.Background(), "")
-	if err == nil {
-		t.Fatal("list succeeded, want auth error")
-	}
-	var rateLimit *drives.RateLimitError
-	if errors.As(err, &rateLimit) {
-		t.Fatalf("error = %T %[1]v, want non-rate-limit error", err)
-	}
-}
-
-func TestUploadAcceptsInstantUploadResponses(t *testing.T) {
-	tests := []struct {
-		name string
-		code int
-		msg  string
-	}{
-		{name: "numeric code", code: 156, msg: "provider-specific instant result"},
-		{name: "instant message", code: 0, msg: "秒传成功"},
-		{name: "english message", code: 0, msg: "Upload already completed"},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var tokenCalls atomic.Int32
-			var taskCalls atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case "/nd.bizuserres.s/v1/get_res_center_token":
-					tokenCalls.Add(1)
-					writeTestJSON(w, map[string]any{
-						"code": tc.code,
-						"msg":  tc.msg,
-						"data": map[string]any{"taskId": "task-instant"},
-					})
-				case "/nd.bizuserres.s/v1/file/get_info_by_task_id":
-					taskCalls.Add(1)
-					writeTestJSON(w, map[string]any{
-						"code": 0,
-						"msg":  "success",
-						"data": map[string]any{"fileId": "file-instant"},
-					})
-				default:
-					http.NotFound(w, r)
-				}
-			}))
-			defer srv.Close()
-
-			d := New(Config{AccessToken: "access", APIBaseURL: srv.URL, AccountBaseURL: srv.URL})
-			d.newOSSBucket = func(uploadTokenData) (guangYaOSSBucket, error) {
-				t.Fatal("instant upload must not create an OSS bucket")
-				return nil, errors.New("unexpected OSS bucket")
-			}
-			fileID, err := d.Upload(context.Background(), "parent", "clip.mp4", instantOnlyReader{}, 4)
-			if err != nil {
-				t.Fatalf("upload: %v", err)
-			}
-			if fileID != "file-instant" || tokenCalls.Load() != 1 || taskCalls.Load() != 1 {
-				t.Fatalf("fileID=%q tokenCalls=%d taskCalls=%d", fileID, tokenCalls.Load(), taskCalls.Load())
-			}
-			entry, err := d.Stat(context.Background(), fileID)
-			if err != nil || entry.Name != "clip.mp4" || entry.ParentID != "parent" {
-				t.Fatalf("cached entry=%#v err=%v", entry, err)
-			}
-		})
-	}
-}
-
-func TestUploadRunsReliableMultipartSession(t *testing.T) {
-	bucket := newFakeGuangYaOSSBucket()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/nd.bizuserres.s/v1/get_res_center_token":
-			writeTestJSON(w, map[string]any{
-				"code": 0,
-				"msg":  "success",
-				"data": map[string]any{
-					"taskId":          "task-upload",
-					"objectPath":      "objects/clip",
-					"bucketName":      "bucket",
-					"endPoint":        "https://oss.example.test",
-					"accessKeyID":     "key",
-					"secretAccessKey": "secret",
-				},
-			})
-		case "/nd.bizuserres.s/v1/file/get_info_by_task_id":
-			writeTestJSON(w, map[string]any{
-				"code": 0,
-				"msg":  "success",
-				"data": map[string]any{"fileId": "file-upload"},
-			})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-
-	d := New(Config{AccessToken: "access", APIBaseURL: srv.URL, AccountBaseURL: srv.URL})
-	d.newOSSBucket = func(uploadTokenData) (guangYaOSSBucket, error) { return bucket, nil }
-	fileID, err := d.Upload(context.Background(), "parent", "clip.mp4", bytes.NewReader([]byte("payload")), 7)
-	if err != nil {
-		t.Fatalf("upload: %v", err)
-	}
-	if fileID != "file-upload" || bucket.completes != 1 || bucket.aborts != 0 || bucket.partCalls[1] != 1 {
-		t.Fatalf("fileID=%q completes=%d aborts=%d partCalls=%v", fileID, bucket.completes, bucket.aborts, bucket.partCalls)
-	}
-}
-
-func TestConcurrentUnauthorizedRequestsRefreshOnce(t *testing.T) {
-	var oldRequests atomic.Int32
-	var refreshCalls atomic.Int32
-	releaseOld := make(chan struct{})
-	var releaseOnce sync.Once
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/auth/token":
-			refreshCalls.Add(1)
-			// Some providers rotate refresh credentials while returning the same
-			// access-token value. The generation guard must still deduplicate.
-			writeTestJSON(w, map[string]any{"access_token": "old-access", "refresh_token": "new-refresh"})
-		case "/userres/v1/file/get_file_list", "/nd.bizuserres.s/v1/get_res_download_url":
-			if r.Header.Get("Authorization") == "Bearer old-access" && refreshCalls.Load() == 0 {
-				if oldRequests.Add(1) == 2 {
-					releaseOnce.Do(func() { close(releaseOld) })
-				}
-				select {
-				case <-releaseOld:
-				case <-time.After(2 * time.Second):
-				}
-				w.WriteHeader(http.StatusUnauthorized)
-				writeTestJSON(w, map[string]any{"code": 401, "msg": "expired"})
-				return
-			}
-			if r.Header.Get("Authorization") != "Bearer old-access" {
-				w.WriteHeader(http.StatusUnauthorized)
-				writeTestJSON(w, map[string]any{"code": 401, "msg": "wrong token"})
-				return
-			}
-			if r.URL.Path == "/userres/v1/file/get_file_list" {
-				writeTestJSON(w, listTestResponse(nil))
-			} else {
-				writeTestJSON(w, map[string]any{
-					"code": 0,
-					"msg":  "success",
-					"data": map[string]any{"signedURL": "https://cdn.example.test/video.mp4"},
-				})
-			}
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-
-	d := New(Config{
-		AccessToken:    "old-access",
-		RefreshToken:   "old-refresh",
-		AccountBaseURL: srv.URL,
-		APIBaseURL:     srv.URL,
-	})
-	start := make(chan struct{})
-	errs := make(chan error, 2)
-	go func() {
-		<-start
-		_, err := d.List(context.Background(), "")
-		errs <- err
-	}()
-	go func() {
-		<-start
-		_, err := d.StreamURL(context.Background(), "file-1")
-		errs <- err
-	}()
-	close(start)
-	for i := 0; i < 2; i++ {
-		if err := <-errs; err != nil {
-			t.Fatalf("concurrent request: %v", err)
-		}
-	}
-	if got := refreshCalls.Load(); got != 1 {
-		t.Fatalf("refresh calls = %d, want 1", got)
-	}
-	if got := oldRequests.Load(); got != 2 {
-		t.Fatalf("old-token requests = %d, want 2", got)
-	}
-}
+func (f accountRT) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func listTestResponse(items []map[string]any) map[string]any {
-	return map[string]any{
-		"code": 0,
-		"msg":  "success",
-		"data": map[string]any{
-			"total": len(items),
-			"list":  items,
-		},
-	}
+	return map[string]any{"code": 0, "msg": "success", "data": map[string]any{"total": len(items), "list": items}}
 }
 
 func writeTestJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(v); err != nil {
 		panic(err)
+	}
+}
+
+func TestDriverRefreshListRootPathAndStream(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/auth/token":
+			writeTestJSON(w, map[string]any{"access_token": "new-a", "refresh_token": "new-r"})
+		case "/v1/user/me":
+			writeTestJSON(w, map[string]any{"sub": "u1"})
+		case "/userres/v1/file/get_file_list":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			switch body["parentId"] {
+			case "":
+				writeTestJSON(w, listTestResponse([]map[string]any{
+					{"fileId": "dir-1", "fileName": "影视", "resType": 2},
+					{"fileId": "file-1", "fileName": "clip.mp4", "fileSize": 123, "gcid": "0123456789abcdef0123456789abcdef01234567", "resType": 1},
+				}))
+			case "dir-1":
+				writeTestJSON(w, listTestResponse([]map[string]any{{"fileId": "dir-2", "fileName": "电影", "resType": 2}}))
+			default:
+				writeTestJSON(w, listTestResponse([]map[string]any{{"fileId": "file-2", "fileName": "movie.mp4", "resType": 1}}))
+			}
+		case "/nd.bizuserres.s/v1/get_res_download_url":
+			writeTestJSON(w, map[string]any{"code": 0, "data": map[string]any{"signedURL": "https://cdn.example.test/clip.mp4"}})
+		}
+	}))
+	defer srv.Close()
+
+	var updates map[string]string
+	d := New(Config{ID: "gy", RefreshToken: "old-r", AccountBaseURL: srv.URL, APIBaseURL: srv.URL, OnCredentialsUpdate: func(v map[string]string) { updates = v }})
+	if err := d.Init(ctx); err != nil || updates["access_token"] != "new-a" || updates["refresh_token"] != "new-r" {
+		t.Fatalf("Init err=%v updates=%v", err, updates)
+	}
+	if entries, err := d.List(ctx, ""); err != nil || len(entries) != 2 || !entries[0].IsDir || entries[1].Hash != "0123456789ABCDEF0123456789ABCDEF01234567" {
+		t.Fatalf("List = %+v, err=%v", entries, err)
+	}
+	if link, err := d.StreamURL(ctx, "file-1"); err != nil || link.URL != "https://cdn.example.test/clip.mp4" {
+		t.Fatalf("StreamURL = %+v, err=%v", link, err)
+	}
+	dPath := New(Config{ID: "gy", RootPath: "影视/电影", AccessToken: "new-a", AccountBaseURL: srv.URL, APIBaseURL: srv.URL})
+	if err := dPath.Init(ctx); err != nil || dPath.RootID() != "dir-2" {
+		t.Fatalf("RootPath = %q, err=%v", dPath.RootID(), err)
+	}
+}
+
+func TestDriverSendSMSCodePersistsVerificationState(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/shield/captcha/init" {
+			writeTestJSON(w, map[string]any{"captcha_token": "cap-1"})
+		} else {
+			writeTestJSON(w, map[string]any{"verification_id": "ver-1"})
+		}
+	}))
+	defer srv.Close()
+	var updates map[string]string
+	d := New(Config{ID: "gy", PhoneNumber: "13800000000", SendCode: true, AccountBaseURL: srv.URL, APIBaseURL: srv.URL, OnCredentialsUpdate: func(v map[string]string) { updates = v }})
+	if err := d.Init(context.Background()); err == nil || updates["captcha_token"] != "cap-1" || updates["verification_id"] != "ver-1" || updates["send_code"] != "false" || updates["device_id"] == "" {
+		t.Fatalf("SMS init err=%v updates=%v", err, updates)
+	}
+}
+
+func TestConcurrentUnauthorizedRequestsRefreshOnce(t *testing.T) {
+	var oldReqs, refreshes atomic.Int32
+	releaseOld := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(releaseOld) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/auth/token" {
+			refreshes.Add(1)
+			// Identical access_token value exercises the generation guard.
+			writeTestJSON(w, map[string]any{"access_token": "old-a", "refresh_token": "new-r"})
+			return
+		}
+		if r.Header.Get("Authorization") == "Bearer old-a" && refreshes.Load() == 0 {
+			if oldReqs.Add(1) == 2 {
+				releaseOnce()
+			}
+			<-releaseOld
+			w.WriteHeader(http.StatusUnauthorized)
+			writeTestJSON(w, map[string]any{"code": 401})
+			return
+		}
+		if r.URL.Path == "/userres/v1/file/get_file_list" {
+			writeTestJSON(w, listTestResponse(nil))
+		} else {
+			writeTestJSON(w, map[string]any{"code": 0, "data": map[string]any{"signedURL": "https://cdn.example.test/v.mp4"}})
+		}
+	}))
+	defer srv.Close()
+
+	d := New(Config{AccessToken: "old-a", RefreshToken: "old-r", AccountBaseURL: srv.URL, APIBaseURL: srv.URL})
+	errs := make(chan error, 2)
+	go func() { _, err := d.List(context.Background(), ""); errs <- err }()
+	go func() { _, err := d.StreamURL(context.Background(), "f1"); errs <- err }()
+	if e1, e2 := <-errs, <-errs; e1 != nil || e2 != nil || refreshes.Load() != 1 || oldReqs.Load() != 2 {
+		t.Fatalf("errs=%v/%v ref=%d old=%d", e1, e2, refreshes.Load(), oldReqs.Load())
+	}
+}
+
+func TestListRateLimitAndAuthErrors(t *testing.T) {
+	ctx := context.Background()
+	mode := "http429"
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		switch mode {
+		case "http429":
+			w.Header().Set("Retry-After", "120")
+			w.WriteHeader(http.StatusTooManyRequests)
+			writeTestJSON(w, map[string]any{"code": 429})
+		case "code429":
+			writeTestJSON(w, map[string]any{"code": 429})
+		case "auth403":
+			w.WriteHeader(http.StatusForbidden)
+			writeTestJSON(w, map[string]any{"code": 401, "msg": "invalid access token"})
+		}
+	}))
+	defer srv.Close()
+
+	var rl *drives.RateLimitError
+	if _, err := New(Config{AccessToken: "a", AccountBaseURL: srv.URL, APIBaseURL: srv.URL}).List(ctx, ""); !errors.As(err, &rl) || rl.RetryAfter != 2*time.Minute {
+		t.Fatalf("http 429 = %v", err)
+	}
+	mode = "code429"
+	calls.Store(0)
+	d2 := New(Config{AccessToken: "a", AccountBaseURL: srv.URL, APIBaseURL: srv.URL})
+	if _, err := d2.List(ctx, ""); !errors.As(err, &rl) || rl.RetryAfter < 9*time.Minute {
+		t.Fatalf("code 429 = %v", err)
+	}
+	if _, err := d2.List(ctx, ""); err == nil || calls.Load() != 1 {
+		t.Fatalf("cooldown failed: calls=%d err=%v", calls.Load(), err)
+	}
+	mode = "auth403"
+	if _, err := New(Config{AccessToken: "a", AccountBaseURL: srv.URL, APIBaseURL: srv.URL}).List(ctx, ""); err == nil || errors.As(err, &rl) {
+		t.Fatalf("403 auth = %v", err)
+	}
+}
+
+func TestAccountAuthFailureClassificationAndRedaction(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		body      string
+		refresh   bool
+		status    int
+		wantKind  drives.ProviderErrorKind
+		wantCalls int32
+	}{
+		{`{"error":"server_error","error_description":"maintenance"}`, false, 503, drives.ProviderErrorUnavailable, 3},
+		{`<html>bad gateway</html>`, false, 200, drives.ProviderErrorOther, 1},
+		{`{"error":"invalid_grant","error_code":1001,"error_description":"revoked secret-r"}`, true, 400, drives.ProviderErrorAuth, 1},
+		{`{"error":"invalid_client","error_description":"rejected"}`, true, 401, drives.ProviderErrorOther, 1},
+	} {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if tc.refresh && r.URL.Path == "/v1/user/me" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"error":"invalid_token"}`)
+				return
+			}
+			calls.Add(1)
+			w.WriteHeader(tc.status)
+			_, _ = io.WriteString(w, tc.body)
+		}))
+		var saved map[string]string
+		d := New(Config{AccessToken: "old-a", RefreshToken: "secret-r", AccountBaseURL: srv.URL, OnCredentialsUpdate: func(v map[string]string) { saved = v }})
+		d.apiRateInterval, d.authRetryDelay = 0, 0
+		err := d.Init(ctx)
+		srv.Close()
+		var pe *drives.ProviderError
+		if !errors.As(err, &pe) || pe.Kind != tc.wantKind || calls.Load() != tc.wantCalls || saved["refresh_token"] != "secret-r" || strings.Contains(err.Error(), "secret-r") {
+			t.Fatalf("err=%v calls=%d saved=%v", err, calls.Load(), saved)
+		}
+	}
+
+	var rlCalls atomic.Int32
+	rlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		rlCalls.Add(1)
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer rlSrv.Close()
+	dRL := New(Config{RefreshToken: "r", AccountBaseURL: rlSrv.URL})
+	dRL.authRetryDelay = 0
+	if wait, ok := drives.RateLimitRetryAfter(dRL.Init(ctx)); !ok || wait != 2*time.Minute || rlCalls.Load() != 1 {
+		t.Fatalf("account 429 wait=%s ok=%v calls=%d", wait, ok, rlCalls.Load())
+	}
+}
+
+func TestAccountRefreshPersistenceAndTransportRetrySafety(t *testing.T) {
+	ctx := context.Background()
+	// Refresh retries 503 once and persists rotated credentials even if post-refresh validation fails.
+	var refCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/auth/token" {
+			if refCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			writeTestJSON(w, map[string]string{"access_token": "new-a", "refresh_token": "new-r"})
+			return
+		}
+		if r.Header.Get("Authorization") == "Bearer old-a" {
+			w.WriteHeader(http.StatusUnauthorized)
+		} else {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+	var saved map[string]string
+	d := New(Config{AccessToken: "old-a", RefreshToken: "old-r", AccountBaseURL: srv.URL, OnCredentialsUpdate: func(v map[string]string) { saved = v }})
+	d.apiRateInterval, d.authRetryDelay = 0, 0
+	if err := d.Init(ctx); err == nil || refCalls.Load() != 2 || saved["access_token"] != "new-a" || saved["refresh_token"] != "new-r" {
+		t.Fatalf("post-refresh err=%v refCalls=%d saved=%v", err, refCalls.Load(), saved)
+	}
+
+	// GET retries timeout; POST retries dial refused only (never EOF); canceled never retries.
+	for _, tc := range []struct {
+		method    string
+		failure   error
+		wantCalls int
+	}{
+		{http.MethodGet, context.DeadlineExceeded, 2},
+		{http.MethodPost, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}, 2},
+		{http.MethodPost, io.ErrUnexpectedEOF, 1},
+		{http.MethodGet, context.Canceled, 1},
+	} {
+		d2 := New(Config{})
+		d2.apiRateInterval, d2.authRetryDelay = 0, 0
+		calls := 0
+		d2.accountClient.SetTransport(accountRT(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				return nil, tc.failure
+			}
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"sub":"u1"}`)), Request: r}, nil
+		}))
+		var out userMeResp
+		if err := d2.requestAccount(ctx, "test", tc.method, "/v1/test", "", nil, &out); calls != tc.wantCalls || (err == nil) != (tc.wantCalls == 2) {
+			t.Errorf("%s %v -> calls=%d err=%v", tc.method, tc.failure, calls, err)
+		}
+	}
+}
+
+func TestQRClientGenerateAndPoll(t *testing.T) {
+	pollCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/auth/device/code" {
+			writeTestJSON(w, map[string]any{"device_code": "dev-1", "verification_uri_complete": "https://account.guangyapan.com/device?code=abc", "interval": 7, "expires_in": 180})
+			return
+		}
+		pollCalls++
+		if pollCalls == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			writeTestJSON(w, map[string]any{"error": "authorization_pending"})
+			return
+		}
+		writeTestJSON(w, map[string]any{"access_token": "a1", "refresh_token": "r1", "expires_in": 7200})
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	c := NewQRClient(QRConfig{AccountBaseURL: srv.URL, Now: func() time.Time { return time.Unix(1700000000, 0) }})
+	s, err1 := c.Generate(ctx)
+	p1, err2 := c.Poll(ctx, "dev-1")
+	p2, err3 := c.Poll(ctx, "dev-1")
+	if err1 != nil || s.DeviceCode != "dev-1" || s.IntervalSeconds != 7 || !strings.HasPrefix(s.QRImageDataURL, "data:image/png;base64,") ||
+		err2 != nil || p1.State != "pending" || err3 != nil || p2.State != "success" || p2.AccessToken != "a1" || p2.RefreshToken != "r1" {
+		t.Fatalf("qr s=%+v p1=%+v p2=%+v errs=%v/%v/%v", s, p1, p2, err1, err2, err3)
 	}
 }

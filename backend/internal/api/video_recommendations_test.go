@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,274 +9,219 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/nianzhibai/91/backend/internal/catalog"
 	"github.com/nianzhibai/91/backend/internal/recommend"
 )
 
-func TestHandleVideoRecommendationsMultiSignalAndOldRareTagReach(t *testing.T) {
-	ctx := context.Background()
-	cat, err := catalog.Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
-	}
-	t.Cleanup(func() { _ = cat.Close() })
+func TestHandleVideoRecommendationsWiringAndFallback(t *testing.T) {
+	t.Run("multi-signal reach and compact cards", func(t *testing.T) {
+		cat := openTestCatalog(t)
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 
-	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-
-	anchor := &catalog.Video{
-		ID:               "anchor",
-		DriveID:          "drive-1",
-		FileID:           "anchor",
-		ParentID:         "dir-s1",
-		AncestorDirNames: []string{"Root", "Shows", "Season1"},
-		Title:            "Anchor Video",
-		Author:           "Alice",
-		Tags:             []string{"broad", "niche"},
-		ThumbnailURL:     "https://thumb.example/anchor.jpg",
-		PublishedAt:      now,
-		CreatedAt:        now,
-		UpdatedAt:        now,
-	}
-	// Two-year-old video outside the latest 60 items, sharing the rare tag and author.
-	oldRareMatch := &catalog.Video{
-		ID:               "old-rare-match",
-		DriveID:          "drive-1",
-		FileID:           "old-rare-match",
-		ParentID:         "dir-archive",
-		AncestorDirNames: []string{"Root", "Archive", "Old"},
-		Title:            "Old Rare Match",
-		Author:           "Alice",
-		Tags:             []string{"broad", "niche"},
-		ThumbnailURL:     "https://thumb.example/old-rare.jpg",
-		Likes:            8,
-		PublishedAt:      now.AddDate(-2, 0, 0),
-		CreatedAt:        now.AddDate(-2, 0, 0),
-		UpdatedAt:        now,
-	}
-	// Sibling directory video (Shows/Season2) with no shared tags.
-	siblingMatch := &catalog.Video{
-		ID:               "sibling-season2",
-		DriveID:          "drive-1",
-		FileID:           "sibling-season2",
-		ParentID:         "dir-s2",
-		AncestorDirNames: []string{"Root", "Shows", "Season2"},
-		Title:            "Season 2 Ep 1",
-		Author:           "Alice",
-		Tags:             []string{"niche"},
-		ThumbnailURL:     "https://thumb.example/s2.jpg",
-		PublishedAt:      now.Add(-2 * time.Hour),
-		CreatedAt:        now,
-		UpdatedAt:        now,
-	}
-	// Same-parent directory episode (already covered by /collection) should be deferred.
-	sameParent := &catalog.Video{
-		ID:               "same-parent-ep2",
-		DriveID:          "drive-1",
-		FileID:           "same-parent-ep2",
-		ParentID:         "dir-s1",
-		AncestorDirNames: []string{"Root", "Shows", "Season1"},
-		Title:            "Season 1 Ep 2",
-		Author:           "Alice",
-		Tags:             []string{"broad", "niche"},
-		ThumbnailURL:     "https://thumb.example/s1e2.jpg",
-		PublishedAt:      now.Add(-time.Minute),
-		CreatedAt:        now,
-		UpdatedAt:        now,
-	}
-
-	for _, v := range []*catalog.Video{anchor, oldRareMatch, siblingMatch, sameParent} {
-		if err := cat.UpsertVideo(ctx, v); err != nil {
-			t.Fatalf("seed %s: %v", v.ID, err)
+		for _, v := range []*catalog.Video{
+			{ID: "anchor", ParentID: "dir-s1", AncestorDirNames: []string{"Root", "Shows", "Season1"}, Author: "Alice", Tags: []string{"broad", "niche"}, ThumbnailURL: "https://thumb/a.jpg", PublishedAt: now},
+			{ID: "old-rare-match", ParentID: "dir-archive", AncestorDirNames: []string{"Root", "Archive"}, Author: "Alice", Tags: []string{"broad", "niche"}, ThumbnailURL: "https://thumb/old.jpg", Likes: 8, PublishedAt: now.AddDate(-2, 0, 0)},
+			{ID: "sibling-season2", ParentID: "dir-s2", AncestorDirNames: []string{"Root", "Shows", "Season2"}, Author: "Alice", Tags: []string{"niche"}, ThumbnailURL: "https://thumb/s2.jpg", PublishedAt: now.Add(-2 * time.Hour)},
+			{ID: "same-parent-ep2", ParentID: "dir-s1", AncestorDirNames: []string{"Root", "Shows", "Season1"}, Author: "Alice", Tags: []string{"broad", "niche"}, ThumbnailURL: "https://thumb/ep2.jpg", PublishedAt: now.Add(-time.Minute)},
+		} {
+			seedVideo(t, cat, v)
 		}
-	}
-
-	// Seed 60 newer videos with only the broad tag so the old rare video is well
-	// past the former 48-item latest window.
-	for i := 0; i < 60; i++ {
-		id := fmt.Sprintf("broad-new-%02d", i)
-		if err := cat.UpsertVideo(ctx, &catalog.Video{
-			ID:           id,
-			DriveID:      "drive-1",
-			FileID:       id,
-			ParentID:     fmt.Sprintf("dir-broad-%02d", i),
-			Title:        "Broad " + id,
-			Author:       fmt.Sprintf("Author-%02d", i),
-			Tags:         []string{"broad"},
-			ThumbnailURL: "https://thumb.example/" + id + ".jpg",
-			PublishedAt:  now.Add(-time.Duration(i+2) * time.Minute),
-			CreatedAt:    now,
-			UpdatedAt:    now,
-		}); err != nil {
-			t.Fatalf("seed %s: %v", id, err)
+		for i := 0; i < 60; i++ {
+			id := fmt.Sprintf("broad-new-%02d", i)
+			seedVideo(t, cat, &catalog.Video{
+				ID: id, ParentID: fmt.Sprintf("dir-b-%02d", i), Author: fmt.Sprintf("A-%02d", i),
+				Tags: []string{"broad"}, ThumbnailURL: "https://thumb/" + id + ".jpg",
+				PublishedAt: now.Add(-time.Duration(i+2) * time.Minute),
+			})
 		}
-	}
 
-	server := &Server{Catalog: cat}
-	req := requestWithVideoID(http.MethodGet, "/api/video/anchor/recommendations", "anchor", strings.NewReader(""))
-	rr := httptest.NewRecorder()
-	server.handleVideoRecommendations(rr, req)
-
-	if rr.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
-	}
-	var got []VideoCardDTO
-	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if len(got) != 6 {
-		t.Fatalf("recommendations = %d, want 6", len(got))
-	}
-
-	gotIDs := make(map[string]bool, len(got))
-	for _, item := range got {
-		if gotIDs[item.ID] {
-			t.Fatalf("duplicate recommendation %q in %#v", item.ID, got)
+		srv := &Server{Catalog: cat}
+		// Detail endpoint does not embed relatedVideos.
+		detailRR := doHandler(srv.handleVideoDetail, requestWithVideoID(http.MethodGet, "/api/video/anchor", "anchor", nil))
+		if detailRR.Code != http.StatusOK || strings.Contains(detailRR.Body.String(), `"relatedVideos"`) {
+			t.Fatalf("detail = %d %s", detailRR.Code, detailRR.Body.String())
 		}
-		gotIDs[item.ID] = true
-	}
-	if gotIDs["anchor"] {
-		t.Fatal("recommendations must not include anchor video")
-	}
-	if !gotIDs["old-rare-match"] {
-		t.Fatalf("expected 2-year-old rare-tag/same-author video to be recommended; got=%#v", got)
-	}
-	if !gotIDs["sibling-season2"] {
-		t.Fatalf("expected sibling-directory/rare-tag video to be recommended; got=%#v", got)
-	}
-	if gotIDs["same-parent-ep2"] {
-		t.Fatalf("same-parent collection video should be deferred when cross-directory candidates exist; got=%#v", got)
-	}
+
+		rr := doHandler(srv.handleVideoRecommendations, requestWithVideoID(http.MethodGet, "/api/video/anchor/recommendations", "anchor", nil))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("recommendations = %d %s", rr.Code, rr.Body.String())
+		}
+		got := mustDecode[[]VideoCardDTO](t, rr)
+		if len(got) != 6 {
+			t.Fatalf("recommendations len = %d, want 6", len(got))
+		}
+		ids := make(map[string]bool, len(got))
+		for _, item := range got {
+			if ids[item.ID] {
+				t.Fatalf("duplicate recommendation %q", item.ID)
+			}
+			ids[item.ID] = true
+		}
+		if ids["anchor"] || !ids["old-rare-match"] || !ids["sibling-season2"] || ids["same-parent-ep2"] {
+			t.Fatalf("unexpected recommendations: %v", ids)
+		}
+		for _, unused := range []string{`"tags"`, `"description"`, `"fileId"`, `"previewLocal"`} {
+			if strings.Contains(rr.Body.String(), unused) {
+				t.Fatalf("compact recommendation leaked %s", unused)
+			}
+		}
+	})
+
+	t.Run("small library falls back to same parent", func(t *testing.T) {
+		cat := openTestCatalog(t)
+		now := time.Now()
+		for i := 0; i < 4; i++ {
+			id := fmt.Sprintf("ep-%d", i)
+			seedVideo(t, cat, &catalog.Video{ID: id, ParentID: "only-dir", Tags: []string{"series"}, ThumbnailURL: "https://thumb/" + id + ".jpg", PublishedAt: now.Add(-time.Duration(i) * time.Minute)})
+		}
+		rr := doHandler((&Server{Catalog: cat}).handleVideoRecommendations, requestWithVideoID(http.MethodGet, "/api/video/ep-0/recommendations", "ep-0", nil))
+		if got := mustDecode[[]VideoCardDTO](t, rr); rr.Code != http.StatusOK || len(got) != 3 {
+			t.Fatalf("fallback recommendations = %d len=%d", rr.Code, len(got))
+		}
+	})
 }
 
-func TestHandleVideoRecommendationsFallsBackToSameParentWhenSmallLibrary(t *testing.T) {
+func TestRecommendationTagStatsCacheAndRecallFilter(t *testing.T) {
 	ctx := context.Background()
-	cat, err := catalog.Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
-	}
-	t.Cleanup(func() { _ = cat.Close() })
-
-	now := time.Now()
-	for i := 0; i < 4; i++ {
-		id := fmt.Sprintf("ep-%d", i)
-		if err := cat.UpsertVideo(ctx, &catalog.Video{
-			ID:           id,
-			DriveID:      "drive-1",
-			FileID:       id,
-			ParentID:     "only-dir",
-			Title:        "Series " + id,
-			Tags:         []string{"series"},
-			ThumbnailURL: "https://thumb.example/" + id + ".jpg",
-			PublishedAt:  now.Add(-time.Duration(i) * time.Minute),
-			CreatedAt:    now,
-			UpdatedAt:    now,
-		}); err != nil {
-			t.Fatalf("seed %s: %v", id, err)
-		}
-	}
-
-	server := &Server{Catalog: cat}
-	req := requestWithVideoID(http.MethodGet, "/api/video/ep-0/recommendations", "ep-0", strings.NewReader(""))
-	rr := httptest.NewRecorder()
-	server.handleVideoRecommendations(rr, req)
-
-	if rr.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
-	}
-	var got []VideoCardDTO
-	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if len(got) != 3 {
-		t.Fatalf("recommendations = %d, want 3 fallback items from same directory", len(got))
-	}
-}
-
-func TestRecommendationTagStatsCacheIsIndependentOfPublicTagCache(t *testing.T) {
-	ctx := context.Background()
-	cat, err := catalog.Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
-	}
-	t.Cleanup(func() { _ = cat.Close() })
-
+	cat := openTestCatalog(t)
 	clock := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	seed := func(id string, tags []string) {
-		t.Helper()
-		if err := cat.UpsertVideo(ctx, &catalog.Video{
-			ID: id, DriveID: "d", FileID: id, Title: id, Tags: tags,
-			PublishedAt: clock, CreatedAt: clock, UpdatedAt: clock,
-		}); err != nil {
-			t.Fatalf("seed %s: %v", id, err)
-		}
-	}
-	seed("v1", []string{"alpha"})
-	seed("v2", []string{"alpha"})
+	seedVideo(t, cat, &catalog.Video{ID: "v1", Tags: []string{"alpha"}, PublishedAt: clock})
+	seedVideo(t, cat, &catalog.Video{ID: "v2", Tags: []string{"alpha"}, PublishedAt: clock})
 
-	srv := &Server{
-		Catalog:       cat,
-		shortsFeedNow: func() time.Time { return clock },
-	}
-	stats1, err := srv.cachedRecommendationTagStats(ctx)
-	if err != nil {
-		t.Fatalf("initial cachedRecommendationTagStats: %v", err)
-	}
-	if stats1.TotalVideos != 2 || stats1.DocFreq["alpha"] != 2 {
-		t.Fatalf("initial stats = %+v, want total=2 alpha=2", stats1)
+	srv := &Server{Catalog: cat, shortsFeedNow: func() time.Time { return clock }}
+	s1, err := srv.cachedRecommendationTagStats(ctx)
+	if err != nil || s1.TotalVideos != 2 || s1.DocFreq["alpha"] != 2 {
+		t.Fatalf("initial stats = %+v err=%v", s1, err)
 	}
 
-	// Add 3 more videos and refresh /api/tags independently.
-	seed("v3", []string{"alpha"})
-	seed("v4", []string{"beta"})
-	seed("v5", []string{"beta"})
+	seedVideo(t, cat, &catalog.Video{ID: "v3", Tags: []string{"alpha"}, PublishedAt: clock})
+	seedVideo(t, cat, &catalog.Video{ID: "v4", Tags: []string{"beta"}, PublishedAt: clock})
+	_ = doHandler(srv.handleTags, httptest.NewRequest(http.MethodGet, "/api/tags", nil))
 
-	tagsRR := httptest.NewRecorder()
-	srv.handleTags(tagsRR, httptest.NewRequest(http.MethodGet, "/api/tags", nil))
-	if tagsRR.Code != http.StatusOK {
-		t.Fatalf("handleTags status = %d body=%s", tagsRR.Code, tagsRR.Body.String())
-	}
-
-	// After recommendCache's own TTL expires, tagStats refreshes atomically
-	// regardless of /api/tags cache state.
+	// Refreshes on own TTL regardless of /api/tags cache.
 	clock = clock.Add(recommendTagStatsTTL + time.Second)
-	stats2, err := srv.cachedRecommendationTagStats(ctx)
-	if err != nil {
-		t.Fatalf("refreshed cachedRecommendationTagStats: %v", err)
-	}
-	if stats2.TotalVideos != 5 || stats2.DocFreq["alpha"] != 3 || stats2.DocFreq["beta"] != 2 {
-		t.Fatalf("refreshed stats = %+v, want total=5 alpha=3 beta=2", stats2)
+	s2, err := srv.cachedRecommendationTagStats(ctx)
+	if err != nil || s2.TotalVideos != 4 || s2.DocFreq["alpha"] != 3 || s2.DocFreq["beta"] != 1 {
+		t.Fatalf("TTL stats = %+v err=%v", s2, err)
 	}
 
-	// Explicit InvalidateTagCache clears both public and recommendation caches immediately.
-	seed("v6", []string{"gamma"})
+	// Explicit invalidation clears immediately.
+	seedVideo(t, cat, &catalog.Video{ID: "v5", Tags: []string{"gamma"}, PublishedAt: clock})
 	srv.InvalidateTagCache()
-	stats3, err := srv.cachedRecommendationTagStats(ctx)
-	if err != nil {
-		t.Fatalf("invalidated cachedRecommendationTagStats: %v", err)
+	s3, err := srv.cachedRecommendationTagStats(ctx)
+	if err != nil || s3.TotalVideos != 5 || s3.DocFreq["gamma"] != 1 {
+		t.Fatalf("invalidated stats = %+v err=%v", s3, err)
 	}
-	if stats3.TotalVideos != 6 || stats3.DocFreq["gamma"] != 1 {
-		t.Fatalf("invalidated stats = %+v, want total=6 gamma=1", stats3)
+
+	// Recall tag filtering skips ubiquitous (>40%) tags unless all tags are broad.
+	stats := recommend.TagStats{TotalVideos: 1000, DocFreq: map[string]int{"niche": 20, "mid": 200, "broad": 600, "huge": 900}}
+	if got := filterBroadRecallTags(sortTagsByRarity([]string{"huge", "broad", "mid", "niche"}, stats), stats); len(got) != 2 || got[0] != "niche" || got[1] != "mid" {
+		t.Fatalf("mixed broad filter = %v", got)
+	}
+	if got := filterBroadRecallTags(sortTagsByRarity([]string{"huge", "broad"}, stats), stats); len(got) != 1 || got[0] != "broad" {
+		t.Fatalf("all-broad filter = %v", got)
 	}
 }
 
-func TestFilterBroadRecallTagsSkipsUbiquitousTagsUnlessAllBroad(t *testing.T) {
-	stats := recommend.TagStats{
-		TotalVideos: 1000,
-		DocFreq: map[string]int{
-			"niche": 20,
-			"mid":   200,
-			"broad": 600,
-			"huge":  900,
-		},
+type videoReactionResponse struct {
+	Reaction string `json:"reaction"`
+	Likes    int    `json:"likes"`
+	Dislikes int    `json:"dislikes"`
+}
+
+func TestVideoReactionsLifecycleAndAccountScoping(t *testing.T) {
+	cat := openTestCatalog(t)
+	seedVideo(t, cat, &catalog.Video{ID: "v-1"})
+	alice := seedUser(t, cat, "alice", "user")
+	bob := seedUser(t, cat, "bob", "user")
+
+	srv := &Server{Catalog: cat}
+	router := chi.NewRouter()
+	router.Put("/api/video/{id}/reaction", srv.handleSetVideoReaction)
+	router.Delete("/api/video/{id}/like", srv.handleUnlike)
+	router.Get("/api/video/{id}", srv.handleVideoDetail)
+	router.Get("/api/shorts/next", srv.handleShortsNext)
+
+	call := func(method, path, body string, uid int64) *httptest.ResponseRecorder {
+		t.Helper()
+		req := withUser(httptest.NewRequest(method, path, strings.NewReader(body)), uid)
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s %s = %d %s", method, path, rr.Code, rr.Body.String())
+		}
+		return rr
 	}
-	// Narrow tags exist -> broad (>40%) tags are dropped from recall.
-	got := filterBroadRecallTags(sortTagsByRarity([]string{"huge", "broad", "mid", "niche"}, stats), stats)
-	if len(got) != 2 || got[0] != "niche" || got[1] != "mid" {
-		t.Fatalf("filterBroadRecallTags(mixed) = %v, want [niche mid]", got)
+
+	// Like (ignoring legacy visitId), verify account-scoped detail & shorts hydration.
+	liked := mustDecode[videoReactionResponse](t, call(http.MethodPut, "/api/video/v-1/reaction", `{"visitId":"legacy","reaction":"like"}`, alice))
+	if liked.Reaction != "like" || liked.Likes != 1 || liked.Dislikes != 0 {
+		t.Fatalf("liked = %+v", liked)
 	}
-	// Only broad tags -> keep the rarest one so recall still has a signal.
-	allBroad := filterBroadRecallTags(sortTagsByRarity([]string{"huge", "broad"}, stats), stats)
-	if len(allBroad) != 1 || allBroad[0] != "broad" {
-		t.Fatalf("filterBroadRecallTags(all broad) = %v, want [broad]", allBroad)
+	if d := mustDecode[VideoDetailDTO](t, call(http.MethodGet, "/api/video/v-1", "", alice)); d.Reaction != catalog.VideoReactionLike {
+		t.Fatalf("alice detail = %q", d.Reaction)
+	}
+	if d := mustDecode[VideoDetailDTO](t, call(http.MethodGet, "/api/video/v-1", "", bob)); d.Reaction != "" {
+		t.Fatalf("bob detail leaked alice reaction: %q", d.Reaction)
+	}
+	if sf := mustDecode[shortsFeedResponse](t, call(http.MethodGet, "/api/shorts/next?mode=latest&count=5", "", alice)); len(sf.Items) != 1 || sf.Items[0].Reaction != catalog.VideoReactionLike {
+		t.Fatalf("shorts hydrated reaction = %+v", sf.Items)
+	}
+
+	// Switch to dislike; legacy DELETE /like must preserve dislike.
+	disliked := mustDecode[videoReactionResponse](t, call(http.MethodPut, "/api/video/v-1/reaction", `{"reaction":"dislike"}`, alice))
+	if disliked.Reaction != "dislike" || disliked.Likes != 0 || disliked.Dislikes != 1 {
+		t.Fatalf("disliked = %+v", disliked)
+	}
+	call(http.MethodDelete, "/api/video/v-1/like", "", alice)
+	if got, err := cat.UserReactionByVideoID(context.Background(), alice, "v-1"); err != nil || got != catalog.VideoReactionDislike {
+		t.Fatalf("DELETE /like overwrote dislike: %q err=%v", got, err)
+	}
+
+	// Clear reaction.
+	cleared := mustDecode[videoReactionResponse](t, call(http.MethodPut, "/api/video/v-1/reaction", `{"reaction":"none"}`, alice))
+	if cleared.Reaction != "none" || cleared.Likes != 0 || cleared.Dislikes != 0 {
+		t.Fatalf("cleared = %+v", cleared)
+	}
+}
+
+func TestVideoReactionsRequireAuthAndValidateInput(t *testing.T) {
+	cat := openTestCatalog(t)
+	seedVideo(t, cat, &catalog.Video{ID: "video-1"})
+	uid := seedUser(t, cat, "viewer", "user")
+
+	srv := &Server{Catalog: cat}
+	router := chi.NewRouter()
+	router.Put("/api/video/{id}/reaction", srv.handleSetVideoReaction)
+	router.Post("/api/video/{id}/like", srv.handleLike)
+	router.Delete("/api/video/{id}/like", srv.handleUnlike)
+
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodPut, "/api/video/video-1/reaction", `{"reaction":"like"}`},
+		{http.MethodPost, "/api/video/video-1/like", ""},
+		{http.MethodDelete, "/api/video/video-1/like", ""},
+	} {
+		if rr := doReq(router, tc.method, tc.path, tc.body); rr.Code != http.StatusUnauthorized {
+			t.Fatalf("unauth %s %s = %d, want 401", tc.method, tc.path, rr.Code)
+		}
+	}
+
+	for _, tc := range []struct {
+		id, body string
+		want     int
+	}{
+		{"video-1", `{`, http.StatusBadRequest},
+		{"video-1", `{"reaction":"love"}`, http.StatusBadRequest},
+		{"video-1", `{"reaction":"like"}{}`, http.StatusBadRequest},
+		{"missing", `{"reaction":"like"}`, http.StatusNotFound},
+	} {
+		req := withUser(httptest.NewRequest(http.MethodPut, "/api/video/"+tc.id+"/reaction", strings.NewReader(tc.body)), uid)
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		if rr.Code != tc.want {
+			t.Fatalf("id=%s body=%s: status=%d, want %d", tc.id, tc.body, rr.Code, tc.want)
+		}
 	}
 }

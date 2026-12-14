@@ -85,86 +85,6 @@ test("OpenAPI describes the query parameters sent by SDK library and log request
   }
 });
 
-test("admin previews source deletion before submitting the chosen scope", async () => {
-  const preview = {
-    sources: [
-      { driveId: "one", fileId: "1", fileName: "clip.mp4" },
-      { driveId: "two", fileId: "2", fileName: "copy.mp4" },
-    ],
-    requiresConfirmation: true,
-    groupRevision: "shown",
-  };
-  const calls: string[] = [];
-  const client = createClient({ baseURL: "https://api.example", fetch: async (input, init) => {
-    const path = new URL(String(input)).pathname;
-    calls.push(`${init?.method ?? "GET"} ${path}`);
-    if (path.endsWith("/deletion-preview")) return Response.json(preview);
-    assert.deepEqual(JSON.parse(String(init?.body)), {
-      deleteSource: true, includeDuplicates: false, groupRevision: "shown",
-    });
-    return Response.json({ ok: true, deletedSource: true });
-  } });
-  const shown = await client.admin.previewVideoDeletion("video id");
-  assert.deepEqual(shown, preview);
-  assert.deepEqual(calls, ["GET /admin/api/videos/video%20id/deletion-preview"]);
-  await client.admin.deleteVideo("video id", {
-    deleteSource: true, includeDuplicates: false, groupRevision: shown.groupRevision,
-  });
-  assert.equal(calls[1], "DELETE /admin/api/videos/video%20id");
-});
-
-test("admin updates video author through the documented payload", async () => {
-  const bodies: unknown[] = [];
-  const client = createClient({ baseURL: "https://api.example", fetch: async (input, init) => {
-    assert.equal(init?.method, "PUT");
-    assert.equal(new URL(String(input)).pathname, "/admin/api/videos/video%20id");
-    bodies.push(JSON.parse(String(init?.body)));
-    return Response.json({ id: "video id", author: "Alice" });
-  } });
-  await client.admin.updateVideo("video id", { author: "Alice" });
-  await client.admin.updateVideo("video id", { author: "" });
-  assert.deepEqual(bodies, [{ author: "Alice" }, { author: "" }]);
-});
-
-test("admin manages merged videos and duplicate reviews through documented routes", async () => {
-  const requests: Array<{ method: string; url: string; body?: unknown }> = [];
-  const client = createClient({ baseURL: "https://api.example", fetch: async (input, init) => {
-    const url = new URL(String(input));
-    const method = init?.method ?? "GET";
-    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    requests.push({ method, url: `${url.pathname}${url.search}`, body });
-    if (url.pathname === "/admin/api/merged-videos") {
-      return Response.json({ items: [], total: 0, page: 1, size: 20 });
-    }
-    if (url.pathname === "/admin/api/merged-videos/old%20id") {
-      return Response.json({ videoId: "old id", canonicalVideoId: "keep", sourceRevision: "rev-1" });
-    }
-    if (url.pathname === "/admin/api/merged-videos/old%20id/source") {
-      return Response.json({ videoId: "old id", sourceState: "gone" });
-    }
-    if (url.pathname === "/admin/api/duplicate-reviews") {
-      return Response.json({ items: [], total: 0, page: 1, size: 20 });
-    }
-    return Response.json(body ?? {});
-  } });
-
-  await client.admin.listMergedVideos({ driveId: "drive-1", sourceState: "recorded", page: 2, size: 20 });
-  await client.admin.getMergedVideo("old id");
-  await client.admin.deleteMergedVideoSource("old id", "rev-1");
-  await client.admin.listDuplicateReviews({ page: 1, size: 10 });
-  await client.admin.mergeDuplicateReview("left-1", "right-2");
-  await client.admin.dismissDuplicateReview("left-1", "right-2");
-
-  assert.deepEqual(requests, [
-    { method: "GET", url: "/admin/api/merged-videos?driveId=drive-1&sourceState=recorded&page=2&size=20", body: undefined },
-    { method: "GET", url: "/admin/api/merged-videos/old%20id", body: undefined },
-    { method: "DELETE", url: "/admin/api/merged-videos/old%20id/source", body: { sourceRevision: "rev-1" } },
-    { method: "GET", url: "/admin/api/duplicate-reviews?page=1&size=10", body: undefined },
-    { method: "POST", url: "/admin/api/duplicate-reviews/merge", body: { keepVideoId: "left-1", mergeVideoId: "right-2" } },
-    { method: "POST", url: "/admin/api/duplicate-reviews/dismiss", body: { leftVideoId: "left-1", rightVideoId: "right-2" } },
-  ]);
-});
-
 const HTTP_METHODS = new Set(["get", "post", "put", "patch", "delete"]);
 
 // Operations intentionally not bound to dedicated SDK methods, documented
@@ -240,7 +160,8 @@ function trackMethodCalls<T extends Record<string, unknown>>(
 test("SDK runtime requests match OpenAPI operations in both directions", async (t) => {
   const operations = buildOpenAPIOperationIndex();
   const operationKeys = new Set(operations.map((entry) => entry.key));
-  const recorded: Array<{ method: string; pathname: string }> = [];
+  const recorded: Array<{ method: string; pathname: string; body?: BodyInit | null }> = [];
+  const lastJSONBody = () => JSON.parse(String(recorded.at(-1)?.body));
 
   const originalEventSource = globalThis.EventSource;
   class RecordingEventSource {
@@ -262,7 +183,7 @@ test("SDK runtime requests match OpenAPI operations in both directions", async (
     fetch: async (input, init) => {
       const url = new URL(String(input));
       const method = (init?.method ?? "GET").toUpperCase();
-      recorded.push({ method, pathname: url.pathname });
+      recorded.push({ method, pathname: url.pathname, body: init?.body });
 
       if (url.pathname === "/api/list") {
         return Response.json({ items: [], total: 0 });
@@ -333,6 +254,16 @@ test("SDK runtime requests match OpenAPI operations in both directions", async (
       }
       if (method === "GET" && url.pathname === "/admin/api/logs/export") {
         return new Response("log\n", { status: 200 });
+      }
+      if (url.pathname.endsWith("/deletion-preview")) {
+        return Response.json({
+          groupRevision: "group-rev",
+          requiresConfirmation: true,
+          sources: [
+            { driveId: "one", fileId: "1", fileName: "clip.mp4" },
+            { driveId: "two", fileId: "2", fileName: "copy.mp4" },
+          ],
+        });
       }
       if (method === "DELETE" && url.pathname.startsWith("/admin/api/videos/")) {
         return Response.json({ ok: true });
@@ -497,15 +428,20 @@ test("SDK runtime requests match OpenAPI operations in both directions", async (
   await admin.getBlacklistSourceDeleteStatus();
   await admin.startBlacklistSourceDelete();
   await admin.updateVideo("v1", { title: "Updated" });
-  await admin.previewVideoDeletion("v1");
   await admin.deleteVideo("v1");
+  assert.equal(lastJSONBody().deleteSource, false);
+  const preview = await admin.previewVideoDeletion("v1");
+  await admin.deleteVideo("v1", { deleteSource: true, includeDuplicates: false, groupRevision: preview.groupRevision });
+  assert.deepEqual(lastJSONBody(), { deleteSource: true, includeDuplicates: false, groupRevision: "group-rev" });
   await admin.regenPreview("v1");
   await admin.regenAllPreviews();
   await admin.listMergedVideos();
   await admin.getMergedVideo("v1");
   await admin.deleteMergedVideoSource("v1", "rev-1");
+  assert.deepEqual(lastJSONBody(), { sourceRevision: "rev-1" });
   await admin.listDuplicateReviews();
   await admin.mergeDuplicateReview("v1", "v2");
+  assert.deepEqual(lastJSONBody(), { keepVideoId: "v1", mergeVideoId: "v2" });
   await admin.dismissDuplicateReview("v1", "v2");
   await admin.updateVideoTags("v1", ["tag-1"]);
   await admin.hideVideo("v1");

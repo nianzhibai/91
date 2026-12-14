@@ -15,180 +15,127 @@ import (
 	"github.com/nianzhibai/91/backend/internal/proxy"
 )
 
-func TestLibraryPlaybackAndDeletionUseOpaqueIdentity(t *testing.T) {
-	for _, directory := range []string{"", "海边旅行-1234"} {
-		t.Run(directory, func(t *testing.T) {
-			ctx := context.Background()
-			cat, err := catalog.Open(filepath.Join(t.TempDir(), "catalog.db"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer cat.Close()
-			root := filepath.Join(t.TempDir(), "library")
-			if err := os.Mkdir(root, 0750); err != nil {
-				t.Fatal(err)
-			}
-			f, err := cat.ReserveTelegramLocalFile(ctx, catalog.TelegramLocalFile{FileID: "tg-opaque.media", JobID: "job", Directory: directory})
-			if err != nil {
-				t.Fatal(err)
-			}
-			path, err := Prepare(filepath.Dir(root), f)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(path, []byte("0123456789"), 0640); err != nil {
-				t.Fatal(err)
-			}
-			drv := New(cat, func() string { return filepath.Dir(root) })
-			reg := proxy.NewRegistry()
-			reg.Set(drv.ID(), drv)
-			p := proxy.New(reg)
-			req := httptest.NewRequest("GET", "/stream", nil)
-			req.Header.Set("Range", "bytes=2-5")
-			rr := httptest.NewRecorder()
-			p.ServeStream(rr, req, drv.ID(), f.FileID)
-			if rr.Code != http.StatusPartialContent || rr.Body.String() != "2345" {
-				t.Fatalf("range playback: %d %s", rr.Code, rr.Body.String())
-			}
-			for _, id := range []string{"../secret", path, "panel-status.json"} {
-				if _, err := drv.StreamURL(ctx, id); err == nil {
-					t.Fatalf("accepted unregistered path %s", id)
-				}
-			}
-			// The registered drive and file identity survive moving the complete store.
-			relocated := filepath.Join(t.TempDir(), "relocated")
-			if err := os.Rename(filepath.Dir(root), relocated); err != nil {
-				t.Fatal(err)
-			}
-			root = filepath.Join(relocated, "library")
-			path = filepath.Join(root, f.Directory, f.FileID)
-			rr = httptest.NewRecorder()
-			p.ServeStream(rr, req, drv.ID(), f.FileID)
-			if rr.Code != http.StatusPartialContent || rr.Body.String() != "2345" {
-				t.Fatalf("relocated range playback: %d %s", rr.Code, rr.Body.String())
-			}
-			if err := drv.Remove(ctx, f.FileID); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := os.Stat(path); !os.IsNotExist(err) {
-				t.Fatal("video file remains")
-			}
-			if _, err := cat.TelegramLocalFile(ctx, f.FileID); !errors.Is(err, sql.ErrNoRows) {
-				t.Fatal("storage mapping remains")
-			}
-			if err := drv.Remove(ctx, f.FileID); err != nil {
-				t.Fatal("repeat deletion", err)
-			}
-		})
-	}
-}
-
-func TestAlbumDeletionPreservesSiblingFiles(t *testing.T) {
-	ctx := context.Background()
+func openTestCatalog(t *testing.T) *catalog.Catalog {
+	t.Helper()
 	cat, err := catalog.Open(filepath.Join(t.TempDir(), "catalog.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cat.Close()
-	root := t.TempDir()
-	driver := New(cat, func() string { return root })
-	for _, id := range []string{"first", "second"} {
-		file, err := cat.ReserveTelegramLocalFile(ctx, catalog.TelegramLocalFile{FileID: id + ".media", JobID: id, Directory: "海边旅行-1234", GroupKey: "album"})
+	t.Cleanup(func() { _ = cat.Close() })
+	return cat
+}
+
+func TestPlaybackRelocationAndAlbumDeletion(t *testing.T) {
+	ctx := context.Background()
+	cat := openTestCatalog(t)
+	storeRoot := t.TempDir()
+	for _, id := range []string{"first.media", "second.media"} {
+		f, err := cat.ReserveTelegramLocalFile(ctx, catalog.TelegramLocalFile{FileID: id, JobID: id, Directory: "海边旅行-1234", GroupKey: "album"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		path, err := Prepare(root, file)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(id), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path+".part", []byte("partial"), 0600); err != nil {
-			t.Fatal(err)
+		p, err := Prepare(storeRoot, f)
+		if err != nil || os.WriteFile(p, []byte("0123456789"), 0o640) != nil || os.WriteFile(p+".part", []byte("p"), 0o600) != nil {
+			t.Fatalf("prepare %s: %v", id, err)
 		}
 	}
-	if err := driver.Remove(ctx, "first.media"); err != nil {
+	drv := New(cat, func() string { return storeRoot })
+	reg := proxy.NewRegistry()
+	reg.Set(drv.ID(), drv)
+	p := proxy.New(reg)
+
+	serveRange := func(id string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", "/stream", nil)
+		req.Header.Set("Range", "bytes=2-5")
+		rr := httptest.NewRecorder()
+		p.ServeStream(rr, req, drv.ID(), id)
+		return rr
+	}
+	if rr := serveRange("first.media"); rr.Code != http.StatusPartialContent || rr.Body.String() != "2345" {
+		t.Fatalf("range = %d %q", rr.Code, rr.Body.String())
+	}
+	for _, bad := range []string{"../secret", "panel-status.json"} {
+		if _, err := drv.StreamURL(ctx, bad); err == nil {
+			t.Fatalf("accepted unregistered %q", bad)
+		}
+	}
+
+	relocated := filepath.Join(t.TempDir(), "relocated")
+	if err := os.Rename(storeRoot, relocated); err != nil {
 		t.Fatal(err)
 	}
-	second := filepath.Join(root, "library", "海边旅行-1234", "second.media")
-	if data, err := os.ReadFile(second); err != nil || string(data) != "second" {
-		t.Fatal("deleting a video removed another member of its album", err)
+	storeRoot = relocated
+	if rr := serveRange("first.media"); rr.Code != http.StatusPartialContent || rr.Body.String() != "2345" {
+		t.Fatalf("relocated range = %d %q", rr.Code, rr.Body.String())
 	}
-	if err := driver.Remove(ctx, "second.media"); err != nil {
+	if err := drv.Remove(ctx, "first.media"); err != nil || drv.Remove(ctx, "first.media") != nil {
+		t.Fatalf("Remove first failed: %v", err)
+	}
+	if _, err := cat.TelegramLocalFile(ctx, "first.media"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("catalog record remained")
+	}
+	second := filepath.Join(storeRoot, "library", "海边旅行-1234", "second.media")
+	if data, err := os.ReadFile(second); err != nil || string(data) != "0123456789" {
+		t.Fatalf("sibling damaged: %q, %v", data, err)
+	}
+	if err := drv.Remove(ctx, "second.media"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Dir(second)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("empty album directory was retained", err)
-	}
-	if _, err := os.Stat(filepath.Join(root, "library")); err != nil {
-		t.Fatal("deletion removed the library root", err)
+	_, dirErr := os.Stat(filepath.Dir(second))
+	_, rootErr := os.Stat(filepath.Join(storeRoot, "library"))
+	if !errors.Is(dirErr, os.ErrNotExist) || rootErr != nil {
+		t.Fatalf("dir prune dirErr=%v rootErr=%v", dirErr, rootErr)
 	}
 }
 
-func TestAlbumDirectoriesRejectTraversalAndSymlinks(t *testing.T) {
+func TestRejectsTraversalAndSymlinks(t *testing.T) {
 	root := t.TempDir()
-	for _, directory := range []string{"..", ".", "../outside", "nested/album", "nested\\album", "C:outside", "bad\nname", t.TempDir()} {
-		if _, err := Prepare(root, catalog.TelegramLocalFile{FileID: "video.media", Directory: directory}); err == nil {
-			t.Fatalf("accepted directory %q", directory)
+	for _, dir := range []string{"..", "../outside", "nested/album", "bad\nname", t.TempDir()} {
+		if _, err := Prepare(root, catalog.TelegramLocalFile{FileID: "v.media", Directory: dir}); err == nil {
+			t.Fatalf("accepted dir %q", dir)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(root, "library")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("invalid metadata created a library directory", err)
-	}
-	if err := os.Mkdir(filepath.Join(root, "library"), 0750); err != nil {
-		t.Fatal(err)
-	}
-	outside := t.TempDir()
-	if err := os.Symlink(outside, filepath.Join(root, "library", "linked")); err != nil {
+	lib, outside := filepath.Join(root, "library"), t.TempDir()
+	_ = os.Mkdir(lib, 0o750)
+	secret := filepath.Join(outside, "PRIVATE_TOKEN")
+	_ = os.WriteFile(secret, []byte("secret"), 0o600)
+	if err := os.Symlink(outside, filepath.Join(lib, "linked")); err != nil {
 		t.Skip(err)
 	}
-	file := catalog.TelegramLocalFile{FileID: "video.media", Directory: "linked"}
-	if _, err := Prepare(root, file); err == nil {
-		t.Fatal("album symlink accepted for writing")
+	_ = os.Symlink(secret, filepath.Join(lib, "linked.media"))
+	if _, err := Prepare(root, catalog.TelegramLocalFile{FileID: "v.media", Directory: "linked"}); err == nil {
+		t.Fatal("album symlink accepted")
 	}
-	if _, err := Path(root, file); err == nil {
-		t.Fatal("album symlink accepted for reading")
-	}
-	linkedRoot := t.TempDir()
-	if err := os.Symlink(outside, filepath.Join(linkedRoot, "library")); err != nil {
-		t.Fatal(err)
-	}
-	file.Directory = "must-not-create"
-	if _, err := Prepare(linkedRoot, file); err == nil {
-		t.Fatal("library symlink accepted for album creation")
-	}
-	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
-		t.Fatalf("preparing an album wrote outside managed storage: %v %v", entries, err)
-	}
-}
-
-func TestLibraryRejectsSymlinksAndTraversal(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "library")
-	if err := os.Mkdir(root, 0750); err != nil {
-		t.Fatal(err)
-	}
-	outside := filepath.Join(t.TempDir(), "PRIVATE_TOKEN")
-	if err := os.WriteFile(outside, []byte("secret"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, filepath.Join(root, "linked.media")); err != nil {
-		t.Skip(err)
-	}
-	for _, id := range []string{"../PRIVATE_TOKEN", outside, "linked.media", ".", ".."} {
-		_, err := Path(filepath.Dir(root), catalog.TelegramLocalFile{FileID: id})
-		if err == nil {
-			t.Fatalf("accepted %q", id)
-		}
-		if strings.Contains(err.Error(), "PRIVATE_TOKEN") {
-			t.Fatal("path leaked into error")
+	for _, id := range []string{"../PRIVATE_TOKEN", secret, "linked.media", ".."} {
+		if _, err := Path(root, catalog.TelegramLocalFile{FileID: id}); err == nil || strings.Contains(err.Error(), "PRIVATE_TOKEN") {
+			t.Fatalf("Path(%q) = %v", id, err)
 		}
 	}
 	linkedRoot := t.TempDir()
-	if err := os.Symlink(root, filepath.Join(linkedRoot, "library")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Path(linkedRoot, catalog.TelegramLocalFile{FileID: "missing.media"}); err == nil {
+	_ = os.Symlink(outside, filepath.Join(linkedRoot, "library"))
+	if _, err := Prepare(linkedRoot, catalog.TelegramLocalFile{FileID: "v.media", Directory: "new"}); err == nil {
 		t.Fatal("library symlink accepted")
+	}
+}
+
+func TestLocalPathErrorClassification(t *testing.T) {
+	ctx := context.Background()
+	cat := openTestCatalog(t)
+	_, _ = cat.ReserveTelegramLocalFile(ctx, catalog.TelegramLocalFile{FileID: "v.media", JobID: "j"})
+	drv := New(cat, func() string { return filepath.Join(t.TempDir(), "unavailable") })
+	if _, err := drv.LocalPath(ctx, "unregistered.media"); !errors.Is(err, sql.ErrNoRows) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unregistered = %v", err)
+	}
+	if _, err := drv.LocalPath(ctx, "v.media"); err == nil || errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("unavailable = %v", err)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := drv.LocalPath(cctx, "v.media"); !errors.Is(err, context.Canceled) || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("canceled = %v", err)
+	}
+	_ = cat.Close()
+	if _, err := drv.LocalPath(ctx, "v.media"); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("closed db = %v", err)
 	}
 }

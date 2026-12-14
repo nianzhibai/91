@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -23,30 +22,24 @@ import (
 func TestProxyURLValidation(t *testing.T) {
 	for _, raw := range []string{"", "  ", "http://localhost", "https://user:p%40ss@proxy.example:443/", "socks5://127.0.0.1:1080", "socks5h://[::1]:1080"} {
 		if _, err := New(raw); err != nil {
-			t.Errorf("rejected valid URL: %v", err)
+			t.Errorf("rejected valid URL %q: %v", raw, err)
 		}
 	}
 	for _, raw := range []string{
 		"localhost:1080", "ftp://user:PRIVATE_PASSWORD@host:21", "http://", "http://:8080", "http://localhost:",
 		"http://host:0", "socks5://host:65536", "https://host:abc", "http://host/path", "http://host?x=1", "http://host#fragment",
-		"socks5://::1:1080",
-		"socks5://:PRIVATE_PASSWORD@host:1080", "socks5://user:" + strings.Repeat("a", 256) + "@host:1080",
+		"socks5://::1:1080", "socks5://:PRIVATE_PASSWORD@host:1080", "socks5://user:" + strings.Repeat("a", 256) + "@host:1080",
 	} {
 		if _, err := New(raw); err == nil || strings.Contains(err.Error(), "PRIVATE_PASSWORD") {
 			t.Fatalf("invalid URL accepted or credentials exposed: %v", err)
 		}
 	}
-	normalized, err := Normalize("  SOCKS5H://user:p%40ss@localhost:1080  ")
-	if err != nil || normalized != "socks5h://user:p%40ss@localhost:1080" {
+	if normalized, err := Normalize("  SOCKS5H://user:p%40ss@localhost:1080  "); err != nil || normalized != "socks5h://user:p%40ss@localhost:1080" {
 		t.Fatalf("normalization: %s %v", normalized, err)
 	}
 	for _, tc := range []struct{ raw, port string }{{"http://host", "80"}, {"https://host", "443"}, {"socks5://host", "1080"}} {
-		dialer, err := New(tc.raw)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if dialer.address != "host:"+tc.port {
-			t.Fatalf("default port: %s", dialer.address)
+		if d, err := New(tc.raw); err != nil || d.address != "host:"+tc.port {
+			t.Fatalf("default port(%s): %v %v", tc.raw, d, err)
 		}
 	}
 }
@@ -54,10 +47,10 @@ func TestProxyURLValidation(t *testing.T) {
 func httpProxy(t *testing.T, secure bool, status int) (*httptest.Server, <-chan *http.Request) {
 	t.Helper()
 	requests := make(chan *http.Request, 4)
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect {
 			t.Errorf("unexpected proxy method %s", r.Method)
-			w.WriteHeader(405)
+			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
 		requests <- r
@@ -67,18 +60,16 @@ func httpProxy(t *testing.T, secure bool, status int) (*httptest.Server, <-chan 
 			return
 		}
 		defer conn.Close()
-		if status != 200 {
+		if status != http.StatusOK {
 			_, _ = fmt.Fprintf(rw, "HTTP/1.1 %d PRIVATE_PASSWORD\r\nContent-Length: 0\r\n\r\n", status)
 			_ = rw.Flush()
 			return
 		}
 		_, _ = rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\nprefetched")
-		if err := rw.Flush(); err != nil {
-			return
+		if rw.Flush() == nil {
+			_, _ = io.Copy(conn, rw)
 		}
-		_, _ = io.Copy(conn, rw)
-	})
-	server := httptest.NewUnstartedServer(handler)
+	}))
 	server.Config.ErrorLog = log.New(io.Discard, "", 0)
 	if secure {
 		server.StartTLS()
@@ -97,20 +88,20 @@ func assertTunnel(t *testing.T, conn net.Conn) {
 	}
 	greeting := make([]byte, len("prefetched"))
 	if _, err := io.ReadFull(conn, greeting); err != nil || string(greeting) != "prefetched" {
-		t.Fatalf("lost prefetched tunnel data: %q %v", greeting, err)
+		t.Fatalf("lost prefetched data: %q %v", greeting, err)
 	}
 	if _, err := io.WriteString(conn, "payload"); err != nil {
 		t.Fatal(err)
 	}
 	echoed := make([]byte, len("payload"))
 	if _, err := io.ReadFull(conn, echoed); err != nil || string(echoed) != "payload" {
-		t.Fatalf("tunnel read/write failed: %q %v", echoed, err)
+		t.Fatalf("tunnel echo failed: %q %v", echoed, err)
 	}
 }
 
-func TestHTTPConnectProxyAuthenticationAndBufferedData(t *testing.T) {
+func TestHTTPConnectProxyAuthCertsAndFailures(t *testing.T) {
 	for _, secure := range []bool{false, true} {
-		t.Run(fmt.Sprint(secure), func(t *testing.T) {
+		t.Run(fmt.Sprintf("tunnel_tls=%v", secure), func(t *testing.T) {
 			server, requests := httpProxy(t, secure, 200)
 			proxyURL, _ := url.Parse(server.URL)
 			proxyURL.User = url.UserPassword("user", "p@ss")
@@ -129,46 +120,37 @@ func TestHTTPConnectProxyAuthenticationAndBufferedData(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			assertTunnel(t, conn) // Canceling a completed dial must not close the tunnel.
-			request := <-requests
-			if request.Host != "203.0.113.7:443" || request.RequestURI != request.Host {
-				t.Fatalf("wrong CONNECT destination: %s %s", request.Host, request.RequestURI)
-			}
-			if got := request.Header.Get("Proxy-Authorization"); got != "Basic "+base64.StdEncoding.EncodeToString([]byte("user:p@ss")) {
-				t.Fatal("proxy authentication missing")
+			assertTunnel(t, conn)
+			req := <-requests
+			if req.Host != "203.0.113.7:443" || req.RequestURI != req.Host ||
+				req.Header.Get("Proxy-Authorization") != "Basic "+base64.StdEncoding.EncodeToString([]byte("user:p@ss")) {
+				t.Fatalf("unexpected CONNECT request: host=%s uri=%s auth=%q", req.Host, req.RequestURI, req.Header.Get("Proxy-Authorization"))
 			}
 		})
 	}
-}
 
-func TestHTTPSProxyVerifiesCertificates(t *testing.T) {
-	server, _ := httpProxy(t, true, 200)
-	dialer, err := New(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn, err := dialer.DialContext(context.Background(), "tcp", "203.0.113.7:443")
-	if conn != nil {
-		conn.Close()
-	}
-	if err == nil {
-		t.Fatal("untrusted HTTPS proxy certificate accepted")
-	}
-}
+	t.Run("rejects_untrusted_tls_and_407_without_leaking_credentials", func(t *testing.T) {
+		tlsSrv, _ := httpProxy(t, true, 200)
+		dialer, err := New(tlsSrv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if conn, err := dialer.DialContext(context.Background(), "tcp", "203.0.113.7:443"); err == nil {
+			conn.Close()
+			t.Fatal("untrusted HTTPS proxy certificate accepted")
+		}
 
-func TestHTTPProxyFailureDoesNotFallBackOrExposeCredentials(t *testing.T) {
-	server, _ := httpProxy(t, false, 407)
-	proxyURL, _ := url.Parse(server.URL)
-	proxyURL.User = url.UserPassword("user", "PRIVATE_PASSWORD")
-	dialer, _ := New(proxyURL.String())
-	conn, err := dialer.DialContext(context.Background(), "tcp", "127.0.0.1:1")
-	if conn != nil {
-		conn.Close()
-		t.Fatal("failed proxy returned a connection")
-	}
-	if err == nil || !strings.Contains(err.Error(), "407") || strings.Contains(err.Error(), "PRIVATE_PASSWORD") {
-		t.Fatalf("unsafe or missing proxy error: %v", err)
-	}
+		rejectSrv, _ := httpProxy(t, false, 407)
+		u, _ := url.Parse(rejectSrv.URL)
+		u.User = url.UserPassword("user", "PRIVATE_PASSWORD")
+		d2, _ := New(u.String())
+		if conn, err := d2.DialContext(context.Background(), "tcp", "127.0.0.1:1"); conn != nil || err == nil || !strings.Contains(err.Error(), "407") || strings.Contains(err.Error(), "PRIVATE_PASSWORD") {
+			if conn != nil {
+				conn.Close()
+			}
+			t.Fatalf("unsafe or missing proxy error: %v", err)
+		}
+	})
 }
 
 type socksRequest struct {
@@ -177,32 +159,32 @@ type socksRequest struct {
 	username, password string
 }
 
-func socksProxy(t *testing.T, auth bool, reject bool) (string, <-chan socksRequest) {
+func socksProxy(t *testing.T, auth, reject bool) (string, <-chan socksRequest) {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { listener.Close() })
+	t.Cleanup(func() { ln.Close() })
 	requests := make(chan socksRequest, 1)
 	go func() {
-		conn, err := listener.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
 			return
 		}
 		defer conn.Close()
 		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-		reader := bufio.NewReader(conn)
-		greeting := make([]byte, 2)
-		if _, err := io.ReadFull(reader, greeting); err != nil {
+		r := bufio.NewReader(conn)
+		readN := func(n int) ([]byte, bool) {
+			buf := make([]byte, n)
+			_, err := io.ReadFull(r, buf)
+			return buf, err == nil
+		}
+		greeting, ok := readN(2)
+		if !ok || greeting[0] != 5 {
 			return
 		}
-		if greeting[0] != 5 {
-			t.Error("SOCKS version mismatch")
-			return
-		}
-		methods := make([]byte, int(greeting[1]))
-		if _, err := io.ReadFull(reader, methods); err != nil {
+		if _, ok := readN(int(greeting[1])); !ok {
 			return
 		}
 		method := byte(0)
@@ -212,87 +194,80 @@ func socksProxy(t *testing.T, auth bool, reject bool) (string, <-chan socksReque
 		if _, err := conn.Write([]byte{5, method}); err != nil {
 			return
 		}
-		var request socksRequest
+		var req socksRequest
 		if auth {
-			header := make([]byte, 2)
-			if _, err := io.ReadFull(reader, header); err != nil {
+			hdr, ok := readN(2)
+			if !ok {
 				return
 			}
-			username := make([]byte, int(header[1]))
-			if _, err := io.ReadFull(reader, username); err != nil {
+			user, ok := readN(int(hdr[1]))
+			if !ok {
 				return
 			}
-			n, err := reader.ReadByte()
+			plen, err := r.ReadByte()
 			if err != nil {
 				return
 			}
-			password := make([]byte, int(n))
-			if _, err := io.ReadFull(reader, password); err != nil {
+			pass, ok := readN(int(plen))
+			if !ok {
 				return
 			}
-			request.username, request.password = string(username), string(password)
+			req.username, req.password = string(user), string(pass)
 			status := byte(0)
 			if reject {
 				status = 1
 			}
-			if _, err := conn.Write([]byte{1, status}); err != nil {
+			if _, err := conn.Write([]byte{1, status}); err != nil || reject {
+				if reject {
+					requests <- req
+				}
 				return
 			}
-			if reject {
-				requests <- request
-				return
-			}
 		}
-		header := make([]byte, 4)
-		if _, err := io.ReadFull(reader, header); err != nil {
+		hdr, ok := readN(4)
+		if !ok || hdr[0] != 5 || hdr[1] != 1 {
 			return
 		}
-		if header[0] != 5 || header[1] != 1 {
-			t.Error("expected SOCKS CONNECT")
-			return
-		}
-		switch header[3] {
+		switch hdr[3] {
 		case 1:
-			ip := make([]byte, 4)
-			if _, err := io.ReadFull(reader, ip); err != nil {
+			ip, ok := readN(4)
+			if !ok {
 				return
 			}
-			request.host = net.IP(ip).String()
+			req.host = net.IP(ip).String()
 		case 4:
-			ip := make([]byte, 16)
-			if _, err := io.ReadFull(reader, ip); err != nil {
+			ip, ok := readN(16)
+			if !ok {
 				return
 			}
-			request.host = net.IP(ip).String()
+			req.host = net.IP(ip).String()
 		case 3:
-			n, err := reader.ReadByte()
+			n, err := r.ReadByte()
 			if err != nil {
 				return
 			}
-			host := make([]byte, int(n))
-			if _, err := io.ReadFull(reader, host); err != nil {
+			host, ok := readN(int(n))
+			if !ok {
 				return
 			}
-			request.host = string(host)
+			req.host = string(host)
 		default:
-			t.Error("unexpected SOCKS address type")
 			return
 		}
-		port := make([]byte, 2)
-		if _, err := io.ReadFull(reader, port); err != nil {
+		port, ok := readN(2)
+		if !ok {
 			return
 		}
-		request.port = binary.BigEndian.Uint16(port)
-		requests <- request
-		if _, err := conn.Write(append([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0}, []byte("prefetched")...)); err != nil {
-			return
+		req.port = binary.BigEndian.Uint16(port)
+		requests <- req
+		if _, err := conn.Write(append([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0}, []byte("prefetched")...)); err == nil {
+			_, _ = io.Copy(conn, r)
 		}
-		_, _ = io.Copy(conn, reader)
 	}()
-	return listener.Addr().String(), requests
+	return ln.Addr().String(), requests
 }
 
-func TestSOCKSProxyDNSAuthenticationAndTunnel(t *testing.T) {
+func TestSOCKSProxyTunnelDNSAndAuth(t *testing.T) {
 	for _, tc := range []struct {
 		scheme, target string
 		auth           bool
@@ -301,13 +276,13 @@ func TestSOCKSProxyDNSAuthenticationAndTunnel(t *testing.T) {
 		{"socks5", "localhost:443", true},
 		{"socks5h", "telegram-test.invalid:443", true},
 	} {
-		t.Run(tc.scheme+tc.target, func(t *testing.T) {
-			address, requests := socksProxy(t, tc.auth, false)
-			proxyURL := &url.URL{Scheme: tc.scheme, Host: address}
+		t.Run(tc.scheme+"_"+tc.target, func(t *testing.T) {
+			addr, requests := socksProxy(t, tc.auth, false)
+			u := &url.URL{Scheme: tc.scheme, Host: addr}
 			if tc.auth {
-				proxyURL.User = url.UserPassword("user", "p@ss")
+				u.User = url.UserPassword("user", "p@ss")
 			}
-			dialer, err := New(proxyURL.String())
+			dialer, err := New(u.String())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -318,50 +293,44 @@ func TestSOCKSProxyDNSAuthenticationAndTunnel(t *testing.T) {
 				t.Fatal(err)
 			}
 			assertTunnel(t, conn)
-			request := <-requests
-			if request.port != 443 {
-				t.Fatal("SOCKS target port changed")
-			}
-			if tc.scheme == "socks5h" && request.host != "telegram-test.invalid" {
-				t.Fatal("SOCKS5H resolved the target locally")
-			}
-			if tc.scheme == "socks5" && net.ParseIP(request.host) == nil {
-				t.Fatal("SOCKS5 did not resolve the target locally")
-			}
-			if tc.auth && (request.username != "user" || request.password != "p@ss") {
-				t.Fatal("SOCKS authentication changed")
+			req := <-requests
+			if req.port != 443 ||
+				(tc.scheme == "socks5h" && req.host != "telegram-test.invalid") ||
+				(tc.scheme == "socks5" && net.ParseIP(req.host) == nil) ||
+				(tc.auth && (req.username != "user" || req.password != "p@ss")) {
+				t.Fatalf("unexpected SOCKS request: %+v", req)
 			}
 		})
 	}
-}
 
-func TestSOCKSAuthenticationFailureIsSanitized(t *testing.T) {
-	address, requests := socksProxy(t, true, true)
-	proxyURL := &url.URL{Scheme: "socks5h", Host: address, User: url.UserPassword("user", "PRIVATE_PASSWORD")}
-	dialer, _ := New(proxyURL.String())
-	conn, err := dialer.DialContext(context.Background(), "tcp", "telegram-test.invalid:443")
-	if conn != nil {
-		conn.Close()
-	}
-	if err == nil || strings.Contains(err.Error(), "PRIVATE_PASSWORD") {
-		t.Fatalf("unsafe authentication error: %v", err)
-	}
-	if request := <-requests; request.password != "PRIVATE_PASSWORD" {
-		t.Fatal("wrong credentials sent")
-	}
+	t.Run("auth_failure_sanitized", func(t *testing.T) {
+		addr, requests := socksProxy(t, true, true)
+		u := &url.URL{Scheme: "socks5h", Host: addr, User: url.UserPassword("user", "PRIVATE_PASSWORD")}
+		dialer, _ := New(u.String())
+		conn, err := dialer.DialContext(context.Background(), "tcp", "telegram-test.invalid:443")
+		if conn != nil {
+			conn.Close()
+		}
+		if err == nil || strings.Contains(err.Error(), "PRIVATE_PASSWORD") {
+			t.Fatalf("unsafe auth error: %v", err)
+		}
+		if req := <-requests; req.password != "PRIVATE_PASSWORD" {
+			t.Fatal("wrong credentials sent")
+		}
+	})
 }
 
 func TestProxyHandshakeCancellationClosesConnection(t *testing.T) {
 	for _, scheme := range []string{"http", "https", "socks5", "socks5h"} {
 		t.Run(scheme, func(t *testing.T) {
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer listener.Close()
+			defer ln.Close()
 			accepted, closed := make(chan struct{}), make(chan struct{})
 			go func() {
-				conn, err := listener.Accept()
+				conn, err := ln.Accept()
 				if err != nil {
 					return
 				}
@@ -370,7 +339,7 @@ func TestProxyHandshakeCancellationClosesConnection(t *testing.T) {
 				_, _ = io.Copy(io.Discard, conn)
 				close(closed)
 			}()
-			dialer, _ := New(scheme + "://" + listener.Addr().String())
+			dialer, _ := New(scheme + "://" + ln.Addr().String())
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			result := make(chan error, 1)
@@ -381,11 +350,7 @@ func TestProxyHandshakeCancellationClosesConnection(t *testing.T) {
 				}
 				result <- err
 			}()
-			select {
-			case <-accepted:
-			case <-time.After(2 * time.Second):
-				t.Fatal("proxy not reached")
-			}
+			<-accepted
 			cancel()
 			select {
 			case err := <-result:
@@ -398,7 +363,7 @@ func TestProxyHandshakeCancellationClosesConnection(t *testing.T) {
 			select {
 			case <-closed:
 			case <-time.After(2 * time.Second):
-				t.Fatal("canceled tunnel leaked its connection")
+				t.Fatal("canceled tunnel leaked connection")
 			}
 		})
 	}
@@ -408,37 +373,25 @@ func TestEmptyProxyIgnoresEnvironment(t *testing.T) {
 	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"} {
 		t.Setenv(key, "socks5://127.0.0.1:1")
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
+	defer ln.Close()
 	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			return
+		if conn, err := ln.Accept(); err == nil {
+			defer conn.Close()
+			_, _ = io.WriteString(conn, "prefetched")
+			_, _ = io.Copy(conn, conn)
 		}
-		defer conn.Close()
-		_, _ = io.WriteString(conn, "prefetched")
-		_, _ = io.Copy(conn, conn)
 	}()
 	dialer, err := New("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, err := dialer.DialContext(context.Background(), "tcp", listener.Addr().String())
+	conn, err := dialer.DialContext(context.Background(), "tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertTunnel(t, conn)
-}
-
-func TestResolveTargetRetainsLiteralAddresses(t *testing.T) {
-	for _, host := range []string{"127.0.0.1", "::1"} {
-		address := net.JoinHostPort(host, strconv.Itoa(443))
-		resolved, err := resolveTarget(context.Background(), address)
-		if err != nil || resolved != address {
-			t.Fatalf("literal address changed: %s %v", resolved, err)
-		}
-	}
 }

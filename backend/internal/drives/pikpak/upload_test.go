@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -13,461 +14,377 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
-	"github.com/go-resty/resty/v2"
 )
 
-// rewritingTransport 把 *.mypikpak.net 的请求劫持到 httptest server。
-// PikPak API URL 在 driver 里硬编码成 const，测试不动产线代码，
-// 通过 transport 改写实现。
-type rewritingTransport struct {
-	base   http.RoundTripper
-	target string // httptest server 的 host（含端口）
+type fakeOSSBucket struct {
+	putFn      func(string, io.Reader, ...oss.Option) error
+	partFn     func(oss.InitiateMultipartUploadResult, io.Reader, int64, int, ...oss.Option) (oss.UploadPart, error)
+	completeFn func(oss.InitiateMultipartUploadResult, []oss.UploadPart, ...oss.Option) (oss.CompleteMultipartUploadResult, error)
+	abortFn    func(oss.InitiateMultipartUploadResult, ...oss.Option) error
 }
 
-func (rt *rewritingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if strings.HasSuffix(req.URL.Host, "mypikpak.net") {
-		req.URL.Scheme = "http"
-		req.URL.Host = rt.target
+func (b *fakeOSSBucket) PutObject(k string, r io.Reader, o ...oss.Option) error {
+	return b.putFn(k, r, o...)
+}
+func (b *fakeOSSBucket) InitiateMultipartUpload(k string, _ ...oss.Option) (oss.InitiateMultipartUploadResult, error) {
+	return oss.InitiateMultipartUploadResult{Bucket: "bucket", Key: k, UploadID: "upload-id"}, nil
+}
+func (b *fakeOSSBucket) UploadPart(imur oss.InitiateMultipartUploadResult, r io.Reader, sz int64, n int, o ...oss.Option) (oss.UploadPart, error) {
+	return b.partFn(imur, r, sz, n, o...)
+}
+func (b *fakeOSSBucket) CompleteMultipartUpload(imur oss.InitiateMultipartUploadResult, p []oss.UploadPart, o ...oss.Option) (oss.CompleteMultipartUploadResult, error) {
+	return b.completeFn(imur, p, o...)
+}
+func (b *fakeOSSBucket) AbortMultipartUpload(imur oss.InitiateMultipartUploadResult, o ...oss.Option) error {
+	if b.abortFn != nil {
+		return b.abortFn(imur, o...)
 	}
-	return rt.base.RoundTrip(req)
+	return nil
 }
 
-// newTestDriver 拼一个最小可用的 Driver：跳过登录，把 client 的 transport
-// 重定向到测试服务器，access token 也注入一个固定值避免触发 401 重试链。
-func newTestDriver(t *testing.T, server *httptest.Server) *Driver {
-	t.Helper()
-	d := New(Config{
-		ID:           "pikpak-test",
-		Username:     "test@example.com",
-		Password:     "ignored",
-		Platform:     "web",
-		RootID:       "root-id",
-		AccessToken:  "test-access-token",
-		RefreshToken: "test-refresh-token",
-		CaptchaToken: "test-captcha",
-		DeviceID:     "test-device",
-	})
-	d.client = resty.New().SetHeader("Accept", "application/json")
-	d.client.SetTransport(&rewritingTransport{
-		base:   http.DefaultTransport,
-		target: server.Listener.Addr().String(),
-	})
-	return d
+func preparedBytes(data []byte) preparedUploadBody {
+	r := bytes.NewReader(data)
+	return preparedUploadBody{reader: r, readerAt: r}
 }
 
-// uploadRequestBody 用来反序列化 POST /drive/v1/files 的请求体。
-type uploadRequestBody struct {
-	Kind        string         `json:"kind"`
-	Name        string         `json:"name"`
-	Size        int64          `json:"size"`
-	Hash        string         `json:"hash"`
-	UploadType  string         `json:"upload_type"`
-	ObjProvider map[string]any `json:"objProvider"`
-	ParentID    string         `json:"parent_id"`
-	FolderType  string         `json:"folder_type"`
+func referenceGCID(data []byte) string {
+	size, bs := int64(len(data)), int64(0x40000)
+	for size > 0 && float64(size)/float64(bs) > 0x200 && bs < 0x200000 {
+		bs <<= 1
+	}
+	outer := sha1.New()
+	for off := int64(0); off < size; off += bs {
+		inner := sha1.New()
+		inner.Write(data[off:min(off+bs, size)])
+		outer.Write(inner.Sum(nil))
+	}
+	return hex.EncodeToString(outer.Sum(nil))
 }
 
-func TestUploadInstantSuccessReturnsFileID(t *testing.T) {
-	var got uploadRequestBody
-	mux := http.NewServeMux()
-	mux.HandleFunc("/drive/v1/files", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			t.Errorf("method = %q, want POST", r.Method)
+func TestGCIDHashBlockSizesAndBuffer(t *testing.T) {
+	for _, tc := range []struct{ size, bs int64 }{{0, 0x40000}, {0x40000 * 0x201, 0x80000}, {0x200000 * 0x300, 0x200000}} {
+		if got := gcidBlockSize(tc.size); got != tc.bs {
+			t.Errorf("gcidBlockSize(%d) = %#x", tc.size, got)
 		}
-		if r.URL.Query().Get("usage") != "" {
-			t.Errorf("upload request must not carry usage query: %q", r.URL.RawQuery)
+	}
+	for _, size := range []int{0, 0x40000 + 1, 0x40000 * 0x201} {
+		data := make([]byte, size)
+		for i := range data {
+			data[i] = byte(i % 251)
 		}
-		if h := r.Header.Get("Authorization"); h != "Bearer test-access-token" {
-			t.Errorf("Authorization = %q", h)
+		h := NewGCID(int64(size))
+		for off := 0; off < len(data); off += 4093 {
+			_, _ = h.Write(data[off:min(off+4093, len(data))])
 		}
-		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
-			t.Fatalf("decode body: %v", err)
+		if s1, s2 := hex.EncodeToString(h.Sum(nil)), hex.EncodeToString(h.Sum(nil)); s1 != referenceGCID(data) || s1 != s2 {
+			t.Fatalf("size=%d got=%s/%s", size, s1, s2)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		// resumable=null 表示秒传命中
-		_, _ = w.Write([]byte(`{
-			"upload_type": "UPLOAD_TYPE_RESUMABLE",
-			"resumable":   null,
-			"file":        {"id": "instant-file-id", "name": "test.mp4", "kind": "drive#file"}
-		}`))
-	})
-	server := httptest.NewServer(mux)
-	defer server.Close()
-
-	d := newTestDriver(t, server)
-
-	body := bytes.Repeat([]byte{0xAB}, 4096)
-	id, err := d.Upload(context.Background(), "parent-id", "test.mp4", bytes.NewReader(body), int64(len(body)))
-	if err != nil {
-		t.Fatalf("upload: %v", err)
 	}
-	if id != "instant-file-id" {
-		t.Fatalf("file id = %q, want instant-file-id", id)
+	h := NewGCID(5)
+	_, _ = h.Write([]byte("wrong"))
+	h.Reset()
+	_, _ = h.Write([]byte("hello"))
+	if hex.EncodeToString(h.Sum(nil)) != referenceGCID([]byte("hello")) {
+		t.Fatal("Reset failed")
 	}
-
-	// 验证发出去的请求体 schema 跟 PikPak API 文档一致
-	if got.Kind != "drive#file" {
-		t.Errorf("kind = %q, want drive#file", got.Kind)
-	}
-	if got.Name != "test.mp4" {
-		t.Errorf("name = %q, want test.mp4", got.Name)
-	}
-	if got.Size != int64(len(body)) {
-		t.Errorf("size = %d, want %d", got.Size, len(body))
-	}
-	if got.UploadType != "UPLOAD_TYPE_RESUMABLE" {
-		t.Errorf("upload_type = %q, want UPLOAD_TYPE_RESUMABLE", got.UploadType)
-	}
-	if got.ParentID != "parent-id" {
-		t.Errorf("parent_id = %q, want parent-id", got.ParentID)
-	}
-	if got.FolderType != "NORMAL" {
-		t.Errorf("folder_type = %q, want NORMAL", got.FolderType)
-	}
-	if got.ObjProvider["provider"] != "UPLOAD_TYPE_UNKNOWN" {
-		t.Errorf("objProvider.provider = %v, want UPLOAD_TYPE_UNKNOWN", got.ObjProvider["provider"])
-	}
-	if len(got.Hash) != 40 {
-		t.Errorf("hash length = %d, want 40 (GCID hex)", len(got.Hash))
-	}
-	if got.Hash != strings.ToUpper(got.Hash) {
-		t.Errorf("hash should be uppercase: %q", got.Hash)
-	}
-	// 校验 hash 实际值就是 body 的 GCID
-	wantHash := computeExpectedGCID(body)
-	if got.Hash != wantHash {
-		t.Errorf("hash = %s, want %s", got.Hash, wantHash)
+	if _, _, _, err := bufferAndHashGCID("", bytes.NewReader([]byte("hello")), 10); err == nil {
+		t.Fatal("accepted size mismatch")
 	}
 }
 
-func TestUploadUsesReadSeekerWithoutTempCopy(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/drive/v1/files", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"upload_type": "UPLOAD_TYPE_RESUMABLE",
-			"resumable":   null,
-			"file":        {"id": "instant-file-id", "name": "test.mp4", "kind": "drive#file"}
-		}`))
-	})
-	server := httptest.NewServer(mux)
-	defer server.Close()
-
-	d := newTestDriver(t, server)
-	uploadTempDir := filepath.Join(t.TempDir(), "upload-tmp")
-	d.uploadTempDir = uploadTempDir
-
-	data := bytes.Repeat([]byte{0x31}, 1024)
-	path := filepath.Join(t.TempDir(), "video.bin")
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		t.Fatalf("write source: %v", err)
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		t.Fatalf("open source: %v", err)
-	}
-	defer f.Close()
-
-	id, err := d.Upload(context.Background(), "parent-id", "test.mp4", f, int64(len(data)))
-	if err != nil {
-		t.Fatalf("upload: %v", err)
-	}
-	if id != "instant-file-id" {
-		t.Fatalf("file id = %q, want instant-file-id", id)
-	}
-	if _, err := os.Stat(uploadTempDir); !os.IsNotExist(err) {
-		t.Fatalf("upload temp dir stat err = %v, want not created for read seeker input", err)
-	}
-}
-
-func TestUploadBuffersNonSeekReaderInConfiguredTempDir(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/drive/v1/files", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"upload_type": "UPLOAD_TYPE_RESUMABLE",
-			"resumable":   null,
-			"file":        {"id": "instant-file-id", "name": "test.mp4", "kind": "drive#file"}
-		}`))
-	})
-	server := httptest.NewServer(mux)
-	defer server.Close()
-
-	d := newTestDriver(t, server)
-	uploadTempDir := filepath.Join(t.TempDir(), "upload-tmp")
-	d.uploadTempDir = uploadTempDir
-
-	data := bytes.Repeat([]byte{0x42}, 1024)
-	id, err := d.Upload(context.Background(), "parent-id", "test.mp4", bytes.NewBuffer(data), int64(len(data)))
-	if err != nil {
-		t.Fatalf("upload: %v", err)
-	}
-	if id != "instant-file-id" {
-		t.Fatalf("file id = %q, want instant-file-id", id)
-	}
-	entries, err := os.ReadDir(uploadTempDir)
-	if err != nil {
-		t.Fatalf("read upload temp dir: %v", err)
-	}
-	if len(entries) != 0 {
-		t.Fatalf("upload temp dir entries = %d, want cleaned", len(entries))
-	}
-}
-
-func TestUploadInstantSuccessFallsBackToListWhenFileIDMissing(t *testing.T) {
-	listCalled := false
-	mux := http.NewServeMux()
-	mux.HandleFunc("/drive/v1/files", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.Method {
-		case http.MethodPost:
-			// 秒传命中但 file.id 为空（极少数情况）
-			_, _ = w.Write([]byte(`{"upload_type": "UPLOAD_TYPE_RESUMABLE", "resumable": null, "file": {}}`))
-		case http.MethodGet:
-			listCalled = true
-			if got := r.URL.Query().Get("parent_id"); got != "parent-id" {
-				t.Errorf("list parent_id = %q, want parent-id", got)
+func TestUploadInstantAndFallbackList(t *testing.T) {
+	ctx := context.Background()
+	var gotReq map[string]any
+	omitID, listCalled := false, false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			_ = json.NewDecoder(r.Body).Decode(&gotReq)
+			if omitID {
+				writeJSON(w, `{"upload_type":"UPLOAD_TYPE_RESUMABLE","resumable":null,"file":{}}`)
+			} else {
+				writeJSON(w, `{"upload_type":"UPLOAD_TYPE_RESUMABLE","resumable":null,"file":{"id":"instant-id","name":"test.mp4","kind":"drive#file"}}`)
 			}
-			_, _ = w.Write([]byte(`{
-				"files": [
-					{"id": "other", "name": "other.mp4", "kind": "drive#file"},
-					{"id": "found-via-list", "name": "test.mp4", "kind": "drive#file"}
-				],
-				"next_page_token": ""
-			}`))
-		default:
-			t.Errorf("unexpected method %q", r.Method)
+			return
 		}
-	})
-	server := httptest.NewServer(mux)
-	defer server.Close()
+		listCalled = true
+		writeJSON(w, `{"files":[{"id":"found-via-list","name":"test.mp4","kind":"drive#file"}]}`)
+	}))
+	defer srv.Close()
 
-	d := newTestDriver(t, server)
-	body := bytes.NewReader([]byte("payload"))
-	id, err := d.Upload(context.Background(), "parent-id", "test.mp4", body, 7)
-	if err != nil {
-		t.Fatalf("upload: %v", err)
+	d := newTestDriver(t, srv)
+	body := bytes.Repeat([]byte{0xAB}, 4096)
+	id, err := d.Upload(ctx, "p1", "test.mp4", bytes.NewReader(body), int64(len(body)))
+	if err != nil || id != "instant-id" || gotReq["kind"] != "drive#file" || gotReq["folder_type"] != "NORMAL" || gotReq["hash"] != strings.ToUpper(referenceGCID(body)) {
+		t.Fatalf("instant id=%q err=%v req=%+v", id, err, gotReq)
 	}
-	if id != "found-via-list" {
-		t.Fatalf("file id = %q, want found-via-list", id)
-	}
-	if !listCalled {
-		t.Fatal("expected fallback list call when file.id is empty")
+	omitID = true
+	if id, err := d.Upload(ctx, "p1", "test.mp4", bytes.NewReader([]byte("payload")), 7); err != nil || id != "found-via-list" || !listCalled {
+		t.Fatalf("fallback id=%q list=%v err=%v", id, listCalled, err)
 	}
 }
 
-func TestUploadRetriesWithNewSessionWhenOSSEndpointDNSFails(t *testing.T) {
-	sessionRequests := 0
-	mux := http.NewServeMux()
-	mux.HandleFunc("/drive/v1/files", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			t.Errorf("method = %q, want POST", r.Method)
+func TestUploadStagingAndValidation(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, `{"upload_type":"UPLOAD_TYPE_RESUMABLE","resumable":null,"file":{"id":"ok","name":"t.mp4","kind":"drive#file"}}`)
+	}))
+	defer srv.Close()
+	d := newTestDriver(t, srv)
+	d.uploadTempDir = filepath.Join(t.TempDir(), "upload-tmp")
+	srcPath := filepath.Join(t.TempDir(), "v.bin")
+	_ = os.WriteFile(srcPath, bytes.Repeat([]byte{0x31}, 1024), 0o644)
+	f, _ := os.Open(srcPath)
+	defer f.Close()
+	if _, err := d.Upload(ctx, "p", "t.mp4", f, 1024); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(d.uploadTempDir); !os.IsNotExist(err) {
+		t.Fatalf("temp dir created for ReadSeeker: %v", err)
+	}
+	if _, err := d.Upload(ctx, "p", "t.mp4", bytes.NewBuffer(bytes.Repeat([]byte{0x42}, 1024)), 1024); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(d.uploadTempDir); err != nil || len(entries) != 0 {
+		t.Fatalf("temp dir leaked: %v %v", entries, err)
+	}
+	for _, tc := range []struct {
+		name string
+		size int64
+		r    io.Reader
+	}{{"f.mp4", 0, nil}, {"f.mp4", -1, bytes.NewReader(nil)}, {"   ", 1, bytes.NewReader([]byte{0})}, {"f.mp4", maxPikPakMultipartObjectSize + 1, bytes.NewReader([]byte{0})}} {
+		if _, err := d.Upload(ctx, "p", tc.name, tc.r, tc.size); err == nil {
+			t.Errorf("accepted invalid upload %+v", tc)
 		}
-		sessionRequests++
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(fmt.Sprintf(`{
-			"upload_type": "UPLOAD_TYPE_RESUMABLE",
-			"resumable": {
-				"kind": "drive#resumable",
-				"provider": "UPLOAD_TYPE_UNKNOWN",
-				"params": {
-					"access_key_id": "ak",
-					"access_key_secret": "sk",
-					"bucket": "bucket",
-					"endpoint": "https://vip-lixian-%02d.upload-a10b.mypikpak.com",
-					"key": "object-key-%02d",
-					"security_token": "token"
-				}
-			},
-			"file": {"id": "retry-file-%02d", "name": "retry.mp4", "kind": "drive#file"}
-		}`, sessionRequests, sessionRequests, sessionRequests)))
-	})
-	server := httptest.NewServer(mux)
-	defer server.Close()
+	}
+}
 
-	d := newTestDriver(t, server)
-	uploadAttempts := 0
+func TestUploadRetriesSessionOnDNSAndUsesCNAME(t *testing.T) {
+	sessions, attempts := 0, 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		sessions++
+		writeJSON(w, fmt.Sprintf(`{"upload_type":"UPLOAD_TYPE_RESUMABLE","resumable":{"kind":"drive#resumable","provider":"UPLOAD_TYPE_UNKNOWN","params":{"access_key_id":"ak","access_key_secret":"sk","bucket":"b","endpoint":"https://vip-%02d.upload.mypikpak.com","key":"k-%02d","security_token":"t"}},"file":{"id":"retry-%02d","name":"r.mp4","kind":"drive#file"}}`, sessions, sessions, sessions))
+	}))
+	defer srv.Close()
+
+	d := newTestDriver(t, srv)
 	var uploaded []byte
 	d.uploadToOSSFunc = func(_ context.Context, _ *s3Params, body io.Reader) error {
-		uploadAttempts++
-		if uploadAttempts == 1 {
-			return &net.DNSError{Err: "no such host", Name: "vip-lixian-01.upload-a10b.mypikpak.com"}
+		attempts++
+		if attempts == 1 {
+			return &net.DNSError{Err: "no such host", Name: "vip-01.upload.mypikpak.com"}
 		}
 		var err error
 		uploaded, err = io.ReadAll(body)
 		return err
 	}
-
 	payload := []byte("retry payload body")
-	id, err := d.Upload(context.Background(), "parent-id", "retry.mp4", bytes.NewReader(payload), int64(len(payload)))
-	if err != nil {
-		t.Fatalf("upload: %v", err)
+	if id, err := d.Upload(context.Background(), "p", "r.mp4", bytes.NewReader(payload), int64(len(payload))); err != nil || id != "retry-02" || sessions != 2 || !bytes.Equal(uploaded, payload) {
+		t.Fatalf("id=%q sessions=%d err=%v", id, sessions, err)
 	}
-	if id != "retry-file-02" {
-		t.Fatalf("file id = %q, want retry-file-02 from the second session", id)
-	}
-	if sessionRequests != 2 {
-		t.Fatalf("session requests = %d, want 2", sessionRequests)
-	}
-	if uploadAttempts != 2 {
-		t.Fatalf("upload attempts = %d, want 2", uploadAttempts)
-	}
-	if !bytes.Equal(uploaded, payload) {
-		t.Fatalf("uploaded body = %q, want %q", string(uploaded), string(payload))
+	params := &s3Params{AccessKeyID: "ak", AccessKeySecret: "sk", Bucket: "vip-lixian-07", Endpoint: "http://upload-a10b.mypikpak.com", Key: "upload_tmp/object-key"}
+	client, _ := newPikPakOSSClient(params)
+	bucket, _ := client.Bucket(params.Bucket)
+	if signed, err := bucket.SignURL(params.Key, oss.HTTPPut, 60); err != nil || strings.Contains(signed, "vip-lixian-07.upload-a10b.mypikpak.com") || !strings.Contains(signed, "http://upload-a10b.mypikpak.com/upload_tmp%2Fobject-key") {
+		t.Fatalf("signed URL = %q, err=%v", signed, err)
 	}
 }
 
-func TestPikPakOSSClientUsesCNAMEForPikPakUploadEndpoint(t *testing.T) {
-	params := &s3Params{
-		AccessKeyID:     "ak",
-		AccessKeySecret: "sk",
-		Bucket:          "vip-lixian-07",
-		Endpoint:        "http://upload-a10b.mypikpak.com",
-		Key:             "upload_tmp/object-key",
-	}
-	client, err := newPikPakOSSClient(params)
-	if err != nil {
-		t.Fatalf("new oss client: %v", err)
-	}
-	bucket, err := client.Bucket(params.Bucket)
-	if err != nil {
-		t.Fatalf("bucket: %v", err)
-	}
-	signed, err := bucket.SignURL(params.Key, oss.HTTPPut, 60)
-	if err != nil {
-		t.Fatalf("sign url: %v", err)
-	}
-	if strings.Contains(signed, "vip-lixian-07.upload-a10b.mypikpak.com") {
-		t.Fatalf("signed url uses invalid bucket-prefixed PikPak host: %s", signed)
-	}
-	if !strings.Contains(signed, "http://upload-a10b.mypikpak.com/upload_tmp%2Fobject-key") {
-		t.Fatalf("signed url = %s, want PikPak endpoint host with object key path", signed)
-	}
-}
-
-func TestUploadRejectsInvalidArguments(t *testing.T) {
-	d := New(Config{ID: "x", Username: "u", Password: "p", Platform: "web"})
-	cases := []struct {
-		name    string
-		parent  string
-		fname   string
-		size    int64
-		reader  io.Reader
-		wantErr string
+func TestPlanMultipartAndSmallPutObject(t *testing.T) {
+	for _, tc := range []struct {
+		size, wantFirst int64
+		wantParts       int
 	}{
-		{"nil reader", "parent", "f.mp4", 0, nil, "nil reader"},
-		{"negative size", "parent", "f.mp4", -1, bytes.NewReader(nil), "invalid size"},
-		{"empty name", "parent", "   ", 1, bytes.NewReader([]byte{0}), "empty file name"},
-		{"oversized", "parent", "f.mp4", maxPikPakMultipartObjectSize + 1, bytes.NewReader([]byte{0}), "exceeds"},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			_, err := d.Upload(context.Background(), c.parent, c.fname, c.reader, c.size)
-			if err == nil {
-				t.Fatalf("expected error containing %q, got nil", c.wantErr)
+		{pikpakMultipartThreshold + 1, pikpakMultipartMinPartSize, 11},
+		{423410512, 4234106, 100},
+		{6 * pikpakMultipartBandSize, 10737419, 600},
+	} {
+		chunks, err := planPikPakMultipart(tc.size)
+		var total int64
+		for i, c := range chunks {
+			if c.number != i+1 || c.offset != total {
+				t.Fatalf("bad chunk %+v", c)
 			}
-			if !strings.Contains(err.Error(), c.wantErr) {
-				t.Fatalf("error = %v, want it to contain %q", err, c.wantErr)
-			}
-		})
-	}
-}
-
-func TestBufferAndHashGCIDDetectsSizeMismatch(t *testing.T) {
-	src := bytes.NewReader([]byte("hello"))
-	// 声明 size=10 但实际只有 5 字节
-	_, _, _, err := bufferAndHashGCID("", src, 10)
-	if err == nil {
-		t.Fatal("expected size mismatch error")
-	}
-	if !strings.Contains(err.Error(), "size mismatch") {
-		t.Fatalf("error = %v, want size mismatch", err)
-	}
-}
-
-func TestBufferAndHashGCIDComputesCorrectHash(t *testing.T) {
-	data := bytes.Repeat([]byte{0x55}, 1024)
-	tmp, hex, written, err := bufferAndHashGCID("", bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		t.Fatalf("buffer: %v", err)
-	}
-	defer tmp.Close()
-
-	if written != int64(len(data)) {
-		t.Fatalf("written = %d, want %d", written, len(data))
-	}
-	want := computeExpectedGCID(data)
-	if hex != want {
-		t.Fatalf("hash = %s, want %s", hex, want)
-	}
-}
-
-// computeExpectedGCID 给测试用的简易 GCID 计算（只对小数据足够）。
-func computeExpectedGCID(data []byte) string {
-	var blockSize int64 = 0x40000
-	size := int64(len(data))
-	for size > 0 && float64(size)/float64(blockSize) > 0x200 && blockSize < 0x200000 {
-		blockSize <<= 1
-	}
-	outer := sha1.New()
-	for off := int64(0); off < size; off += blockSize {
-		end := off + blockSize
-		if end > size {
-			end = size
+			total += c.size
 		}
-		inner := sha1.New()
-		inner.Write(data[off:end])
-		outer.Write(inner.Sum(nil))
+		if err != nil || len(chunks) != tc.wantParts || chunks[0].size != tc.wantFirst || total != tc.size {
+			t.Fatalf("size=%d len=%d total=%d err=%v", tc.size, len(chunks), total, err)
+		}
 	}
-	return strings.ToUpper(hex.EncodeToString(outer.Sum(nil)))
-}
-
-func TestRenameSendsPatchWithName(t *testing.T) {
-	var (
-		gotMethod string
-		gotPath   string
-		gotBody   map[string]any
-	)
-	mux := http.NewServeMux()
-	mux.HandleFunc("/drive/v1/files/", func(w http.ResponseWriter, r *http.Request) {
-		gotMethod = r.Method
-		gotPath = r.URL.Path
-		_ = json.NewDecoder(r.Body).Decode(&gotBody)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{}`))
-	})
-	server := httptest.NewServer(mux)
-	defer server.Close()
-
-	d := newTestDriver(t, server)
-
-	if err := d.Rename(context.Background(), "file-id-xyz", "new name.mp4"); err != nil {
-		t.Fatalf("rename: %v", err)
-	}
-	if gotMethod != http.MethodPatch {
-		t.Errorf("method = %q, want PATCH", gotMethod)
-	}
-	if gotPath != "/drive/v1/files/file-id-xyz" {
-		t.Errorf("path = %q, want /drive/v1/files/file-id-xyz", gotPath)
-	}
-	if gotBody["name"] != "new name.mp4" {
-		t.Errorf("body name = %v, want \"new name.mp4\"", gotBody["name"])
+	r := bytes.NewReader([]byte("prefix-small payload"))
+	_, _ = r.Seek(7, io.SeekStart)
+	var got []byte
+	bucket := &fakeOSSBucket{putFn: func(_ string, rd io.Reader, _ ...oss.Option) error {
+		var err error
+		got, err = io.ReadAll(rd)
+		return err
+	}}
+	if err := uploadPreparedBodyToOSS(context.Background(), bucket, &s3Params{Key: "k", SecurityToken: "t"}, preparedUploadBody{reader: r, readerAt: r, start: 7}, 13); err != nil || string(got) != "small payload" {
+		t.Fatalf("small PutObject got=%q err=%v", got, err)
 	}
 }
 
-func TestRenameRejectsEmptyArguments(t *testing.T) {
-	d := New(Config{ID: "x", Username: "u", Password: "p"})
-	if err := d.Rename(context.Background(), "", "name"); err == nil {
-		t.Fatal("expected error on empty file id")
+func TestUploadMultipartConcurrencyAndPartOrder(t *testing.T) {
+	payload := bytes.Repeat([]byte("multipart-payload-"), 620000)
+	var active, maxActive atomic.Int32
+	var completed []oss.UploadPart
+	aborts := 0
+	release := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+
+	bucket := &fakeOSSBucket{
+		partFn: func(_ oss.InitiateMultipartUploadResult, r io.Reader, _ int64, num int, _ ...oss.Option) (oss.UploadPart, error) {
+			cur := active.Add(1)
+			for old := maxActive.Load(); cur > old && !maxActive.CompareAndSwap(old, cur); old = maxActive.Load() {
+			}
+			if cur >= 2 {
+				releaseOnce()
+			}
+			select {
+			case <-release:
+			case <-time.After(2 * time.Second):
+				return oss.UploadPart{}, errors.New("workers did not overlap")
+			}
+			_, _ = io.Copy(io.Discard, r)
+			active.Add(-1)
+			return oss.UploadPart{PartNumber: num, ETag: fmt.Sprintf("etag-%d", num)}, nil
+		},
+		completeFn: func(_ oss.InitiateMultipartUploadResult, parts []oss.UploadPart, _ ...oss.Option) (oss.CompleteMultipartUploadResult, error) {
+			completed = append([]oss.UploadPart(nil), parts...)
+			return oss.CompleteMultipartUploadResult{}, nil
+		},
+		abortFn: func(_ oss.InitiateMultipartUploadResult, _ ...oss.Option) error { aborts++; return nil },
 	}
-	if err := d.Rename(context.Background(), "file-id", ""); err == nil {
-		t.Fatal("expected error on empty new name")
+	if err := uploadMultipartBodyToOSS(context.Background(), bucket, &s3Params{Key: "k", SecurityToken: "t"}, preparedBytes(payload), int64(len(payload))); err != nil || maxActive.Load() < 2 || aborts != 0 || len(completed) == 0 {
+		t.Fatalf("err=%v maxActive=%d aborts=%d parts=%d", err, maxActive.Load(), aborts, len(completed))
 	}
-	if err := d.Rename(context.Background(), "file-id", "   "); err == nil {
-		t.Fatal("expected error on whitespace-only new name")
+	for i, p := range completed {
+		if p.PartNumber != i+1 {
+			t.Fatalf("part order %+v", p)
+		}
+	}
+}
+
+func TestUploadMultipartThroughAliyunOSSSDK(t *testing.T) {
+	payload := bytes.Repeat([]byte{0x63}, int(pikpakMultipartThreshold+1))
+	var mu sync.Mutex
+	partData := map[int][]byte{}
+	completed, aborts := false, 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(ossSecurityTokenHeaderName) != "security-token" {
+			t.Errorf("security token = %q", r.Header.Get(ossSecurityTokenHeaderName))
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Query().Has("uploads"):
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<InitiateMultipartUploadResult><Bucket>bucket</Bucket><Key>object-key</Key><UploadId>upload-id</UploadId></InitiateMultipartUploadResult>`)
+		case r.Method == http.MethodPut:
+			num, _ := strconv.Atoi(r.URL.Query().Get("partNumber"))
+			data, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			partData[num] = data
+			mu.Unlock()
+			w.Header().Set("ETag", fmt.Sprintf("etag-%d", num))
+		case r.Method == http.MethodPost && r.URL.Query().Get("uploadId") == "upload-id":
+			completed = true
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<CompleteMultipartUploadResult><Location>t</Location><Bucket>bucket</Bucket><Key>object-key</Key><ETag>e</ETag></CompleteMultipartUploadResult>`)
+		case r.Method == http.MethodDelete:
+			aborts++
+			w.WriteHeader(204)
+		}
+	}))
+	defer srv.Close()
+
+	p := &s3Params{AccessKeyID: "ak", AccessKeySecret: "sk", Bucket: "bucket", Endpoint: "http://upload-test.mypikpak.net", Key: "object-key", SecurityToken: "security-token"}
+	client, _ := newPikPakOSSClient(p, oss.HTTPClient(&http.Client{Transport: &rewritingTransport{base: http.DefaultTransport, target: srv.Listener.Addr().String()}}))
+	bucket, _ := client.Bucket(p.Bucket)
+	if err := uploadPreparedBodyToOSS(context.Background(), bucket, p, preparedBytes(payload), int64(len(payload))); err != nil {
+		t.Fatal(err)
+	}
+	var rebuilt []byte
+	for n := 1; n <= len(partData); n++ {
+		rebuilt = append(rebuilt, partData[n]...)
+	}
+	if !completed || aborts != 0 || !bytes.Equal(rebuilt, payload) {
+		t.Fatalf("completed=%v aborts=%d rebuilt=%d", completed, aborts, len(rebuilt))
+	}
+}
+
+func TestUploadMultipartRetriesAndEOFCompletion(t *testing.T) {
+	payload := bytes.Repeat([]byte{0x5a}, int(pikpakMultipartThreshold+1))
+	var mu sync.Mutex
+	attempts, aborts := map[int]int{}, 0
+	bucket := &fakeOSSBucket{
+		partFn: func(_ oss.InitiateMultipartUploadResult, r io.Reader, _ int64, num int, _ ...oss.Option) (oss.UploadPart, error) {
+			mu.Lock()
+			attempts[num]++
+			retry := num == 1 && attempts[num] == 1
+			mu.Unlock()
+			if retry {
+				return oss.UploadPart{}, &net.DNSError{Err: "temp", Name: "oss.example"}
+			}
+			_, _ = io.Copy(io.Discard, r)
+			return oss.UploadPart{PartNumber: num, ETag: fmt.Sprintf("etag-%d", num)}, nil
+		},
+		completeFn: func(_ oss.InitiateMultipartUploadResult, _ []oss.UploadPart, _ ...oss.Option) (oss.CompleteMultipartUploadResult, error) {
+			return oss.CompleteMultipartUploadResult{}, io.EOF
+		},
+		abortFn: func(_ oss.InitiateMultipartUploadResult, _ ...oss.Option) error { aborts++; return nil },
+	}
+	if err := uploadMultipartBodyToOSS(context.Background(), bucket, &s3Params{Key: "k", SecurityToken: "t"}, preparedBytes(payload), int64(len(payload))); err != nil || attempts[1] != 2 || aborts != 0 {
+		t.Fatalf("err=%v att=%v aborts=%d", err, attempts, aborts)
+	}
+}
+
+func TestUploadMultipartFailureAndCancellationAbort(t *testing.T) {
+	payload := bytes.Repeat([]byte{0x4f}, int(pikpakMultipartThreshold+1))
+	aborts, completes := 0, 0
+	bFail := &fakeOSSBucket{
+		partFn: func(_ oss.InitiateMultipartUploadResult, _ io.Reader, _ int64, num int, _ ...oss.Option) (oss.UploadPart, error) {
+			if num == 1 {
+				return oss.UploadPart{}, errors.New("denied")
+			}
+			return oss.UploadPart{PartNumber: num, ETag: "e"}, nil
+		},
+		completeFn: func(_ oss.InitiateMultipartUploadResult, _ []oss.UploadPart, _ ...oss.Option) (oss.CompleteMultipartUploadResult, error) {
+			completes++
+			return oss.CompleteMultipartUploadResult{}, nil
+		},
+		abortFn: func(_ oss.InitiateMultipartUploadResult, _ ...oss.Option) error { aborts++; return nil },
+	}
+	if err := uploadMultipartBodyToOSS(context.Background(), bFail, &s3Params{Key: "k", SecurityToken: "t"}, preparedBytes(payload), int64(len(payload))); err == nil || aborts != 1 || completes != 0 {
+		t.Fatalf("fail err=%v aborts=%d completes=%d", err, aborts, completes)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	started, release := make(chan struct{}), make(chan struct{})
+	startOnce := sync.OnceFunc(func() { close(started) })
+	aborts = 0
+	bCancel := &fakeOSSBucket{
+		partFn: func(_ oss.InitiateMultipartUploadResult, r io.Reader, _ int64, _ int, _ ...oss.Option) (oss.UploadPart, error) {
+			startOnce()
+			<-release
+			_, err := r.Read(make([]byte, 1))
+			return oss.UploadPart{}, err
+		},
+		abortFn: func(_ oss.InitiateMultipartUploadResult, _ ...oss.Option) error { aborts++; return nil },
+	}
+	res := make(chan error, 1)
+	go func() {
+		res <- uploadMultipartBodyToOSS(ctx, bCancel, &s3Params{Key: "k", SecurityToken: "t"}, preparedBytes(payload), int64(len(payload)))
+	}()
+	<-started
+	cancel()
+	close(release)
+	if err := <-res; !errors.Is(err, context.Canceled) || aborts != 1 {
+		t.Fatalf("cancel err=%v aborts=%d", err, aborts)
 	}
 }

@@ -20,37 +20,18 @@ func TestDeleteDuplicateWithAssetsRemovesThumbnailDerivedAssets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open catalog: %v", err)
 	}
-	t.Cleanup(func() {
-		if err := cat.Close(); err != nil {
-			t.Fatalf("close catalog: %v", err)
-		}
-	})
+	t.Cleanup(func() { _ = cat.Close() })
 
 	now := time.Now()
 	canonical := &catalog.Video{
-		ID:          "video-canonical",
-		DriveID:     "drive-a",
-		FileID:      "canonical.mp4",
-		FileName:    "canonical.mp4",
-		Title:       "Canonical",
-		Size:        200,
-		PublishedAt: now,
-		CreatedAt:   now,
-		UpdatedAt:   now,
+		ID: "video-canonical", DriveID: "drive-a", FileID: "canonical.mp4", FileName: "canonical.mp4",
+		Title: "Canonical", Size: 200, PublishedAt: now, CreatedAt: now, UpdatedAt: now,
 	}
 	duplicate := &catalog.Video{
-		ID:            "video-duplicate",
-		DriveID:       "drive-b",
-		FileID:        "duplicate.mp4",
-		FileName:      "duplicate.mp4",
-		Title:         "Duplicate",
-		Size:          100,
-		PreviewLocal:  mediaasset.PreviewPath(localDir, "video-duplicate"),
-		PreviewStatus: "ready",
-		ThumbnailURL:  "/p/thumb/video-duplicate",
-		PublishedAt:   now.Add(time.Second),
-		CreatedAt:     now.Add(time.Second),
-		UpdatedAt:     now.Add(time.Second),
+		ID: "video-duplicate", DriveID: "drive-b", FileID: "duplicate.mp4", FileName: "duplicate.mp4",
+		Title: "Duplicate", Size: 100, PreviewLocal: mediaasset.PreviewPath(localDir, "video-duplicate"),
+		PreviewStatus: "ready", ThumbnailURL: "/p/thumb/video-duplicate",
+		PublishedAt: now.Add(time.Second), CreatedAt: now.Add(time.Second), UpdatedAt: now.Add(time.Second),
 	}
 	for _, video := range []*catalog.Video{canonical, duplicate} {
 		if err := cat.UpsertVideo(ctx, video); err != nil {
@@ -65,10 +46,10 @@ func TestDeleteDuplicateWithAssetsRemovesThumbnailDerivedAssets(t *testing.T) {
 	}
 	for _, path := range assets {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatalf("mkdir %s: %v", path, err)
+			t.Fatal(err)
 		}
 		if err := os.WriteFile(path, []byte("generated asset"), 0o644); err != nil {
-			t.Fatalf("write %s: %v", path, err)
+			t.Fatal(err)
 		}
 	}
 

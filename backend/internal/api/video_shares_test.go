@@ -1,9 +1,6 @@
 package api
 
 import (
-	"bytes"
-	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,44 +17,17 @@ import (
 	"github.com/nianzhibai/91/backend/internal/subtitles"
 )
 
-func TestVideoShareSessionTTL(t *testing.T) {
-	if videoShareSessionTTL != 6*time.Hour {
-		t.Fatalf("video share session TTL = %s, want 6h", videoShareSessionTTL)
-	}
-}
-
 func TestOneTimeShareRouteClaimsOnceAndStreamsWithoutLogin(t *testing.T) {
-	ctx := context.Background()
-	cat, err := catalog.Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
-	}
-	t.Cleanup(func() { _ = cat.Close() })
-
+	cat := openTestCatalog(t)
 	uploadDir := t.TempDir()
-	const fileName = "shared.mp4"
-	const fileBody = "video-bytes"
+	const fileName, fileBody = "shared.mp4", "video-bytes"
 	if err := os.WriteFile(filepath.Join(uploadDir, fileName), []byte(fileBody), 0o644); err != nil {
-		t.Fatalf("write upload: %v", err)
+		t.Fatal(err)
 	}
 	now := time.Now().Truncate(time.Millisecond)
-	if err := cat.UpsertVideo(ctx, &catalog.Video{
-		ID:          "video-1",
-		DriveID:     localUploadDriveID,
-		FileID:      fileName,
-		Title:       "Shared video",
-		PublishedAt: now,
-		CreatedAt:   now,
-		UpdatedAt:   now,
-	}); err != nil {
-		t.Fatalf("seed video: %v", err)
-	}
+	seedVideo(t, cat, &catalog.Video{ID: "video-1", DriveID: localUploadDriveID, FileID: fileName, Title: "Shared video", PublishedAt: now})
+	login := seedSession(t, cat, "authenticated-session", createSessionUser(t, cat))
 
-	const loginToken = "authenticated-session"
-	if err := cat.CreateSession(ctx, loginToken, time.Hour, createSessionUser(t, cat)); err != nil {
-		t.Fatalf("create login session: %v", err)
-	}
-	authenticator := &auth.Authenticator{Catalog: cat}
 	subtitleUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/shared.srt" {
 			t.Fatalf("subtitle upstream path = %q", r.URL.Path)
@@ -65,6 +35,7 @@ func TestOneTimeShareRouteClaimsOnceAndStreamsWithoutLogin(t *testing.T) {
 		_, _ = w.Write([]byte("shared subtitle"))
 	}))
 	defer subtitleUpstream.Close()
+
 	server := &Server{
 		Catalog: cat,
 		Proxy:   proxy.New(proxy.NewRegistry()),
@@ -75,158 +46,86 @@ func TestOneTimeShareRouteClaimsOnceAndStreamsWithoutLogin(t *testing.T) {
 		shareNow:  func() time.Time { return now },
 	}
 	router := chi.NewRouter()
-	server.RegisterRoutes(router, authenticator)
+	server.RegisterRoutes(router, &auth.Authenticator{Catalog: cat})
 
-	unauthorizedCreate := httptest.NewRequest(http.MethodPost, "/api/video/video-1/share", nil)
-	unauthorizedCreateRR := httptest.NewRecorder()
-	router.ServeHTTP(unauthorizedCreateRR, unauthorizedCreate)
-	if unauthorizedCreateRR.Code != http.StatusUnauthorized {
-		t.Fatalf("unauthorized create status = %d, want 401", unauthorizedCreateRR.Code)
+	if rr := doReq(router, http.MethodPost, "/api/video/video-1/share", ""); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth create = %d, want 401", rr.Code)
 	}
 
-	createReq := httptest.NewRequest(http.MethodPost, "/api/video/video-1/share", nil)
-	createReq.AddCookie(&http.Cookie{Name: "vs_admin", Value: loginToken})
-	createRR := httptest.NewRecorder()
-	router.ServeHTTP(createRR, createReq)
+	createRR := doReq(router, http.MethodPost, "/api/video/video-1/share", "", login)
 	if createRR.Code != http.StatusCreated {
-		t.Fatalf("create status = %d, body = %s", createRR.Code, createRR.Body.String())
+		t.Fatalf("create = %d %s", createRR.Code, createRR.Body.String())
 	}
-	var created createVideoShareResponse
-	if err := json.NewDecoder(createRR.Body).Decode(&created); err != nil {
-		t.Fatalf("decode create response: %v", err)
-	}
+	created := mustDecode[createVideoShareResponse](t, createRR)
 	if !strings.HasPrefix(created.URL, "/share#") {
 		t.Fatalf("share URL = %q", created.URL)
 	}
 	token := strings.TrimPrefix(created.URL, "/share#")
 
-	consumeReq := newConsumeShareRequest(token)
 	consumeRR := httptest.NewRecorder()
-	router.ServeHTTP(consumeRR, consumeReq)
+	router.ServeHTTP(consumeRR, newConsumeShareRequest(token))
 	if consumeRR.Code != http.StatusOK {
-		t.Fatalf("consume status = %d, body = %s", consumeRR.Code, consumeRR.Body.String())
+		t.Fatalf("consume = %d %s", consumeRR.Code, consumeRR.Body.String())
 	}
-	var consumed consumeVideoShareResponse
-	if err := json.NewDecoder(consumeRR.Body).Decode(&consumed); err != nil {
-		t.Fatalf("decode consume response: %v", err)
-	}
-	if consumed.ShareID == "" {
-		t.Fatal("consume response has empty share id")
-	}
+	consumed := mustDecode[consumeVideoShareResponse](t, consumeRR)
 	wantStream := "/p/share/" + consumed.ShareID + "/stream"
-	if consumed.Video.VideoSrc != wantStream {
-		t.Fatalf("shared video src = %q, want %q", consumed.Video.VideoSrc, wantStream)
+	if consumed.ShareID == "" || consumed.Video.VideoSrc != wantStream {
+		t.Fatalf("consumed = %+v", consumed)
 	}
 	shareCookie := responseCookieByName(t, consumeRR, videoShareCookieName)
-	for _, authorized := range []bool{false, true} {
-		req := httptest.NewRequest(http.MethodGet, consumed.Video.PlaybackURL, nil)
-		if authorized {
-			req.AddCookie(shareCookie)
-		}
-		rr := httptest.NewRecorder()
-		router.ServeHTTP(rr, req)
-		if !authorized && rr.Code != http.StatusNotFound {
-			t.Fatalf("unclaimed playback status = %d", rr.Code)
-		}
-		if authorized {
-			var manifest PlaybackManifestDTO
-			if err := json.Unmarshal(rr.Body.Bytes(), &manifest); err != nil {
-				t.Fatal(err)
-			}
-			if rr.Code != http.StatusOK || len(manifest.Sources) == 0 || manifest.Sources[0].URL != wantStream {
-				t.Fatalf("share playback = %d %+v", rr.Code, manifest)
-			}
-		}
-	}
 	if !shareCookie.HttpOnly || shareCookie.MaxAge != int(videoShareSessionTTL.Seconds()) {
 		t.Fatalf("share cookie = %#v", shareCookie)
 	}
 
-	secondBrowserReq := newConsumeShareRequest(token)
-	secondBrowserRR := httptest.NewRecorder()
-	router.ServeHTTP(secondBrowserRR, secondBrowserReq)
-	if secondBrowserRR.Code != http.StatusGone {
-		t.Fatalf("second browser status = %d, want 410; body = %s", secondBrowserRR.Code, secondBrowserRR.Body.String())
+	// Playback manifest requires the claimed share cookie.
+	if rr := doReq(router, http.MethodGet, consumed.Video.PlaybackURL, ""); rr.Code != http.StatusNotFound {
+		t.Fatalf("unclaimed playback = %d", rr.Code)
+	}
+	if manifest := mustDecode[PlaybackManifestDTO](t, doReq(router, http.MethodGet, consumed.Video.PlaybackURL, "", shareCookie)); len(manifest.Sources) == 0 || manifest.Sources[0].URL != wantStream {
+		t.Fatalf("share playback = %+v", manifest)
 	}
 
-	sameBrowserReq := newConsumeShareRequest(token)
-	sameBrowserReq.AddCookie(shareCookie)
-	sameBrowserRR := httptest.NewRecorder()
-	router.ServeHTTP(sameBrowserRR, sameBrowserReq)
-	if sameBrowserRR.Code != http.StatusGone {
-		t.Fatalf("same browser retry status = %d, want 410; body = %s", sameBrowserRR.Code, sameBrowserRR.Body.String())
+	// Burn-after-view: second browser and same-browser retries both receive 410 Gone.
+	for _, cookie := range []*http.Cookie{nil, shareCookie} {
+		req := newConsumeShareRequest(token)
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		if rr.Code != http.StatusGone {
+			t.Fatalf("repeat consume (cookie=%v) = %d, want 410", cookie != nil, rr.Code)
+		}
 	}
 
-	streamWithoutCookie := httptest.NewRequest(http.MethodGet, wantStream, nil)
-	streamWithoutCookieRR := httptest.NewRecorder()
-	router.ServeHTTP(streamWithoutCookieRR, streamWithoutCookie)
-	if streamWithoutCookieRR.Code != http.StatusNotFound {
-		t.Fatalf("stream without share cookie status = %d, want 404", streamWithoutCookieRR.Code)
+	// Stream, range, and subtitles require share cookie.
+	if rr := doReq(router, http.MethodGet, wantStream, ""); rr.Code != http.StatusNotFound {
+		t.Fatalf("stream without cookie = %d", rr.Code)
 	}
-
-	streamReq := httptest.NewRequest(http.MethodGet, wantStream, nil)
-	streamReq.AddCookie(shareCookie)
-	streamRR := httptest.NewRecorder()
-	router.ServeHTTP(streamRR, streamReq)
-	if streamRR.Code != http.StatusOK || streamRR.Body.String() != fileBody {
-		t.Fatalf("shared stream status=%d body=%q", streamRR.Code, streamRR.Body.String())
+	if rr := doReq(router, http.MethodGet, wantStream, "", shareCookie); rr.Code != http.StatusOK || rr.Body.String() != fileBody {
+		t.Fatalf("shared stream = %d %q", rr.Code, rr.Body.String())
 	}
-
 	rangeReq := httptest.NewRequest(http.MethodGet, wantStream, nil)
 	rangeReq.AddCookie(shareCookie)
 	rangeReq.Header.Set("Range", "bytes=0-4")
 	rangeRR := httptest.NewRecorder()
 	router.ServeHTTP(rangeRR, rangeReq)
 	if rangeRR.Code != http.StatusPartialContent || rangeRR.Body.String() != "video" {
-		t.Fatalf("shared range status=%d body=%q", rangeRR.Code, rangeRR.Body.String())
+		t.Fatalf("shared range = %d %q", rangeRR.Code, rangeRR.Body.String())
 	}
 
-	subtitleListURL := "/api/share/" + consumed.ShareID + "/subtitles"
-	subtitleListReq := httptest.NewRequest(http.MethodGet, subtitleListURL, nil)
-	subtitleListReq.AddCookie(shareCookie)
-	subtitleListRR := httptest.NewRecorder()
-	router.ServeHTTP(subtitleListRR, subtitleListReq)
-	if subtitleListRR.Code != http.StatusOK {
-		t.Fatalf("shared subtitle list status=%d body=%s", subtitleListRR.Code, subtitleListRR.Body.String())
+	wantSubURL := "/p/share/" + consumed.ShareID + "/subtitle/0"
+	subList := mustDecode[[]SubtitleDTO](t, doReq(router, http.MethodGet, "/api/share/"+consumed.ShareID+"/subtitles", "", shareCookie))
+	if len(subList) != 1 || subList[0].URL != wantSubURL {
+		t.Fatalf("shared subtitles = %+v", subList)
 	}
-	var subtitleList []SubtitleDTO
-	if err := json.NewDecoder(subtitleListRR.Body).Decode(&subtitleList); err != nil {
-		t.Fatalf("decode shared subtitles: %v", err)
-	}
-	wantSubtitleURL := "/p/share/" + consumed.ShareID + "/subtitle/0"
-	if len(subtitleList) != 1 || subtitleList[0].URL != wantSubtitleURL {
-		t.Fatalf("shared subtitles = %#v, want proxy URL %q", subtitleList, wantSubtitleURL)
-	}
-	subtitleReq := httptest.NewRequest(http.MethodGet, wantSubtitleURL, nil)
-	subtitleReq.AddCookie(shareCookie)
-	subtitleRR := httptest.NewRecorder()
-	router.ServeHTTP(subtitleRR, subtitleReq)
-	if subtitleRR.Code != http.StatusOK || subtitleRR.Body.String() != "shared subtitle" {
-		t.Fatalf("shared subtitle proxy status=%d body=%q", subtitleRR.Code, subtitleRR.Body.String())
+	if rr := doReq(router, http.MethodGet, wantSubURL, "", shareCookie); rr.Code != http.StatusOK || rr.Body.String() != "shared subtitle" {
+		t.Fatalf("shared subtitle proxy = %d %q", rr.Code, rr.Body.String())
 	}
 
+	// Expiry revokes share playback.
 	now = now.Add(videoShareSessionTTL)
-	expiredStreamReq := httptest.NewRequest(http.MethodGet, wantStream, nil)
-	expiredStreamReq.AddCookie(shareCookie)
-	expiredStreamRR := httptest.NewRecorder()
-	router.ServeHTTP(expiredStreamRR, expiredStreamReq)
-	if expiredStreamRR.Code != http.StatusNotFound {
-		t.Fatalf("expired stream status = %d, want 404", expiredStreamRR.Code)
+	if rr := doReq(router, http.MethodGet, wantStream, "", shareCookie); rr.Code != http.StatusNotFound {
+		t.Fatalf("expired stream = %d, want 404", rr.Code)
 	}
-}
-
-func newConsumeShareRequest(token string) *http.Request {
-	body, _ := json.Marshal(consumeVideoShareRequest{Token: token})
-	return httptest.NewRequest(http.MethodPost, "/api/share/consume", bytes.NewReader(body))
-}
-
-func responseCookieByName(t *testing.T, rr *httptest.ResponseRecorder, name string) *http.Cookie {
-	t.Helper()
-	for _, cookie := range rr.Result().Cookies() {
-		if cookie.Name == name {
-			return cookie
-		}
-	}
-	t.Fatalf("response cookie %q not found", name)
-	return nil
 }

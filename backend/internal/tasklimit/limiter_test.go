@@ -55,7 +55,7 @@ func TestLimitResizePreservesRunningTasksAndFIFO(t *testing.T) {
 	defer second()
 	l.SetLimit(1)
 	first()
-	first() // A duplicate release must not admit another task.
+	first() // Duplicate release must not admit another task.
 	l.mu.Lock()
 	active, pending := l.active, len(l.waiters)
 	l.mu.Unlock()
@@ -63,13 +63,12 @@ func TestLimitResizePreservesRunningTasksAndFIFO(t *testing.T) {
 		t.Fatalf("after shrink/release: active=%d pending=%d", active, pending)
 	}
 	second()
-	third := take(t, waiting[1])
-	third()
+	take(t, waiting[1])()
 	take(t, waiting[2])()
 }
 
 func TestCancellationRemovesWaiterAndDoesNotLeakRacingGrant(t *testing.T) {
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		l := New(1)
 		first, _ := l.Acquire(context.Background(), "")
 		ctx, cancel := context.WithCancel(context.Background())
@@ -105,7 +104,7 @@ func TestAggregateConcurrency(t *testing.T) {
 	l := New(3)
 	var active, peak atomic.Int32
 	var wg sync.WaitGroup
-	for i := 0; i < 40; i++ {
+	for range 40 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -142,7 +141,6 @@ func TestFreeSlotGoesToTheOwnerHoldingFewest(t *testing.T) {
 		}
 		local = append(local, release)
 	}
-	// The local source queues more work before the cloud drive arrives.
 	localNext, cloud := make(chan func(), 1), make(chan func(), 1)
 	go func() {
 		if release, err := l.Acquire(ctx, "local"); err == nil {
@@ -163,10 +161,100 @@ func TestFreeSlotGoesToTheOwnerHoldingFewest(t *testing.T) {
 	pending := len(l.waiters)
 	l.mu.Unlock()
 	if pending != 1 {
-		t.Fatalf("pending = %d, want the local task still waiting", pending)
+		t.Fatalf("pending = %d, want local task still waiting", pending)
 	}
 	local[1]()
 	take(t, localNext)()
 	releaseCloud()
 	local[2]()
+}
+
+func TestCooldownAndAcquireAfter(t *testing.T) {
+	t.Run("pause never shortens and wait follows extension", func(t *testing.T) {
+		var c Cooldown
+		now := time.Now()
+		long := c.Pause(now, time.Hour)
+		if got := c.Pause(now, time.Minute); !got.Equal(long) {
+			t.Fatalf("shorter pause ended at %s, want %s", got, long)
+		}
+		if until, ok := c.Until(now); !ok || !until.Equal(long) {
+			t.Fatalf("Until = %s/%v, want %s/true", until, ok, long)
+		}
+		if _, ok := c.Until(long); ok {
+			t.Fatal("cooldown still active at its end")
+		}
+
+		var w Cooldown
+		start := time.Now()
+		w.Pause(start, 20*time.Millisecond)
+		go func() {
+			time.Sleep(5 * time.Millisecond)
+			w.Pause(time.Now(), 60*time.Millisecond)
+		}()
+		if err := w.Wait(context.Background()); err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed < 60*time.Millisecond {
+			t.Fatalf("Wait returned after %s, before extended cooldown ended", elapsed)
+		}
+	})
+
+	t.Run("cooling drive does not occupy shared slot", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		limiter := New(1)
+		var cooling, healthy Cooldown
+		cooling.Pause(time.Now(), time.Minute)
+		done := make(chan error, 1)
+		go func() {
+			release, err := limiter.AcquireAfter(ctx, "cooling", &cooling)
+			if err == nil {
+				release()
+			}
+			done <- err
+		}()
+		healthyCtx, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		release, err := limiter.AcquireAfter(healthyCtx, "healthy", &healthy)
+		if err != nil {
+			t.Fatalf("cooling drive blocked healthy drive: %v", err)
+		}
+		release()
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("cooling acquire = %v, want context canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("cooldown wait did not cancel")
+		}
+	})
+
+	t.Run("returns slot when cooldown starts while waiting", func(t *testing.T) {
+		limiter := New(1)
+		holder, err := limiter.Acquire(context.Background(), "holder")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var c Cooldown
+		acquired := make(chan func(), 1)
+		go func() {
+			if release, err := limiter.AcquireAfter(context.Background(), "drive", &c); err == nil {
+				acquired <- release
+			}
+		}()
+		waitPending(t, limiter, 1)
+		c.Pause(time.Now(), 50*time.Millisecond)
+		holder()
+
+		other, stop := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer stop()
+		release, err := limiter.Acquire(other, "other")
+		if err != nil {
+			t.Fatalf("cooling task kept slot: %v", err)
+		}
+		release()
+		take(t, acquired)()
+	})
 }

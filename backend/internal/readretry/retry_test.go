@@ -31,17 +31,15 @@ func TestTransientClassification(t *testing.T) {
 		{"authentication", errors.New("invalid credentials"), false},
 		{"timeout text only", errors.New("TLS handshake timeout"), false},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := Transient(tt.err); got != tt.want {
-				t.Fatalf("Transient(%v) = %v, want %v", tt.err, got, tt.want)
-			}
-		})
+		if got := Transient(tt.err); got != tt.want {
+			t.Errorf("%s: Transient(%v) = %v, want %v", tt.name, tt.err, got, tt.want)
+		}
 	}
 }
 
-func TestReadRetriesRecoverOrStopAtBudget(t *testing.T) {
+func TestDoRetryBudgetAndStopConditions(t *testing.T) {
 	for _, failures := range []int{0, 1, 2, 3} {
-		t.Run(fmt.Sprint(failures), func(t *testing.T) {
+		t.Run(fmt.Sprintf("failures=%d", failures), func(t *testing.T) {
 			calls, waits := 0, 0
 			value, err := Do(context.Background(), func() (string, error) {
 				calls++
@@ -69,53 +67,48 @@ func TestReadRetriesRecoverOrStopAtBudget(t *testing.T) {
 			}
 		})
 	}
-}
 
-func TestReadStopsOnPermanentErrorOrCancellation(t *testing.T) {
-	for _, mode := range []string{"permanent", "already canceled", "during request", "before immediate retry", "during backoff", "deadline"} {
-		t.Run(mode, func(t *testing.T) {
+	permanent := errors.New("access denied")
+	for _, tc := range []struct {
+		mode      string
+		wantCalls int
+		wantErr   error
+	}{
+		{"permanent", 1, permanent},
+		{"already canceled", 0, context.Canceled},
+		{"during request", 1, context.Canceled},
+		{"before immediate retry", 1, context.Canceled},
+		{"during backoff", 2, context.Canceled},
+		{"deadline", 2, context.DeadlineExceeded},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			if mode == "already canceled" {
+			if tc.mode == "already canceled" {
 				cancel()
 			}
-			if mode == "deadline" {
+			if tc.mode == "deadline" {
 				var stop context.CancelFunc
 				ctx, stop = context.WithTimeout(ctx, 20*time.Millisecond)
 				defer stop()
 			}
 			calls := 0
-			permanent := errors.New("access denied")
 			_, err := Do(ctx, func() (int, error) {
 				calls++
-				if mode == "permanent" {
+				if tc.mode == "permanent" {
 					return 0, permanent
 				}
-				if mode == "during request" {
+				if tc.mode == "during request" {
 					cancel()
 				}
 				return 0, io.EOF
 			}, Options{OnRetry: func(_ int, delay time.Duration, _ error) {
-				if mode == "before immediate retry" || (mode == "during backoff" && delay > 0) {
+				if tc.mode == "before immediate retry" || (tc.mode == "during backoff" && delay > 0) {
 					cancel()
 				}
 			}})
-			want := error(context.Canceled)
-			if mode == "permanent" {
-				want = permanent
-			}
-			if mode == "deadline" {
-				want = context.DeadlineExceeded
-			}
-			wantCalls := 1
-			if mode == "already canceled" {
-				wantCalls = 0
-			}
-			if mode == "during backoff" || mode == "deadline" {
-				wantCalls = 2
-			}
-			if calls != wantCalls || !errors.Is(err, want) {
-				t.Fatalf("calls=%d error=%v, want %d / %v", calls, err, wantCalls, want)
+			if calls != tc.wantCalls || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("calls=%d error=%v, want %d / %v", calls, err, tc.wantCalls, tc.wantErr)
 			}
 		})
 	}

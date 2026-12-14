@@ -57,3 +57,15 @@ func TestWriteJSONRejectsUnencodableValueWithoutTouchingTarget(t *testing.T) {
 		t.Fatalf("target changed to %q", data)
 	}
 }
+
+func TestSyncDirectory(t *testing.T) {
+	if err := SyncDirectory(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		missing := filepath.Join(t.TempDir(), "missing")
+		if err := SyncDirectory(missing); !os.IsNotExist(err) {
+			t.Fatalf("SyncDirectory error = %v, want not-exist error", err)
+		}
+	}
+}

@@ -6,64 +6,54 @@ import (
 	"testing"
 )
 
-func TestResolveUsesExplicitBaseDirectory(t *testing.T) {
+func TestResolveAndWithinBoundaries(t *testing.T) {
 	base := t.TempDir()
-
-	got, err := Resolve(base, "./data/previews")
-	if err != nil {
-		t.Fatal(err)
+	if got, err := Resolve(base, "./data/previews"); err != nil || got != filepath.Join(base, "data", "previews") {
+		t.Fatalf("Resolve(relative) = %q, %v", got, err)
 	}
-	want := filepath.Join(base, "data", "previews")
-	if got != want {
-		t.Fatalf("Resolve() = %q, want %q", got, want)
+	abs := filepath.Join(t.TempDir(), "previews")
+	if got, err := Resolve("/ignored", abs); err != nil || got != abs {
+		t.Fatalf("Resolve(abs) = %q, %v", got, err)
 	}
-}
 
-func TestResolvePreservesAbsolutePath(t *testing.T) {
-	want := filepath.Join(t.TempDir(), "previews")
-
-	got, err := Resolve("/ignored", want)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != want {
-		t.Fatalf("Resolve() = %q, want %q", got, want)
-	}
-}
-
-func TestWithinAcceptsEquivalentRelativeAndAbsolutePaths(t *testing.T) {
 	workingDir, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
 	}
 	root := filepath.Join(t.TempDir(), "previews")
-	candidate := filepath.Join(root, "video.mp4")
+	candidate := filepath.Join(root, "nested", "video.mp4")
 	relativeRoot, err := filepath.Rel(workingDir, root)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	got, ok := Within(relativeRoot, candidate)
-	if !ok || got != candidate {
-		t.Fatalf("Within() = %q, %v; want %q, true", got, ok, candidate)
+	if got, ok := Within(relativeRoot, candidate); !ok || got != candidate {
+		t.Fatalf("Within(rel, abs) = %q, %v; want %q, true", got, ok, candidate)
 	}
-}
-
-func TestWithinRejectsSiblingWithSharedPrefix(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "previews")
 	sibling := filepath.Join(filepath.Dir(root), "previews-private", "secret.mp4")
-
 	if got, ok := Within(root, sibling); ok {
-		t.Fatalf("Within() = %q, true; want rejection", got)
+		t.Fatalf("Within(sibling) = %q, true; want rejection", got)
+	}
+	if got, ok := RelativeWithin(root, candidate); !ok || got != filepath.Join("nested", "video.mp4") {
+		t.Fatalf("RelativeWithin() = %q, %v", got, ok)
 	}
 }
 
-func TestRelativeWithinUsesSameBoundaryRules(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "previews")
-	candidate := filepath.Join(root, "nested", "video.mp4")
-
-	got, ok := RelativeWithin(root, candidate)
-	if !ok || got != filepath.Join("nested", "video.mp4") {
-		t.Fatalf("RelativeWithin() = %q, %v", got, ok)
+func TestManagedReferencesFollowRootAndRejectEscapes(t *testing.T) {
+	for _, root := range []string{filepath.Join(t.TempDir(), "previews"), filepath.Join(t.TempDir(), "moved previews")} {
+		for _, reference := range []string{"video.mp4", "nested/video.mp4"} {
+			got, ok := Managed(root, reference)
+			if !ok || got != filepath.Join(root, reference) {
+				t.Fatalf("Managed(%q, %q) = %q, %v", root, reference, got, ok)
+			}
+			relative, ok := ManagedRelative(root, got)
+			if !ok || relative != reference {
+				t.Fatalf("ManagedRelative(%q, %q) = %q, %v", root, got, relative, ok)
+			}
+		}
+		for _, reference := range []string{"", ".", "..", "../private.mp4", "nested/../../private.mp4", filepath.Join(root+"-private", "secret.mp4")} {
+			if path, ok := Managed(root, reference); ok {
+				t.Fatalf("accepted escaping reference %q as %q", reference, path)
+			}
+		}
 	}
 }

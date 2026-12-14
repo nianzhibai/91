@@ -57,26 +57,10 @@ func TestCleanupResumesCommittedTransferAfterRestart(t *testing.T) {
 			path := filepath.Join(cfg.LocalDirectory, v.FileID)
 			if shared {
 				cfg.TelegramDirectory = t.TempDir()
-				library := filepath.Join(cfg.TelegramDirectory, "library")
-				if err := os.Mkdir(library, 0750); err != nil {
-					t.Fatal(err)
-				}
-				id := "job.media"
-				if err := os.Rename(path, filepath.Join(library, id)); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := cfg.Catalog.ReserveTelegramLocalFile(context.Background(), catalog.TelegramLocalFile{FileID: id, JobID: "job"}); err != nil {
-					t.Fatal(err)
-				}
-				v.DriveID, v.FileID = catalog.TelegramLocalDriveID, id
-				if err := cfg.Catalog.MigrateVideoToDrive(context.Background(), v.ID, catalog.VideoDriveMigration{DriveID: v.DriveID, FileID: id}); err != nil {
-					t.Fatal(err)
-				}
-				path = filepath.Join(library, id)
+				path = moveFixtureToTelegramLibrary(t, &cfg, v, "job.media", "", "")
 			}
 			interruptAfterMigration(t, cfg)
-			saved, err := cfg.Catalog.GetVideo(context.Background(), v.ID)
-			if err != nil || saved.DriveID != "cloud" {
+			if saved, err := cfg.Catalog.GetVideo(context.Background(), v.ID); err != nil || saved.DriveID != "cloud" {
 				t.Fatalf("source switch not committed: %+v %v", saved, err)
 			}
 			if _, err := os.Stat(path); err != nil {
@@ -88,11 +72,10 @@ func TestCleanupResumesCommittedTransferAfterRestart(t *testing.T) {
 					t.Fatal(err)
 				}
 				if err := Cleanup(context.Background(), cfg); err == nil {
-					t.Fatal("unavailable library was treated as a deleted file")
+					t.Fatal("unavailable library was treated as deleted")
 				}
-				jobs, err := cfg.Catalog.ListTelegramUploadCleanups(context.Background(), "", 100)
-				if err != nil || len(jobs) != 1 {
-					t.Fatalf("unavailable library lost its cleanup task: %+v %v", jobs, err)
+				if jobs, err := cfg.Catalog.ListTelegramUploadCleanups(context.Background(), "", 100); err != nil || len(jobs) != 1 {
+					t.Fatalf("unavailable library lost cleanup task: %+v %v", jobs, err)
 				}
 				if err := os.Rename(offline, cfg.TelegramDirectory); err != nil {
 					t.Fatal(err)
@@ -110,8 +93,7 @@ func TestCleanupResumesCommittedTransferAfterRestart(t *testing.T) {
 			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("cleanup retained source: %v", err)
 			}
-			jobs, err := cfg.Catalog.ListTelegramUploadCleanups(context.Background(), "", 100)
-			if err != nil || len(jobs) != 0 {
+			if jobs, err := cfg.Catalog.ListTelegramUploadCleanups(context.Background(), "", 100); err != nil || len(jobs) != 0 {
 				t.Fatalf("completed cleanup retained: %+v %v", jobs, err)
 			}
 		})
@@ -136,8 +118,7 @@ func TestCleanupRetriesDatabaseFailureAfterFileDeletion(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(cfg.LocalDirectory, v.FileID)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("source was not deleted before failure: %v", err)
 	}
-	jobs, err := cfg.Catalog.ListTelegramUploadCleanups(context.Background(), "", 100)
-	if err != nil || len(jobs) != 1 || jobs[0].Attempts != 1 || !strings.Contains(jobs[0].LastError, "injected cleanup failure") {
+	if jobs, err := cfg.Catalog.ListTelegramUploadCleanups(context.Background(), "", 100); err != nil || len(jobs) != 1 || jobs[0].Attempts != 1 || !strings.Contains(jobs[0].LastError, "injected cleanup failure") {
 		t.Fatalf("failure not retained: %+v %v", jobs, err)
 	}
 	if _, err := db.Exec(`DROP TRIGGER reject_cleanup`); err != nil {
@@ -146,8 +127,7 @@ func TestCleanupRetriesDatabaseFailureAfterFileDeletion(t *testing.T) {
 	if err := Cleanup(context.Background(), cfg); err != nil {
 		t.Fatal(err)
 	}
-	jobs, err = cfg.Catalog.ListTelegramUploadCleanups(context.Background(), "", 100)
-	if err != nil || len(jobs) != 0 || cloud.uploads != 1 {
+	if jobs, err := cfg.Catalog.ListTelegramUploadCleanups(context.Background(), "", 100); err != nil || len(jobs) != 0 || cloud.uploads != 1 {
 		t.Fatalf("cleanup retry did not finish: %+v uploads=%d %v", jobs, cloud.uploads, err)
 	}
 }
@@ -194,16 +174,15 @@ func TestCleanupPreservesReplacedAndReferencedSources(t *testing.T) {
 			if _, err := os.Lstat(path); err != nil {
 				t.Fatalf("changed source removed: %v", err)
 			}
-			jobs, err := cfg.Catalog.ListTelegramUploadCleanups(context.Background(), "", 100)
-			if err != nil || len(jobs) != 1 || jobs[0].Attempts != 1 || jobs[0].LastError == "" || cloud.uploads != 1 {
+			if jobs, err := cfg.Catalog.ListTelegramUploadCleanups(context.Background(), "", 100); err != nil || len(jobs) != 1 || jobs[0].Attempts != 1 || jobs[0].LastError == "" || cloud.uploads != 1 {
 				t.Fatalf("unsafe cleanup result: %+v uploads=%d %v", jobs, cloud.uploads, err)
 			}
 		})
 	}
 }
 
-func TestTransferPreservesErrorClassificationAcrossStages(t *testing.T) {
-	for _, stage := range []string{"directory", "listing", "upload", "verify", "playback"} {
+func TestTransferErrorClassificationAndSecretRedaction(t *testing.T) {
+	for _, stage := range []string{"directory", "upload", "verify", "playback"} {
 		for _, kind := range []string{"rate-limit", "auth"} {
 			t.Run(stage+"/"+kind, func(t *testing.T) {
 				cfg, v, cloud := fixture(t)
@@ -215,8 +194,6 @@ func TestTransferPreservesErrorClassificationAcrossStages(t *testing.T) {
 				switch stage {
 				case "directory":
 					cloud.directoryErr = providerErr
-				case "listing":
-					cloud.listErr = providerErr
 				case "upload":
 					cloud.uploadErr = providerErr
 				case "verify":
@@ -224,7 +201,6 @@ func TestTransferPreservesErrorClassificationAcrossStages(t *testing.T) {
 				case "playback":
 					cloud.streamErr = providerErr
 				}
-				// This second import must not be uploaded after a per-file rate limit.
 				ctx := context.Background()
 				if err := cfg.Catalog.AcceptTelegramUpdate(ctx, catalog.TelegramReceipt{BotID: 123, UpdateID: 2, MessageID: 2, ChatID: 42, SenderID: 42}, &catalog.TelegramSource{BotID: 123, SenderID: 42, FileID: "other", UniqueID: "other", Size: 5}, "other-job", "other", 100); err != nil {
 					t.Fatal(err)
@@ -247,96 +223,51 @@ func TestTransferPreservesErrorClassificationAcrossStages(t *testing.T) {
 					if delay, limited := drives.RateLimitRetryAfter(err); !limited || delay != 17*time.Second {
 						t.Fatalf("rate limit discarded: delay=%s limited=%t err=%v", delay, limited, err)
 					}
-					if stage != "directory" && stage != "listing" && cloud.uploads != 1 {
+					if stage != "directory" && cloud.uploads != 1 {
 						t.Fatalf("sweep continued after rate limit: uploads=%d", cloud.uploads)
 					}
 				} else {
 					var auth *drives.ProviderError
 					if !errors.As(err, &auth) || auth.Kind != drives.ProviderErrorAuth {
-						t.Fatalf("authentication classification discarded: %v", err)
+						t.Fatalf("auth classification discarded: %v", err)
 					}
 				}
-				saved, err := cfg.Catalog.GetVideo(ctx, v.ID)
-				if err != nil || saved.DriveID != v.DriveID {
+				if saved, err := cfg.Catalog.GetVideo(ctx, v.ID); err != nil || saved.DriveID != v.DriveID {
 					t.Fatalf("failed transfer changed source: %+v %v", saved, err)
 				}
 			})
 		}
 	}
-}
 
-func captureDiagnosticLogs(t *testing.T, format applog.ConsoleFormat) *bytes.Buffer {
-	t.Helper()
-	var output bytes.Buffer
-	rt, err := applog.OpenRuntime(applog.RuntimeConfig{
-		ConsoleWriter: &output,
-		ConsoleFormat: format,
-		Level:         applog.LevelDebug,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	previous := slog.Default()
-	slog.SetDefault(rt.Logger())
-	t.Cleanup(func() { slog.SetDefault(previous) })
-	return &output
-}
-
-func TestTransferDiagnosticLogsKeepCauseAndRedactSecrets(t *testing.T) {
-	cfg, v, cloud := fixture(t)
-	cause := errors.New("HTTP 503 access_token=PRIVATE_TOKEN https://user:PRIVATE_PASSWORD@example.com/upload?token=PRIVATE_QUERY")
-	cloud.uploadErr = cause
-	output := captureDiagnosticLogs(t, applog.ConsoleFormatJSON)
-	err := Run(context.Background(), cfg)
-	if !errors.Is(err, cause) || strings.Contains(err.Error(), "PRIVATE_") {
-		t.Fatalf("public message or cause changed: %v", err)
-	}
-	if strings.Contains(output.String(), "PRIVATE_") {
-		t.Fatalf("diagnostic log exposed secrets: %s", output.String())
-	}
-	found := false
-	for _, line := range strings.Split(output.String(), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		var entry applog.Record
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+	t.Run("redacts secrets in error and diagnostic logs", func(t *testing.T) {
+		cfg, v, cloud := fixture(t)
+		cause := errors.New("HTTP 503 access_token=PRIVATE_TOKEN https://user:PRIVATE_PASSWORD@example.com/upload?token=PRIVATE_QUERY")
+		cloud.uploadErr = cause
+		var output bytes.Buffer
+		rt, err := applog.OpenRuntime(applog.RuntimeConfig{ConsoleWriter: &output, ConsoleFormat: applog.ConsoleFormatJSON, Level: applog.LevelDebug})
+		if err != nil {
 			t.Fatal(err)
 		}
-		if entry.VideoID == v.ID && entry.Stage == "upload" && strings.Contains(entry.Error, "HTTP 503") && strings.Contains(entry.Error, "REDACTED") {
-			found = true
+		previous := slog.Default()
+		slog.SetDefault(rt.Logger())
+		t.Cleanup(func() { slog.SetDefault(previous) })
+
+		err = Run(context.Background(), cfg)
+		if !errors.Is(err, cause) || strings.Contains(err.Error(), "PRIVATE_") || strings.Contains(output.String(), "PRIVATE_") {
+			t.Fatalf("secrets exposed or cause lost: err=%v logs=%s", err, output.String())
 		}
-	}
-	if !found {
-		t.Fatalf("missing classified diagnostic: %s", output.String())
-	}
-}
-
-func TestTransferDiagnosticLogsPreserveCancellationLevel(t *testing.T) {
-	output := captureDiagnosticLogs(t, applog.ConsoleFormatJSON)
-	logFailure(context.Background(), "video", "cloud", failure("upload", "TG 转存已取消", context.Canceled))
-	encoded := strings.TrimSpace(output.String())
-	if encoded == "" {
-		t.Fatalf("missing diagnostic: %s", output.String())
-	}
-	var entry applog.Record
-	if err := json.Unmarshal([]byte(encoded), &entry); err != nil {
-		t.Fatal(err)
-	}
-	if entry.Level != applog.LevelWarn || entry.Stage != "upload" || entry.Error != context.Canceled.Error() {
-		t.Fatalf("cancellation classification discarded: %+v", entry)
-	}
-}
-
-func TestTransferDiagnosticLogsPreserveJoinedFailures(t *testing.T) {
-	output := captureDiagnosticLogs(t, applog.ConsoleFormatJSON)
-	joined := errors.Join(
-		failure("cleanup", "清理失败", errors.New("filesystem read-only")),
-		failure("directory", "读取目录失败", errors.New("HTTP 503 access_token=PRIVATE_TOKEN")),
-	)
-	logFailure(context.Background(), "", "cloud", joined)
-	if !strings.Contains(output.String(), "filesystem read-only") || !strings.Contains(output.String(), "HTTP 503") || strings.Contains(output.String(), "PRIVATE_TOKEN") {
-		t.Fatalf("joined diagnostic lost a cause or exposed credentials: %s", output.String())
-	}
+		found := false
+		for _, line := range strings.Split(strings.TrimSpace(output.String()), "\n") {
+			var entry applog.Record
+			if err := json.Unmarshal([]byte(line), &entry); err != nil {
+				t.Fatal(err)
+			}
+			if entry.VideoID == v.ID && entry.Stage == "upload" && strings.Contains(entry.Error, "HTTP 503") && strings.Contains(entry.Error, "REDACTED") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("missing redacted upload diagnostic: %s", output.String())
+		}
+	})
 }

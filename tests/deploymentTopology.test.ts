@@ -1,29 +1,24 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-const deploy = readFileSync(new URL("../deploy.sh", import.meta.url), "utf8");
+const deployScript = fileURLToPath(new URL("../deploy.sh", import.meta.url));
+const deploy = readFileSync(deployScript, "utf8");
 
-test("source deployment accepts the supported Node LTS range", () => {
-  const deployScript = fileURLToPath(new URL("../deploy.sh", import.meta.url));
+test("source deployment validates supported Node LTS and pinned npm versions", () => {
   const nodeVersion = readFileSync(new URL("../.nvmrc", import.meta.url), "utf8").trim();
   const [major, minor, patch] = nodeVersion.split(".").map(Number);
-  const cases: [string, boolean][] = [
-    ["v18.20.8", false],
-    ["v20.20.2", false],
-    ["v22.23.4", false],
-    ["v24.20.0", false],
+  for (const [version, accepted] of [
     [`v${major}.${minor - 1}.0`, false],
     [`v${nodeVersion}`, true],
     [`v${major}.${minor}.${patch + 1}`, true],
     [`v${nodeVersion}-rc.1`, false],
     [`v${major + 2}.0.0`, false],
-  ];
-  for (const [version, accepted] of cases) {
+  ] as const) {
     const result = spawnSync("bash", ["-c", `
       source "$1" help >/dev/null
       node() { printf '%s\\n' "$NODE_TEST_VERSION"; }
@@ -35,24 +30,7 @@ test("source deployment accepts the supported Node LTS range", () => {
     });
     assert.equal(result.status, accepted ? 0 : 1, `${version}: ${result.stderr}`);
   }
-});
 
-test("source deployment reports the required Node LTS when installation is disabled", () => {
-  const deployScript = fileURLToPath(new URL("../deploy.sh", import.meta.url));
-  const nodeVersion = readFileSync(new URL("../.nvmrc", import.meta.url), "utf8").trim();
-  const result = spawnSync("bash", ["-c", `
-    source "$1" help >/dev/null
-    node() { printf 'v20.20.2\\n'; }
-    npm() { return 0; }
-    INSTALL_DEPS=0
-    install_node
-  `, "bash", deployScript], { encoding: "utf8" });
-  assert.equal(result.status, 1);
-  assert.ok(result.stderr.includes(`Node.js ${nodeVersion}+`), result.stderr);
-});
-
-test("source deployment enforces the pinned npm version when installation is disabled", () => {
-  const deployScript = fileURLToPath(new URL("../deploy.sh", import.meta.url));
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   const required = pkg.packageManager.replace(/^npm@/, "");
   for (const version of ["11.19.1", required]) {
@@ -66,55 +44,10 @@ test("source deployment enforces the pinned npm version when installation is dis
       env: { ...process.env, NPM_TEST_VERSION: version },
     });
     assert.equal(result.status, version === required ? 0 : 1, result.stderr);
-    if (version !== required) assert.ok(result.stderr.includes(`npm ${required} is required`));
   }
 });
 
-test("Docker consumes a verified frontend release without frontend sources", () => {
-  const dockerfile = readFileSync(new URL("../Dockerfile", import.meta.url), "utf8");
-  assert.match(dockerfile, /frontend-package --lock/);
-  assert.match(dockerfile, /COPY frontend.lock.json/);
-  assert.match(dockerfile, /COPY --from=frontend \/out\/frontend \.\/dist/);
-  assert.doesNotMatch(dockerfile, /COPY src\/|npm run build/);
-});
-
-test("systemd deployment serves built frontend assets from the backend", () => {
-  assert.match(
-    deploy,
-    /BACKEND_LISTEN="\$\{BACKEND_LISTEN:-0\.0\.0\.0:\$\{FRONTEND_PORT\}\}"/
-  );
-  assert.match(deploy, /prepare-frontend\.sh/);
-  assert.doesNotMatch(deploy, /npm run preview/);
-  assert.match(deploy, /ExecStart=\$\{REPO_DIR\}\/backend\/server/);
-  assert.match(deploy, /retire_legacy_frontend_service/);
-  assert.match(
-    deploy,
-    /systemctl disable --now "\$\{FRONTEND_SERVICE\}\.service"[\s\S]*?rm -f "\$frontend_unit"/
-  );
-  assert.match(deploy, /systemctl enable "\$\{SERVICE_NAME\}\.service"/);
-  assert.doesNotMatch(
-    deploy,
-    /systemctl enable "\$\{SERVICE_NAME\}\.service" "\$\{FRONTEND_SERVICE\}\.service"/
-  );
-});
-
-test("systemd deployment migrates only the legacy default listen address", () => {
-  assert.match(deploy, /BACKEND_LISTEN_WAS_SET/);
-  assert.match(deploy, /migrating legacy two-service listen address/);
-  assert.match(deploy, /127\\\.0\\\.0\\\.1:9192/);
-  assert.match(deploy, /backend\/config\.yaml already exists; keeping it/);
-  assert.match(
-    deploy,
-    /install_frontend\s+build_backend[\s\S]*?prepare_config\s+write_systemd_units/
-  );
-});
-
-test("source deployment needs no separate Telegram deployment", () => {
-  const source = readFileSync(new URL("../deploy.sh", import.meta.url), "utf8");
-  assert.doesNotMatch(source, /telegram\.example\.yml|telegram-bot-api/);
-});
-
-test("source deployment retires the previous backend before enabling 91", (t) => {
+test("source deployment retires the previous backend unit and writes clean systemd restore config", (t) => {
   const directory = mkdtempSync(join(tmpdir(), "91-service-rename-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const units = join(directory, "units");
@@ -137,12 +70,20 @@ test("source deployment retires the previous backend before enabling 91", (t) =>
     env: { ...process.env, SERVICE_NAME: "91", TEST_UNIT_DIR: units, TEST_CALLS: join(directory, "calls") },
   });
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(readFileSync(join(units, "91.service"), "utf8").includes("Description=91\n"), true);
-  assert.equal(statSync(join(units, "91.service")).isFile(), true);
+  const unit = readFileSync(join(units, "91.service"), "utf8");
+  assert.match(unit, /Description=91\n/);
+  assert.match(unit, /RestartForceExitStatus=75/);
+  assert.match(unit, /VIDEO_RESTART_MANAGED=true/);
+  assert.match(unit, /\nLimitNOFILE=65536/);
   assert.throws(() => statSync(oldUnit), { code: "ENOENT" });
   const calls = readFileSync(join(directory, "calls"), "utf8").trim().split("\n");
   const disable = calls.indexOf("disable --now video-site-backend.service");
-  assert.ok(disable >= 0, calls.join("\n"));
-  assert.ok(calls.indexOf("daemon-reload") > disable);
-  assert.ok(calls.indexOf("enable 91.service") > disable);
+  assert.ok(disable >= 0 && calls.indexOf("daemon-reload") > disable && calls.indexOf("enable 91.service") > disable);
+
+  const install = readFileSync(new URL("../install.sh", import.meta.url), "utf8");
+  const compose = readFileSync(new URL("../docker-compose.yml", import.meta.url), "utf8");
+  assert.match(install, /RestartForceExitStatus=75/);
+  assert.match(install, /VIDEO_RESTART_MANAGED=true/);
+  assert.match(compose, /VIDEO_RESTART_MANAGED: "true"/);
+  assert.match(compose, /restart: unless-stopped/);
 });

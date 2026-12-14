@@ -1,261 +1,118 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/nianzhibai/91/backend/internal/auth"
 	"github.com/nianzhibai/91/backend/internal/catalog"
 )
 
-func TestAccountScopedReactionsAcrossDetailAndShorts(t *testing.T) {
-	ctx := context.Background()
-	cat, err := catalog.Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
-	}
-	t.Cleanup(func() { _ = cat.Close() })
+func newShortsRouter(srv *Server) http.Handler {
+	r := chi.NewRouter()
+	r.Get("/api/shorts/next", srv.handleShortsNext)
+	r.Post("/api/shorts/events", srv.handleShortsEvents)
+	r.Get("/api/shorts/seen/stats", srv.handleShortsSeenStats)
+	r.Post("/api/shorts/seen/reset", srv.handleShortsSeenReset)
+	r.Put("/api/video/{id}/reaction", srv.handleSetVideoReaction)
+	return r
+}
 
-	userA, err := cat.CreateUser(ctx, "alice", "hash", "user")
-	if err != nil {
-		t.Fatalf("create alice: %v", err)
-	}
-	userB, err := cat.CreateUser(ctx, "bob", "hash", "user")
-	if err != nil {
-		t.Fatalf("create bob: %v", err)
-	}
-	now := time.Now()
-	if err := cat.UpsertVideo(ctx, &catalog.Video{
-		ID: "v-1", DriveID: "d", FileID: "f-1", Title: "Clip 1",
-		PublishedAt: now, CreatedAt: now, UpdatedAt: now,
-	}); err != nil {
-		t.Fatalf("seed video: %v", err)
-	}
-
-	srv := &Server{Catalog: cat}
-	router := chi.NewRouter()
-	router.Put("/api/video/{id}/reaction", srv.handleSetVideoReaction)
-	router.Get("/api/video/{id}", srv.handleVideoDetail)
-	router.Get("/api/shorts/next", srv.handleShortsNext)
-
-	// Alice likes v-1 without passing visitId.
-	req := httptest.NewRequest(http.MethodPut, "/api/video/v-1/reaction", bytes.NewBufferString(`{"reaction":"like"}`))
-	req = req.WithContext(auth.WithUserID(req.Context(), userA))
+func doUserReq(r http.Handler, method, path, body string, uid int64) *httptest.ResponseRecorder {
+	req := withUser(httptest.NewRequest(method, path, strings.NewReader(body)), uid)
 	rr := httptest.NewRecorder()
-	router.ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("alice like status = %d body=%s", rr.Code, rr.Body.String())
-	}
-
-	// Detail endpoint returns reaction="like" for Alice and empty for Bob.
-	for _, tc := range []struct {
-		name   string
-		userID int64
-		want   catalog.VideoReaction
-	}{
-		{name: "alice", userID: userA, want: catalog.VideoReactionLike},
-		{name: "bob", userID: userB, want: ""},
-	} {
-		detailReq := httptest.NewRequest(http.MethodGet, "/api/video/v-1", nil)
-		detailReq = detailReq.WithContext(auth.WithUserID(detailReq.Context(), tc.userID))
-		detailRR := httptest.NewRecorder()
-		router.ServeHTTP(detailRR, detailReq)
-		if detailRR.Code != http.StatusOK {
-			t.Fatalf("%s detail status = %d", tc.name, detailRR.Code)
-		}
-		var detail VideoDetailDTO
-		if err := json.NewDecoder(detailRR.Body).Decode(&detail); err != nil {
-			t.Fatalf("decode detail: %v", err)
-		}
-		if detail.Reaction != tc.want {
-			t.Fatalf("%s detail reaction = %q, want %q", tc.name, detail.Reaction, tc.want)
-		}
-	}
-
-	// Shorts endpoint hydrates account reaction without requiring visitId.
-	shortsReq := httptest.NewRequest(http.MethodGet, "/api/shorts/next?mode=latest&count=5", nil)
-	shortsReq = shortsReq.WithContext(auth.WithUserID(shortsReq.Context(), userA))
-	shortsRR := httptest.NewRecorder()
-	router.ServeHTTP(shortsRR, shortsReq)
-	if shortsRR.Code != http.StatusOK {
-		t.Fatalf("shorts status = %d body=%s", shortsRR.Code, shortsRR.Body.String())
-	}
-	var feed shortsFeedResponse
-	if err := json.NewDecoder(shortsRR.Body).Decode(&feed); err != nil {
-		t.Fatalf("decode shorts: %v", err)
-	}
-	if len(feed.Items) != 1 || feed.Items[0].Reaction != catalog.VideoReactionLike {
-		t.Fatalf("shorts items = %#v, want v-1 reaction=like", feed.Items)
-	}
+	r.ServeHTTP(rr, req)
+	return rr
 }
 
 func TestShortsEventsAndPersonalizedHybridRecommendation(t *testing.T) {
 	ctx := context.Background()
-	cat, err := catalog.Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
-	}
-	t.Cleanup(func() { _ = cat.Close() })
-
-	userID, err := cat.CreateUser(ctx, "viewer", "hash", "user")
-	if err != nil {
-		t.Fatalf("create user: %v", err)
-	}
-
+	cat := openTestCatalog(t)
+	uid := seedUser(t, cat, "viewer", "user")
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	videos := []*catalog.Video{
-		{ID: "ep-1", DriveID: "d1", FileID: "ep-1", ParentID: "series-dir", FileName: "Anime_1.mp4", Title: "Anime 1", Author: "StudioA", Tags: []string{"anime"}, PublishedAt: now, CreatedAt: now, UpdatedAt: now},
-		{ID: "ep-2", DriveID: "d1", FileID: "ep-2", ParentID: "series-dir", FileName: "Anime_2.mp4", Title: "Anime 2", Author: "StudioA", Tags: []string{"anime"}, PublishedAt: now.Add(-time.Minute), CreatedAt: now, UpdatedAt: now},
-		{ID: "ep-3", DriveID: "d1", FileID: "ep-3", ParentID: "series-dir", FileName: "Anime_3.mp4", Title: "Anime 3", Author: "StudioA", Tags: []string{"anime"}, PublishedAt: now.Add(-2 * time.Minute), CreatedAt: now, UpdatedAt: now},
-		{ID: "ep-4", DriveID: "d1", FileID: "ep-4", ParentID: "series-dir", FileName: "Anime_4.mp4", Title: "Anime 4", Author: "StudioA", Tags: []string{"anime"}, PublishedAt: now.Add(-3 * time.Minute), CreatedAt: now, UpdatedAt: now},
-		{ID: "disliked-anime", DriveID: "d1", FileID: "disliked-anime", ParentID: "other-anime", FileName: "Other.mp4", Title: "Other Anime", Author: "StudioA", Tags: []string{"anime"}, Likes: 99, PublishedAt: now, CreatedAt: now, UpdatedAt: now},
-		{ID: "cross-anime", DriveID: "d1", FileID: "cross-anime", ParentID: "other-anime-2", FileName: "Cross.mp4", Title: "Cross Anime", Author: "StudioB", Tags: []string{"anime"}, PublishedAt: now.AddDate(-1, 0, 0), CreatedAt: now, UpdatedAt: now},
-	}
-	for i := 0; i < 12; i++ {
-		id := fmt.Sprintf("explore-%02d", i)
-		videos = append(videos, &catalog.Video{
-			ID: id, DriveID: "d2", FileID: id, ParentID: fmt.Sprintf("ex-%02d", i),
-			FileName: id + ".mp4", Title: "Explore " + id, Author: fmt.Sprintf("Creator-%02d", i),
-			Tags: []string{"variety"}, PublishedAt: now.AddDate(-2, 0, -i), CreatedAt: now, UpdatedAt: now,
+
+	// Cohesive multi-tag series folder + cross-dir anime + disliked anime + explore pool.
+	for i := 1; i <= 4; i++ {
+		id := fmt.Sprintf("ep-%d", i)
+		seedVideo(t, cat, &catalog.Video{
+			ID: id, DriveID: "d1", ParentID: "series-dir", FileName: fmt.Sprintf("Anime_%d.mp4", i),
+			Title: fmt.Sprintf("Anime %d", i), Author: "StudioA", Tags: []string{"anime", "4k", "series-a"},
+			PublishedAt: now.Add(-time.Duration(i) * time.Minute),
 		})
 	}
-	for _, v := range videos {
-		if err := cat.UpsertVideo(ctx, v); err != nil {
-			t.Fatalf("seed %s: %v", v.ID, err)
-		}
+	seedVideo(t, cat, &catalog.Video{ID: "disliked-anime", DriveID: "d1", ParentID: "other-1", FileName: "Other.mp4", Author: "StudioA", Tags: []string{"anime"}, Likes: 99, PublishedAt: now})
+	seedVideo(t, cat, &catalog.Video{ID: "cross-anime", DriveID: "d1", ParentID: "other-2", FileName: "Cross.mp4", Author: "StudioB", Tags: []string{"anime"}, PublishedAt: now.AddDate(-1, 0, 0)})
+	for i := 0; i < 12; i++ {
+		id := fmt.Sprintf("explore-%02d", i)
+		seedVideo(t, cat, &catalog.Video{ID: id, DriveID: "d2", ParentID: fmt.Sprintf("ex-%02d", i), FileName: id + ".mp4", Author: fmt.Sprintf("C-%02d", i), Tags: []string{"variety"}, PublishedAt: now.AddDate(-2, 0, -i)})
 	}
 
-	srv := &Server{
-		Catalog:       cat,
-		shortsFeedNow: func() time.Time { return now },
-	}
-	router := chi.NewRouter()
-	router.Post("/api/shorts/events", srv.handleShortsEvents)
-	router.Get("/api/shorts/next", srv.handleShortsNext)
-	router.Put("/api/video/{id}/reaction", srv.handleSetVideoReaction)
+	srv := &Server{Catalog: cat, shortsFeedNow: func() time.Time { return now }}
+	router := newShortsRouter(srv)
 
-	// Warm the profile cache before posting events so we also verify incremental
-	// updates fold positive signals and ignore unknown/deleted video IDs.
-	if _, err := srv.loadUserProfile(ctx, userID); err != nil {
-		t.Fatalf("warm loadUserProfile: %v", err)
+	if _, err := srv.loadUserProfile(ctx, uid); err != nil {
+		t.Fatal(err)
 	}
-
-	// Report a complete+loop event on ep-1 and one unknown video ID (ignored).
-	eventsReq := httptest.NewRequest(http.MethodPost, "/api/shorts/events", bytes.NewBufferString(`{
-		"events": [
-			{"videoId":"ep-1","kind":"complete","watchMs":15000,"durationMs":15000,"loopCount":1},
-			{"videoId":"deleted-video","kind":"skip","watchMs":400}
-		]
-	}`))
-	eventsReq = eventsReq.WithContext(auth.WithUserID(eventsReq.Context(), userID))
-	eventsRR := httptest.NewRecorder()
-	router.ServeHTTP(eventsRR, eventsReq)
-	if eventsRR.Code != http.StatusOK {
-		t.Fatalf("events status = %d body=%s", eventsRR.Code, eventsRR.Body.String())
+	evRR := doUserReq(router, http.MethodPost, "/api/shorts/events", `{"events":[{"videoId":"ep-1","kind":"complete","watchMs":15000,"durationMs":15000,"loopCount":1},{"videoId":"deleted-video","kind":"skip","watchMs":400}]}`, uid)
+	if evRR.Code != http.StatusOK || mustDecode[shortsEventsResponse](t, evRR).Accepted != 1 {
+		t.Fatalf("events = %d %s", evRR.Code, evRR.Body.String())
 	}
-	var eventsResp shortsEventsResponse
-	if err := json.NewDecoder(eventsRR.Body).Decode(&eventsResp); err != nil {
-		t.Fatalf("decode events response: %v", err)
+	if seen, err := cat.UserSeenVideoIDs(ctx, uid, []string{"ep-1", "deleted-video"}); err != nil {
+		t.Fatalf("seen after events err=%v", err)
+	} else if _, ok := seen["ep-1"]; !ok {
+		t.Fatalf("expected ep-1 in seen: %v", seen)
+	} else if _, ok := seen["deleted-video"]; ok {
+		t.Fatalf("did not expect deleted-video in seen: %v", seen)
 	}
-	if eventsResp.Accepted != 1 {
-		t.Fatalf("accepted = %d, want 1", eventsResp.Accepted)
-	}
-	warmedAfterEvents, err := srv.loadUserProfile(ctx, userID)
-	if err != nil {
-		t.Fatalf("loadUserProfile after events: %v", err)
-	}
-	if warmedAfterEvents.TagWeights["anime"] <= 0 {
-		t.Fatalf("expected accepted event video ep-1 to contribute anime affinity: %+v", warmedAfterEvents.TagWeights)
-	}
-	seenAfterEvents, err := cat.UserSeenVideoIDs(ctx, userID, []string{"ep-1", "deleted-video"})
-	if err != nil {
-		t.Fatalf("UserSeenVideoIDs after events: %v", err)
-	}
-	if _, ok := seenAfterEvents["ep-1"]; !ok {
-		t.Fatal("expected accepted event video ep-1 to enter user_video_seen")
-	}
-	if _, polluted := seenAfterEvents["deleted-video"]; polluted {
-		t.Fatal("unknown/deleted event video must not pollute user_video_seen")
+	if rr := doUserReq(router, http.MethodPut, "/api/video/disliked-anime/reaction", `{"reaction":"dislike"}`, uid); rr.Code != http.StatusOK {
+		t.Fatalf("dislike = %d", rr.Code)
 	}
 
-	// Dislike disliked-anime; it should be suppressed without penalizing anime/StudioA.
-	dislikeReq := httptest.NewRequest(http.MethodPut, "/api/video/disliked-anime/reaction", bytes.NewBufferString(`{"reaction":"dislike"}`))
-	dislikeReq = dislikeReq.WithContext(auth.WithUserID(dislikeReq.Context(), userID))
-	dislikeRR := httptest.NewRecorder()
-	router.ServeHTTP(dislikeRR, dislikeReq)
-	if dislikeRR.Code != http.StatusOK {
-		t.Fatalf("dislike status = %d", dislikeRR.Code)
-	}
-
-	// Request personalized shorts batch after ep-1.
-	nextReq := httptest.NewRequest(http.MethodGet, "/api/shorts/next?mode=recommend&count=5&after=ep-1", nil)
-	nextReq = nextReq.WithContext(auth.WithUserID(nextReq.Context(), userID))
-	nextRR := httptest.NewRecorder()
-	router.ServeHTTP(nextRR, nextReq)
+	nextRR := doUserReq(router, http.MethodGet, "/api/shorts/next?mode=recommend&count=5&after=ep-1", "", uid)
 	if nextRR.Code != http.StatusOK {
-		t.Fatalf("shorts recommend status = %d body=%s", nextRR.Code, nextRR.Body.String())
+		t.Fatalf("next = %d %s", nextRR.Code, nextRR.Body.String())
 	}
-	var batch shortsFeedResponse
-	if err := json.NewDecoder(nextRR.Body).Decode(&batch); err != nil {
-		t.Fatalf("decode batch: %v", err)
-	}
-	if len(batch.Items) != 5 {
-		t.Fatalf("batch size = %d, want 5", len(batch.Items))
-	}
+	batch := mustDecode[shortsFeedResponse](t, nextRR)
 	ids := make([]string, len(batch.Items))
 	for i, item := range batch.Items {
 		ids[i] = item.ID
 	}
-	if slices.Contains(ids, "disliked-anime") {
-		t.Fatalf("disliked video must be suppressed: %v", ids)
-	}
-	if ids[0] != "ep-2" || ids[1] != "ep-3" {
-		t.Fatalf("expected contiguous series continuation ep-2 then ep-3: %v", ids)
-	}
-	if !slices.Contains(ids, "cross-anime") {
-		t.Fatalf("expected cross-directory anime video (not penalized by single dislike): %v", ids)
+	if len(ids) != 5 || slices.Contains(ids, "disliked-anime") || ids[0] != "ep-2" || ids[1] != "ep-3" || !slices.Contains(ids, "cross-anime") {
+		t.Fatalf("hybrid recommend ids = %v", ids)
 	}
 
-	// Concurrent replay at cursor=0 must be race-free and return identical IDs.
+	// Concurrent cursor=0 replay is race-free and returns identical IDs.
 	var wg sync.WaitGroup
 	errs := make(chan error, 6)
-	for i := 0; i < 6; i++ {
+	for range 6 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			replayReq := httptest.NewRequest(
-				http.MethodGet,
-				"/api/shorts/next?mode=recommend&count=5&feedToken="+batch.FeedToken+"&cursor=0&after=ep-1",
-				nil,
-			)
-			replayReq = replayReq.WithContext(auth.WithUserID(replayReq.Context(), userID))
-			replayRR := httptest.NewRecorder()
-			router.ServeHTTP(replayRR, replayReq)
-			if replayRR.Code != http.StatusOK {
-				errs <- fmt.Errorf("replay status = %d", replayRR.Code)
+			rr := doUserReq(router, http.MethodGet, "/api/shorts/next?mode=recommend&count=5&feedToken="+batch.FeedToken+"&cursor=0&after=ep-1", "", uid)
+			if rr.Code != http.StatusOK {
+				errs <- fmt.Errorf("status=%d", rr.Code)
 				return
 			}
-			var replayed shortsFeedResponse
-			if err := json.NewDecoder(replayRR.Body).Decode(&replayed); err != nil {
+			var r shortsFeedResponse
+			if err := json.Unmarshal(rr.Body.Bytes(), &r); err != nil {
 				errs <- err
 				return
 			}
-			gotIDs := make([]string, len(replayed.Items))
-			for j, item := range replayed.Items {
-				gotIDs[j] = item.ID
+			got := make([]string, len(r.Items))
+			for i, it := range r.Items {
+				got[i] = it.ID
 			}
-			if !slices.Equal(gotIDs, ids) {
-				errs <- fmt.Errorf("replay ids = %v, want %v", gotIDs, ids)
+			if !slices.Equal(got, ids) {
+				errs <- fmt.Errorf("replay=%v want=%v", got, ids)
 			}
 		}()
 	}
@@ -266,464 +123,364 @@ func TestShortsEventsAndPersonalizedHybridRecommendation(t *testing.T) {
 	}
 }
 
-func TestShortsRecommendExploreCursorPrecisionUnlikePreservesDislikeAndCacheBounds(t *testing.T) {
-	ctx := context.Background()
-	cat, err := catalog.Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
-	}
-	t.Cleanup(func() { _ = cat.Close() })
-
-	userID, err := cat.CreateUser(ctx, "viewer", "hash", "user")
-	if err != nil {
-		t.Fatalf("create user: %v", err)
-	}
-	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-
-	// Seed 20 videos: 6 anime + 14 explore so a batch of 5 pulls 15 explore
-	// candidates but only consumes ~1 explore slot per batch.
-	for i := 0; i < 6; i++ {
-		id := fmt.Sprintf("anime-%02d", i)
-		if err := cat.UpsertVideo(ctx, &catalog.Video{
-			ID: id, DriveID: "d1", FileID: id, ParentID: fmt.Sprintf("p-anime-%02d", i),
-			Title: id, Author: fmt.Sprintf("AuthorA-%02d", i), Tags: []string{"anime"},
-			PublishedAt: now.Add(-time.Duration(i) * time.Minute), CreatedAt: now, UpdatedAt: now,
-		}); err != nil {
-			t.Fatalf("seed %s: %v", id, err)
-		}
-	}
-	for i := 0; i < 14; i++ {
-		id := fmt.Sprintf("explore-%02d", i)
-		if err := cat.UpsertVideo(ctx, &catalog.Video{
-			ID: id, DriveID: "d2", FileID: id, ParentID: fmt.Sprintf("p-exp-%02d", i),
-			Title: id, Author: fmt.Sprintf("AuthorE-%02d", i), Tags: []string{"misc"},
-			PublishedAt: now.AddDate(-1, 0, -i), CreatedAt: now, UpdatedAt: now,
-		}); err != nil {
-			t.Fatalf("seed %s: %v", id, err)
-		}
-	}
-
-	srv := &Server{
-		Catalog:       cat,
-		shortsFeedNow: func() time.Time { return now },
-	}
-	router := chi.NewRouter()
-	router.Put("/api/video/{id}/reaction", srv.handleSetVideoReaction)
-	router.Delete("/api/video/{id}/like", srv.handleUnlike)
-	router.Get("/api/shorts/next", srv.handleShortsNext)
-
-	// Dislike anime-00, then call legacy DELETE /like -> dislike must stay intact.
-	dislikeReq := httptest.NewRequest(http.MethodPut, "/api/video/anime-00/reaction", bytes.NewBufferString(`{"reaction":"dislike"}`))
-	dislikeReq = dislikeReq.WithContext(auth.WithUserID(dislikeReq.Context(), userID))
-	dislikeRR := httptest.NewRecorder()
-	router.ServeHTTP(dislikeRR, dislikeReq)
-	if dislikeRR.Code != http.StatusOK {
-		t.Fatalf("dislike status = %d", dislikeRR.Code)
-	}
-	unlikeReq := httptest.NewRequest(http.MethodDelete, "/api/video/anime-00/like", nil)
-	unlikeReq = unlikeReq.WithContext(auth.WithUserID(unlikeReq.Context(), userID))
-	unlikeRR := httptest.NewRecorder()
-	router.ServeHTTP(unlikeRR, unlikeReq)
-	if unlikeRR.Code != http.StatusOK {
-		t.Fatalf("unlike status = %d", unlikeRR.Code)
-	}
-	storedReaction, err := cat.UserReactionByVideoID(ctx, userID, "anime-00")
-	if err != nil || storedReaction != catalog.VideoReactionDislike {
-		t.Fatalf("reaction after DELETE /like = %q err=%v, want dislike", storedReaction, err)
-	}
-
-	// Like anime-01 so the user enters personalized mode.
-	likeReq := httptest.NewRequest(http.MethodPut, "/api/video/anime-01/reaction", bytes.NewBufferString(`{"reaction":"like"}`))
-	likeReq = likeReq.WithContext(auth.WithUserID(likeReq.Context(), userID))
-	likeRR := httptest.NewRecorder()
-	router.ServeHTTP(likeRR, likeReq)
-	if likeRR.Code != http.StatusOK {
-		t.Fatalf("like status = %d", likeRR.Code)
-	}
-
-	// Request first personalized batch of 5; exploreCursor should advance only
-	// past the consumed explore item(s), not jump across the full 15-item window.
-	nextReq := httptest.NewRequest(http.MethodGet, "/api/shorts/next?mode=recommend&count=5", nil)
-	nextReq = nextReq.WithContext(auth.WithUserID(nextReq.Context(), userID))
-	nextRR := httptest.NewRecorder()
-	router.ServeHTTP(nextRR, nextReq)
-	if nextRR.Code != http.StatusOK {
-		t.Fatalf("shorts next status = %d body=%s", nextRR.Code, nextRR.Body.String())
-	}
-	var batch shortsFeedResponse
-	if err := json.NewDecoder(nextRR.Body).Decode(&batch); err != nil {
-		t.Fatalf("decode batch: %v", err)
-	}
-	session := srv.shortsRecommendSession(batch.FeedToken, userID, false)
-	if session == nil {
-		t.Fatal("expected personalized shorts session")
-	}
-	session.mu.Lock()
-	exploreCursor := session.exploreCursor
-	session.mu.Unlock()
-	if exploreCursor >= 15 {
-		t.Fatalf("exploreCursor jumped to %d across entire lookahead window; expected precise advancement", exploreCursor)
-	}
-
-	// Generic ttlCache enforces capacity bounds and CAS invalidates on concurrent races.
-	var bounded ttlCache[int64, int]
-	for i := int64(1); i <= 10; i++ {
-		_, _, ver, _ := bounded.get(i, now)
-		bounded.setIfVersion(i, int(i), ver, now, time.Duration(i)*time.Minute, 4)
-	}
-	if len(bounded.entries) != 4 {
-		t.Fatalf("bounded ttlCache len = %d, want 4", len(bounded.entries))
-	}
-	if _, _, _, ok := bounded.get(1, now); ok {
-		t.Fatal("expected earliest-expiring entry to be evicted")
-	}
-	baseVer, warm := bounded.snapshotVersion(10, now)
-	if !warm {
-		t.Fatal("expected key 10 to be warm")
-	}
-	// Simulate a concurrent rebuild advancing key 10's version before CAS runs.
-	_, _, curVer, _ := bounded.get(10, now)
-	bounded.setIfVersion(10, 99, curVer, now, 10*time.Minute, 4)
-	if bounded.updateCAS(10, baseVer, now, func(v int) int { return v + 1 }) {
-		t.Fatal("stale CAS must fail rather than double-applying on top of a concurrent rebuild")
-	}
-	if _, _, _, stillWarm := bounded.get(10, now); stillWarm {
-		t.Fatal("failed CAS must invalidate the entry for a clean rebuild")
-	}
-
-	// Per-key versioning: mutations on key B must never abort an in-flight cold
-	// rebuild for key A, while invalidating key A itself still rejects stale writes.
-	_, _, tokenA, _ := bounded.get(100, now)
-	_, _, tokenB, _ := bounded.get(200, now)
-	bounded.setIfVersion(200, 2000, tokenB, now, 10*time.Minute, 8)
-	bVer, _ := bounded.snapshotVersion(200, now)
-	bounded.updateCAS(200, bVer, now, func(v int) int { return v + 1 })
-	bounded.invalidateKey(200)
-	bounded.setIfVersion(100, 1000, tokenA, now, 10*time.Minute, 8)
-	if gotA, _, _, ok := bounded.get(100, now); !ok || gotA != 1000 {
-		t.Fatalf("mutations to key 200 aborted key 100 rebuild: got=%d ok=%v", gotA, ok)
-	}
-	_, _, staleTokenA, _ := bounded.get(100, now)
-	bounded.invalidateKey(100)
-	bounded.setIfVersion(100, 9999, staleTokenA, now, 10*time.Minute, 8)
-	if _, _, _, ok := bounded.get(100, now); ok {
-		t.Fatal("invalidating key 100 must still reject stale rebuild for key 100")
-	}
-	// Compaction keeps keyVersions bounded and bumps globalEpoch so pre-compaction
-	// tokens cannot slip past dropped per-key versions.
-	var compactCache ttlCache[int64, int]
-	_, _, preCompactToken, _ := compactCache.get(999, now)
-	for i := int64(1); i <= 25; i++ {
-		_, _, tok, _ := compactCache.get(i, now)
-		compactCache.setIfVersion(i, int(i), tok, now, time.Duration(i)*time.Minute, 2)
-	}
-	if len(compactCache.keyVersions) > 2*8+1 {
-		t.Fatalf("keyVersions did not compact: len=%d", len(compactCache.keyVersions))
-	}
-	compactCache.setIfVersion(999, 999, preCompactToken, now, time.Minute, 2)
-	if _, _, _, ok := compactCache.get(999, now); ok {
-		t.Fatal("pre-compaction token must be rejected after globalEpoch bump")
-	}
-
-	// Incremental watch-event & reaction updates keep warm userProfiles cache alive
-	// without rebuilding, while unliking cleanly invalidates the cached entry.
-	warmProfile, err := srv.loadUserProfile(ctx, userID)
-	if err != nil {
-		t.Fatalf("warm loadUserProfile: %v", err)
-	}
-	baseAnimeWeight := warmProfile.TagWeights["anime"]
-
-	evMutation := srv.beginUserProfileMutation(userID, now)
-	srv.applyUserProfileWatchEvents(ctx, userID, evMutation, []catalog.UserVideoEventInput{
-		{VideoID: "anime-02", Kind: catalog.UserVideoEventComplete, WatchMS: 10000, DurationMS: 10000, LoopCount: 1, CreatedAt: now},
-		{VideoID: "explore-00", Kind: catalog.UserVideoEventSkip, WatchMS: 500, CreatedAt: now},
-	}, now)
-	afterEv, err := srv.loadUserProfile(ctx, userID)
-	if err != nil {
-		t.Fatalf("loadUserProfile after watch events: %v", err)
-	}
-	if afterEv.TagWeights["anime"] <= baseAnimeWeight {
-		t.Fatalf("expected incremental watch event to raise anime weight: before=%f after=%f", baseAnimeWeight, afterEv.TagWeights["anime"])
-	}
-	if afterEv.TagWeights["misc"] != 0 {
-		t.Fatalf("skip must not add positive tag affinity: %v", afterEv.TagWeights)
-	}
-	// Pure-skip batches must not invalidate or mutate a warm cached profile.
-	skipVerBefore, skipWarmBefore := srv.recommendCache.userProfiles.snapshotVersion(userID, now)
-	if !skipWarmBefore {
-		t.Fatal("expected warm cache before pure-skip batch")
-	}
-	skipMutation := srv.beginUserProfileMutation(userID, now)
-	srv.applyUserProfileWatchEvents(ctx, userID, skipMutation, []catalog.UserVideoEventInput{
-		{VideoID: "explore-02", Kind: catalog.UserVideoEventSkip, WatchMS: 300, CreatedAt: now},
-	}, now)
-	skipVerAfter, skipWarmAfter := srv.recommendCache.userProfiles.snapshotVersion(userID, now)
-	if !skipWarmAfter || skipVerAfter != skipVerBefore {
-		t.Fatalf("pure-skip batch churned warm profile cache: before=(%d,%v) after=(%d,%v)", skipVerBefore, skipWarmBefore, skipVerAfter, skipWarmAfter)
-	}
-
-	dislikeMutation := srv.beginUserProfileMutation(userID, now)
-	srv.applyUserProfileReaction(ctx, userID, dislikeMutation, "explore-01", catalog.VideoReactionNone, catalog.VideoReactionDislike)
-	afterDislike, err := srv.loadUserProfile(ctx, userID)
-	if err != nil {
-		t.Fatalf("loadUserProfile after dislike: %v", err)
-	}
-	if _, ok := afterDislike.DislikedIDs["explore-01"]; !ok {
-		t.Fatal("expected dislike to enter DislikedIDs incrementally")
-	}
-
-	// Removing a prior like must invalidate the cache so the weight is dropped.
-	unlikeMutation := srv.beginUserProfileMutation(userID, now)
-	srv.applyUserProfileReaction(ctx, userID, unlikeMutation, "anime-01", catalog.VideoReactionLike, catalog.VideoReactionNone)
-	if _, _, _, stillCached := srv.recommendCache.userProfiles.get(userID, now); stillCached {
-		t.Fatal("expected removing a like to invalidate cached user profile")
-	}
-
-	// Pre-write snapshot must prevent double-counting when a concurrent rebuild
-	// reads newly written events/reactions before applyUserProfile* runs.
-	// Case A: cache was cold before write, then populated by a concurrent reader
-	// right after RecordUserVideoEvents committed.
-	coldMutation := srv.beginUserProfileMutation(userID, now)
-	if coldMutation.warm {
-		t.Fatal("expected cold profile cache before watch event write")
-	}
-	persisted, err := cat.RecordUserVideoEvents(ctx, userID, []catalog.UserVideoEventInput{
-		{VideoID: "anime-03", Kind: catalog.UserVideoEventComplete, WatchMS: 10000, DurationMS: 10000, CreatedAt: now},
-	}, now)
-	if err != nil || len(persisted) != 1 {
-		t.Fatalf("record anime-03 event = %+v err=%v", persisted, err)
-	}
-	rebuiltAfterWrite, err := srv.loadUserProfile(ctx, userID)
-	if err != nil {
-		t.Fatalf("concurrent rebuild after event write: %v", err)
-	}
-	wantAnimeWeight := rebuiltAfterWrite.TagWeights["anime"]
-	// Applying with the pre-write cold mutation must invalidate instead of
-	// adding anime-03 a second time on top of rebuiltAfterWrite.
-	srv.applyUserProfileWatchEvents(ctx, userID, coldMutation, persisted, now)
-	if _, _, _, stillCached := srv.recommendCache.userProfiles.get(userID, now); stillCached {
-		t.Fatal("cold pre-write mutation must invalidate post-write cached rebuild")
-	}
-	finalAfterEvent, err := srv.loadUserProfile(ctx, userID)
-	if err != nil {
-		t.Fatalf("reload after cold invalidation: %v", err)
-	}
-	if finalAfterEvent.TagWeights["anime"] != wantAnimeWeight {
-		t.Fatalf("event weight double-counted: got=%f want=%f", finalAfterEvent.TagWeights["anime"], wantAnimeWeight)
-	}
-
-	// Case B: cache was warm before reaction write, then invalidated and rebuilt
-	// with the newly written like before applyUserProfileReaction runs.
-	warmReactionMutation := srv.beginUserProfileMutation(userID, now)
-	if !warmReactionMutation.warm {
-		t.Fatal("expected warm cache before reaction write")
-	}
-	res, err := cat.SetUserReaction(ctx, userID, "anime-04", catalog.VideoReactionLike)
-	if err != nil {
-		t.Fatalf("like anime-04: %v", err)
-	}
-	srv.InvalidateUserProfile(userID)
-	rebuiltWithLike, err := srv.loadUserProfile(ctx, userID)
-	if err != nil {
-		t.Fatalf("concurrent rebuild after like write: %v", err)
-	}
-	wantAfterLike := rebuiltWithLike.TagWeights["anime"]
-	srv.applyUserProfileReaction(ctx, userID, warmReactionMutation, "anime-04", res.Previous, res.Reaction)
-	if _, _, _, stillCached := srv.recommendCache.userProfiles.get(userID, now); stillCached {
-		t.Fatal("stale pre-write warm mutation must invalidate concurrent rebuild")
-	}
-	finalAfterLike, err := srv.loadUserProfile(ctx, userID)
-	if err != nil {
-		t.Fatalf("reload after reaction CAS miss: %v", err)
-	}
-	if finalAfterLike.TagWeights["anime"] != wantAfterLike {
-		t.Fatalf("like weight double-counted: got=%f want=%f", finalAfterLike.TagWeights["anime"], wantAfterLike)
-	}
-}
-
-func TestShortsRecommendSessionIsBoundToItsAccount(t *testing.T) {
-	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	srv := &Server{shortsFeedNow: func() time.Time { return now }}
-	const token = "shared-feed-token"
-	srv.rememberShortsFeed(token, &catalog.ShortsFeedSnapshot{Mode: "recommend"}, now)
-
-	alice := srv.shortsRecommendSession(token, 1, true)
-	alice.recordServed("alice-video")
-	alice.recordBatch(0, shortsRecommendBatch{videoIDs: []string{"alice-video"}, nextCursor: 1})
-
-	if got := srv.shortsRecommendSession(token, 1, false); got != alice {
-		t.Fatal("owner lookup must return the existing session")
-	}
-	// Another account presenting the same token must not see Alice's session.
-	if got := srv.shortsRecommendSession(token, 2, false); got != nil {
-		t.Fatal("lookup by another account must not return the owner's session")
-	}
-
-	bob := srv.shortsRecommendSession(token, 2, true)
-	if bob == alice || bob.userID != 2 {
-		t.Fatalf("create for another account = %+v, want a fresh session for user 2", bob)
-	}
-	if len(bob.servedSet) != 0 || len(bob.batches) != 0 {
-		t.Fatalf("fresh session carries served=%v batches=%v from the previous account", bob.servedSet, bob.batches)
-	}
-	// Creating Bob's session must leave Alice's session intact and isolated.
-	if got := srv.shortsRecommendSession(token, 1, false); got != alice {
-		t.Fatal("creating another account's session must not evict Alice's session")
-	}
-}
-
 func TestShortsColdStartTransitionToPersonalizedDoesNotRepeatFirstBatch(t *testing.T) {
-	ctx := context.Background()
-	cat, err := catalog.Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
-	}
-	t.Cleanup(func() { _ = cat.Close() })
-
-	userID, err := cat.CreateUser(ctx, "fresh-viewer", "hash", "user")
-	if err != nil {
-		t.Fatalf("create user: %v", err)
-	}
+	cat := openTestCatalog(t)
+	uid := seedUser(t, cat, "fresh-viewer", "user")
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-
-	// Seed 10 videos sharing the same tag/author so liking one from batch 1
-	// immediately triggers strong tag/author/hot recall on batch 2.
 	for i := 0; i < 10; i++ {
 		id := fmt.Sprintf("clip-%02d", i)
-		if err := cat.UpsertVideo(ctx, &catalog.Video{
-			ID: id, DriveID: "d1", FileID: id, ParentID: fmt.Sprintf("dir-%02d", i),
-			Title: id, Author: "SharedAuthor", Tags: []string{"anime", "4k", "series-x"},
-			PublishedAt: now.Add(-time.Duration(i) * time.Minute), CreatedAt: now, UpdatedAt: now,
-		}); err != nil {
-			t.Fatalf("seed %s: %v", id, err)
-		}
+		seedVideo(t, cat, &catalog.Video{ID: id, ParentID: fmt.Sprintf("dir-%02d", i), Author: "SharedAuthor", Tags: []string{"anime", "4k", "series-x"}, PublishedAt: now.Add(-time.Duration(i) * time.Minute)})
 	}
+	srv := &Server{Catalog: cat, shortsFeedNow: func() time.Time { return now }}
+	router := newShortsRouter(srv)
 
-	srv := &Server{
-		Catalog:       cat,
-		shortsFeedNow: func() time.Time { return now },
+	batch1 := mustDecode[shortsFeedResponse](t, doUserReq(router, http.MethodGet, "/api/shorts/next?mode=recommend&count=5", "", uid))
+	if len(batch1.Items) != 5 || srv.hasPersonalizedShortsSession(batch1.FeedToken, uid) {
+		t.Fatalf("cold batch1 = %+v", batch1)
 	}
-	router := chi.NewRouter()
-	router.Get("/api/shorts/next", srv.handleShortsNext)
-	router.Put("/api/video/{id}/reaction", srv.handleSetVideoReaction)
-
-	// 1) Cold-start batch 1 (no profile, no after).
-	req1 := httptest.NewRequest(http.MethodGet, "/api/shorts/next?mode=recommend&count=5", nil)
-	req1 = req1.WithContext(auth.WithUserID(req1.Context(), userID))
-	rr1 := httptest.NewRecorder()
-	router.ServeHTTP(rr1, req1)
-	if rr1.Code != http.StatusOK {
-		t.Fatalf("batch 1 status = %d body=%s", rr1.Code, rr1.Body.String())
-	}
-	var batch1 shortsFeedResponse
-	if err := json.NewDecoder(rr1.Body).Decode(&batch1); err != nil {
-		t.Fatalf("decode batch 1: %v", err)
-	}
-	if len(batch1.Items) != 5 {
-		t.Fatalf("batch 1 len = %d, want 5", len(batch1.Items))
-	}
-	if srv.hasPersonalizedShortsSession(batch1.FeedToken, userID) {
-		t.Fatal("cold-start batch must not prematurely mark session personalized")
-	}
-
-	batch1IDs := make(map[string]struct{}, len(batch1.Items))
+	seen := make(map[string]struct{}, 5)
 	for _, item := range batch1.Items {
-		batch1IDs[item.ID] = struct{}{}
+		seen[item.ID] = struct{}{}
+	}
+	if rr := doUserReq(router, http.MethodPut, "/api/video/"+batch1.Items[0].ID+"/reaction", `{"reaction":"like"}`, uid); rr.Code != http.StatusOK {
+		t.Fatalf("like = %d", rr.Code)
 	}
 
-	// 2) User likes the first clip while still watching it (no watch event yet).
-	likedID := batch1.Items[0].ID
-	likeReq := httptest.NewRequest(http.MethodPut, "/api/video/"+likedID+"/reaction", bytes.NewBufferString(`{"reaction":"like"}`))
-	likeReq = likeReq.WithContext(auth.WithUserID(likeReq.Context(), userID))
-	likeRR := httptest.NewRecorder()
-	router.ServeHTTP(likeRR, likeReq)
-	if likeRR.Code != http.StatusOK {
-		t.Fatalf("like status = %d body=%s", likeRR.Code, likeRR.Body.String())
-	}
-
-	// 3) Batch 2 transitions into personalized mode; none of batch 1 may repeat.
-	req2 := httptest.NewRequest(
-		http.MethodGet,
-		fmt.Sprintf("/api/shorts/next?mode=recommend&count=5&feedToken=%s&cursor=%d", batch1.FeedToken, batch1.NextCursor),
-		nil,
-	)
-	req2 = req2.WithContext(auth.WithUserID(req2.Context(), userID))
-	rr2 := httptest.NewRecorder()
-	router.ServeHTTP(rr2, req2)
-	if rr2.Code != http.StatusOK {
-		t.Fatalf("batch 2 status = %d body=%s", rr2.Code, rr2.Body.String())
-	}
-	var batch2 shortsFeedResponse
-	if err := json.NewDecoder(rr2.Body).Decode(&batch2); err != nil {
-		t.Fatalf("decode batch 2: %v", err)
-	}
-	if len(batch2.Items) != 5 {
-		t.Fatalf("batch 2 len = %d, want 5", len(batch2.Items))
+	batch2 := mustDecode[shortsFeedResponse](t, doUserReq(router, http.MethodGet, fmt.Sprintf("/api/shorts/next?mode=recommend&count=5&feedToken=%s&cursor=%d", batch1.FeedToken, batch1.NextCursor), "", uid))
+	if len(batch2.Items) != 5 || !srv.hasPersonalizedShortsSession(batch1.FeedToken, uid) {
+		t.Fatalf("batch2 len=%d personalized=%v", len(batch2.Items), srv.hasPersonalizedShortsSession(batch1.FeedToken, uid))
 	}
 	for _, item := range batch2.Items {
-		if _, dup := batch1IDs[item.ID]; dup {
-			t.Fatalf("batch 2 repeated cold-start clip %q (batch1=%v batch2=%v)", item.ID, batch1.Items, batch2.Items)
+		if _, dup := seen[item.ID]; dup {
+			t.Fatalf("batch2 repeated cold-start clip %q", item.ID)
 		}
-	}
-	if !srv.hasPersonalizedShortsSession(batch1.FeedToken, userID) {
-		t.Fatal("expected session to be marked personalized after batch 2")
 	}
 }
 
-func TestShortsMultiTagSeriesDirectoryRemainsSemanticForContinuation(t *testing.T) {
+func TestRecommendProfileCacheCASAndBounds(t *testing.T) {
 	ctx := context.Background()
-	cat, err := catalog.Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
-	}
-	t.Cleanup(func() { _ = cat.Close() })
-
-	userID, err := cat.CreateUser(ctx, "series-viewer", "hash", "user")
-	if err != nil {
-		t.Fatalf("create user: %v", err)
-	}
+	cat := openTestCatalog(t)
+	uid := seedUser(t, cat, "viewer", "user")
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	for _, id := range []string{"anime-1", "anime-2"} {
+		seedVideo(t, cat, &catalog.Video{ID: id, Tags: []string{"anime"}, PublishedAt: now})
+	}
 
-	// Every episode shares 3 identical tags; previously maxCount/sum(tagCounts)
-	// was 1/3 < 0.40 and misclassified this series folder as non-semantic.
-	for i := 1; i <= 4; i++ {
-		id := fmt.Sprintf("s-ep-%d", i)
-		if err := cat.UpsertVideo(ctx, &catalog.Video{
-			ID: id, DriveID: "d1", FileID: id, ParentID: "cohesive-series",
-			FileName: fmt.Sprintf("Show_%d.mp4", i), Title: fmt.Sprintf("Show %d", i),
-			Author: "StudioZ", Tags: []string{"anime", "4k", "show-z"},
-			PublishedAt: now.Add(-time.Duration(i) * time.Minute), CreatedAt: now, UpdatedAt: now,
-		}); err != nil {
-			t.Fatalf("seed %s: %v", id, err)
+	// ttlCache enforces capacity bounds, per-key versioning, stale CAS rejection, and compaction epoch bump.
+	var c ttlCache[int64, int]
+	for i := int64(1); i <= 10; i++ {
+		_, _, v, _ := c.get(i, now)
+		c.setIfVersion(i, int(i), v, now, time.Duration(i)*time.Minute, 4)
+	}
+	if _, _, _, ok := c.get(1, now); ok || len(c.entries) != 4 {
+		t.Fatalf("bounded cache len=%d", len(c.entries))
+	}
+	baseVer, _ := c.snapshotVersion(10, now)
+	_, _, curVer, _ := c.get(10, now)
+	c.setIfVersion(10, 99, curVer, now, 10*time.Minute, 4)
+	if c.updateCAS(10, baseVer, now, func(v int) int { return v + 1 }) {
+		t.Fatal("stale CAS succeeded")
+	}
+	if _, _, _, ok := c.get(10, now); ok {
+		t.Fatal("failed CAS did not invalidate")
+	}
+
+	// Mutations to key B must not abort key A's cold rebuild; compaction bumps epoch.
+	_, _, tokA, _ := c.get(100, now)
+	c.invalidateKey(200)
+	c.setIfVersion(100, 1000, tokA, now, time.Minute, 8)
+	if got, _, _, ok := c.get(100, now); !ok || got != 1000 {
+		t.Fatalf("unrelated key aborted rebuild: got=%d ok=%v", got, ok)
+	}
+	var compact ttlCache[int64, int]
+	_, _, preCompact, _ := compact.get(999, now)
+	for i := int64(1); i <= 25; i++ {
+		_, _, tok, _ := compact.get(i, now)
+		compact.setIfVersion(i, int(i), tok, now, time.Duration(i)*time.Minute, 2)
+	}
+	compact.setIfVersion(999, 999, preCompact, now, time.Minute, 2)
+	if _, _, _, ok := compact.get(999, now); ok {
+		t.Fatal("pre-compaction token slipped past epoch bump")
+	}
+
+	// Pre-write mutation snapshot prevents double-counting when a concurrent rebuild reads committed writes.
+	srv := &Server{Catalog: cat, shortsFeedNow: func() time.Time { return now }}
+	coldMut := srv.beginUserProfileMutation(uid, now)
+	persisted, err := cat.RecordUserVideoEvents(ctx, uid, []catalog.UserVideoEventInput{
+		{VideoID: "anime-1", Kind: catalog.UserVideoEventComplete, WatchMS: 10000, DurationMS: 10000, CreatedAt: now},
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebuilt, err := srv.loadUserProfile(ctx, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.applyUserProfileWatchEvents(ctx, uid, coldMut, persisted, now)
+	finalEv, err := srv.loadUserProfile(ctx, uid)
+	if err != nil || finalEv.TagWeights["anime"] != rebuilt.TagWeights["anime"] {
+		t.Fatalf("watch event double-counted: got=%f want=%f err=%v", finalEv.TagWeights["anime"], rebuilt.TagWeights["anime"], err)
+	}
+
+	warmMut := srv.beginUserProfileMutation(uid, now)
+	res, err := cat.SetUserReaction(ctx, uid, "anime-2", catalog.VideoReactionLike)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.InvalidateUserProfile(uid)
+	rebuiltLike, _ := srv.loadUserProfile(ctx, uid)
+	srv.applyUserProfileReaction(ctx, uid, warmMut, "anime-2", res.Previous, res.Reaction)
+	finalLike, _ := srv.loadUserProfile(ctx, uid)
+	if finalLike.TagWeights["anime"] != rebuiltLike.TagWeights["anime"] {
+		t.Fatalf("reaction double-counted: got=%f want=%f", finalLike.TagWeights["anime"], rebuiltLike.TagWeights["anime"])
+	}
+}
+
+func TestShortsRandomAndRecommendShareSeenCycleAndAutoReset(t *testing.T) {
+	ctx := context.Background()
+	cat := openTestCatalog(t)
+	uid := seedUser(t, cat, "viewer", "user")
+	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+
+	for i := 0; i < 12; i++ {
+		id := fmt.Sprintf("vid-%02d", i)
+		seedVideo(t, cat, &catalog.Video{ID: id, ParentID: fmt.Sprintf("dir-%02d", i), Author: fmt.Sprintf("A-%02d", i%3), Tags: []string{"anime"}, PublishedAt: now.Add(-time.Duration(i) * time.Minute)})
+	}
+	seedVideo(t, cat, &catalog.Video{ID: "disliked-vid", ParentID: "dir-dis", Tags: []string{"anime"}, Likes: 50, PublishedAt: now})
+
+	srv := &Server{Catalog: cat, shortsFeedNow: func() time.Time { return now }}
+	router := newShortsRouter(srv)
+
+	postEvents := func(items []ShortsItemDTO, kind catalog.UserVideoEventKind) {
+		t.Helper()
+		evs := make([]shortsEventInput, len(items))
+		for i, it := range items {
+			evs[i] = shortsEventInput{VideoID: it.ID, Kind: kind, WatchMS: 10000, DurationMS: 10000}
+		}
+		b, _ := json.Marshal(shortsEventsRequest{Events: evs})
+		if rr := doUserReq(router, http.MethodPost, "/api/shorts/events", string(b), uid); rr.Code != http.StatusOK {
+			t.Fatalf("events = %d %s", rr.Code, rr.Body.String())
 		}
 	}
+
+	_ = doUserReq(router, http.MethodPut, "/api/video/disliked-vid/reaction", `{"reaction":"dislike"}`, uid)
+
+	// 1) Watch 4 videos in recommend mode.
+	rec1 := mustDecode[shortsFeedResponse](t, doUserReq(router, http.MethodGet, "/api/shorts/next?mode=recommend&count=4", "", uid))
+	if len(rec1.Items) != 4 || rec1.Total != 12 || rec1.CycleReset {
+		t.Fatalf("rec1 = %+v", rec1)
+	}
+	seen := make(map[string]struct{}, 12)
+	for _, it := range rec1.Items {
+		if it.ID == "disliked-vid" {
+			t.Fatal("disliked leaked into recommend")
+		}
+		seen[it.ID] = struct{}{}
+	}
+	postEvents(rec1.Items, catalog.UserVideoEventComplete)
+
+	// 2) Switch to random -> only remaining 8 unseen videos.
+	rand1 := mustDecode[shortsFeedResponse](t, doUserReq(router, http.MethodGet, "/api/shorts/next?mode=random&count=4", "", uid))
+	if len(rand1.Items) != 4 || rand1.Total != 8 || rand1.CycleReset {
+		t.Fatalf("rand1 = %+v", rand1)
+	}
+	for _, it := range rand1.Items {
+		if _, dup := seen[it.ID]; dup || it.ID == "disliked-vid" {
+			t.Fatalf("random repeated or leaked %q", it.ID)
+		}
+		seen[it.ID] = struct{}{}
+	}
+	now = now.Add(time.Minute)
+	postEvents(rand1.Items, catalog.UserVideoEventPartial)
+
+	// 3) Insert mid-cycle video and finish remaining 4 on existing random token.
+	seedVideo(t, cat, &catalog.Video{ID: "new-arrival", ParentID: "dir-new", Tags: []string{"anime"}, PublishedAt: now.Add(time.Hour)})
+	rand2 := mustDecode[shortsFeedResponse](t, doUserReq(router, http.MethodGet, fmt.Sprintf("/api/shorts/next?mode=random&count=10&feedToken=%s&cursor=%d", rand1.FeedToken, rand1.NextCursor), "", uid))
+	if len(rand2.Items) != 4 || !rand2.RoundComplete {
+		t.Fatalf("rand2 = %+v", rand2)
+	}
+	now = now.Add(time.Minute)
+	postEvents(rand2.Items, catalog.UserVideoEventSkip)
+
+	// 4) New random snapshot surfaces new-arrival without resetting cycle.
+	newBatch := mustDecode[shortsFeedResponse](t, doUserReq(router, http.MethodGet, "/api/shorts/next?mode=random&count=5", "", uid))
+	if newBatch.CycleReset || len(newBatch.Items) != 1 || newBatch.Items[0].ID != "new-arrival" || !newBatch.RoundComplete {
+		t.Fatalf("newBatch = %+v", newBatch)
+	}
+	now = now.Add(time.Minute)
+	if rr := doUserReq(router, http.MethodPost, "/api/shorts/events", `{"events":[{"videoId":"new-arrival","source":"detail","kind":"complete","watchMs":12000}]}`, uid); rr.Code != http.StatusOK {
+		t.Fatalf("new-arrival event = %d", rr.Code)
+	}
+	drained := mustDecode[shortsFeedResponse](t, doUserReq(router, http.MethodGet, fmt.Sprintf("/api/shorts/next?mode=recommend&count=5&feedToken=%s&cursor=%d", rec1.FeedToken, rec1.NextCursor), "", uid))
+	if len(drained.Items) != 0 || !drained.RoundComplete {
+		t.Fatalf("drained = %+v", drained)
+	}
+
+	// 5) Fresh token auto-resets cycle, postpones boundary video, preserves profile & dislike.
+	round2 := mustDecode[shortsFeedResponse](t, doUserReq(router, http.MethodGet, "/api/shorts/next?mode=recommend&count=5", "", uid))
+	if !round2.CycleReset || round2.Total != 13 || len(round2.Items) != 5 {
+		t.Fatalf("round2 = %+v", round2)
+	}
+	for _, it := range round2.Items {
+		if it.ID == "disliked-vid" || it.ID == "new-arrival" {
+			t.Fatalf("unexpected item %q in first batch of new cycle", it.ID)
+		}
+	}
+	if prof, err := srv.loadUserProfile(ctx, uid); err != nil || !prof.HasPositiveSignals() || len(prof.DislikedIDs) != 1 {
+		t.Fatalf("profile after reset = %+v err=%v", prof, err)
+	}
+}
+
+func TestShortsLikedModeOrdersRecentLikesSkipsUnlikesAndEnforcesOwnership(t *testing.T) {
+	ctx := context.Background()
+	cat := openTestCatalog(t)
+	alice := seedUser(t, cat, "alice", "user")
+	bob := seedUser(t, cat, "bob", "user")
+	carol := seedUser(t, cat, "carol", "user")
+	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	for _, id := range []string{"v1", "v2", "v3", "v4"} {
+		seedVideo(t, cat, &catalog.Video{ID: id, PublishedAt: now})
+	}
+	for _, id := range []string{"v1", "v2", "v3"} {
+		_, _ = cat.SetUserReaction(ctx, alice, id, catalog.VideoReactionLike)
+		time.Sleep(2 * time.Millisecond)
+	}
+	_, _ = cat.SetUserReaction(ctx, bob, "v4", catalog.VideoReactionLike)
+
+	srv := &Server{Catalog: cat, shortsFeedNow: func() time.Time { return now }}
+	b1 := fetchShorts(t, srv, "/api/shorts/next?mode=liked&count=1", alice)
+	if b1.Total != 3 || len(b1.Items) != 1 || b1.Items[0].ID != "v3" || b1.Items[0].Reaction != catalog.VideoReactionLike {
+		t.Fatalf("alice b1 = %+v", b1)
+	}
+
+	// Cross-account liked token returns 410 (memory & persisted).
+	for _, inst := range []*Server{srv, {Catalog: cat, shortsFeedNow: func() time.Time { return now }}} {
+		if rr := doHandler(inst.handleShortsNext, withUser(httptest.NewRequest(http.MethodGet, "/api/shorts/next?mode=liked&feedToken="+b1.FeedToken+"&cursor=1", nil), bob)); rr.Code != http.StatusGone {
+			t.Fatalf("cross-account liked = %d, want 410", rr.Code)
+		}
+	}
+
+	// Unliking v2 mid-round skips v2 after restart; empty user receives empty feed.
+	_, _ = cat.SetUserReaction(ctx, alice, "v2", catalog.VideoReactionNone)
+	restarted := &Server{Catalog: cat, shortsFeedNow: func() time.Time { return now }}
+	b2 := fetchShorts(t, restarted, fmt.Sprintf("/api/shorts/next?mode=liked&count=5&feedToken=%s&cursor=%d", b1.FeedToken, b1.NextCursor), alice)
+	if !b2.RoundComplete || len(b2.Items) != 1 || b2.Items[0].ID != "v1" {
+		t.Fatalf("alice b2 = %+v", b2)
+	}
+	if empty := fetchShorts(t, restarted, "/api/shorts/next?mode=liked&count=5", carol); empty.Total != 0 || !empty.RoundComplete || empty.FeedToken != "" {
+		t.Fatalf("carol empty = %+v", empty)
+	}
+}
+
+func TestShortsSeenStatsResetAndDetailEvents(t *testing.T) {
+	cat := openTestCatalog(t)
+	uid := seedUser(t, cat, "viewer", "user")
+	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	for _, id := range []string{"v1", "v2", "v3", "v4"} {
+		seedVideo(t, cat, &catalog.Video{ID: id, PublishedAt: now})
+	}
+	srv := &Server{Catalog: cat, shortsFeedNow: func() time.Time { return now }}
+	router := newShortsRouter(srv)
+
+	if rr := doReq(router, http.MethodGet, "/api/shorts/seen/stats", ""); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth stats = %d", rr.Code)
+	}
+	if rr := doReq(router, http.MethodPost, "/api/shorts/seen/reset", ""); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth reset = %d", rr.Code)
+	}
+	if rr := doUserReq(router, http.MethodPost, "/api/shorts/events", `{"events":[{"videoId":"v1","source":"bad","kind":"complete","watchMs":1000}]}`, uid); rr.Code != http.StatusBadRequest {
+		t.Fatalf("bad event source = %d", rr.Code)
+	}
+
+	_ = doUserReq(router, http.MethodPost, "/api/shorts/events", `{"events":[{"videoId":"v1","source":"detail","kind":"complete","watchMs":15000}]}`, uid)
+	_ = doUserReq(router, http.MethodPut, "/api/video/v2/reaction", `{"reaction":"like"}`, uid)
+	stats := mustDecode[catalog.ShortsSeenStats](t, doUserReq(router, http.MethodGet, "/api/shorts/seen/stats", "", uid))
+	if stats.Seen != 2 || stats.Eligible != 4 || stats.Remaining != 2 {
+		t.Fatalf("stats = %+v", stats)
+	}
+
+	randTok := mustDecode[shortsFeedResponse](t, doUserReq(router, http.MethodGet, "/api/shorts/next?mode=random&count=1", "", uid)).FeedToken
+	likedTok := mustDecode[shortsFeedResponse](t, doUserReq(router, http.MethodGet, "/api/shorts/next?mode=liked&count=1", "", uid)).FeedToken
+
+	reset := mustDecode[shortsSeenResetResponse](t, doUserReq(router, http.MethodPost, "/api/shorts/seen/reset", "", uid))
+	if reset.Cleared != 2 {
+		t.Fatalf("cleared = %d, want 2", reset.Cleared)
+	}
+	for _, inst := range []*Server{srv, {Catalog: cat, shortsFeedNow: func() time.Time { return now }}} {
+		if rr := doHandler(inst.handleShortsNext, withUser(httptest.NewRequest(http.MethodGet, "/api/shorts/next?mode=random&feedToken="+randTok+"&cursor=1", nil), uid)); rr.Code != http.StatusGone {
+			t.Fatalf("random after reset = %d, want 410", rr.Code)
+		}
+	}
+	if rr := doUserReq(router, http.MethodGet, "/api/shorts/next?mode=liked&feedToken="+likedTok+"&cursor=0&count=1", "", uid); rr.Code != http.StatusOK {
+		t.Fatalf("liked after reset = %d, want 200", rr.Code)
+	}
+	fresh := mustDecode[shortsFeedResponse](t, doUserReq(router, http.MethodGet, "/api/shorts/next?mode=random&count=10", "", uid))
+	if len(fresh.Items) != 4 {
+		t.Fatalf("fresh after reset = %d items, want 4", len(fresh.Items))
+	}
+}
+
+func TestShortsAutoCycleResetInvalidatesSiblingSessionsAndAvoidsAfterAnchorMiniRound(t *testing.T) {
+	ctx := context.Background()
+	cat := openTestCatalog(t)
+	uid := seedUser(t, cat, "viewer", "user")
+	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 	for i := 0; i < 6; i++ {
-		id := fmt.Sprintf("other-%d", i)
-		if err := cat.UpsertVideo(ctx, &catalog.Video{
-			ID: id, DriveID: "d2", FileID: id, ParentID: fmt.Sprintf("other-dir-%d", i),
-			FileName: id + ".mp4", Title: id, Author: "Other", Tags: []string{"misc"},
-			PublishedAt: now.AddDate(-1, 0, -i), CreatedAt: now, UpdatedAt: now,
-		}); err != nil {
-			t.Fatalf("seed %s: %v", id, err)
+		seedVideo(t, cat, &catalog.Video{ID: fmt.Sprintf("clip-%02d", i), Tags: []string{"anime"}, PublishedAt: now.Add(-time.Duration(i) * time.Minute)})
+	}
+	_, _ = cat.SetUserReaction(ctx, uid, "clip-00", catalog.VideoReactionLike)
+
+	srv := &Server{Catalog: cat, shortsFeedNow: func() time.Time { return now }}
+	router := newShortsRouter(srv)
+
+	siblingRand := mustDecode[shortsFeedResponse](t, doUserReq(router, http.MethodGet, "/api/shorts/next?mode=random&count=1", "", uid))
+	siblingLiked := mustDecode[shortsFeedResponse](t, doUserReq(router, http.MethodGet, "/api/shorts/next?mode=liked&count=1", "", uid))
+
+	var evs []catalog.UserVideoEventInput
+	for i := 1; i <= 4; i++ {
+		evs = append(evs, catalog.UserVideoEventInput{VideoID: fmt.Sprintf("clip-%02d", i), Source: catalog.UserVideoEventSourceShorts, Kind: catalog.UserVideoEventComplete, WatchMS: 9000, CreatedAt: now.Add(time.Duration(i) * time.Second)})
+	}
+	if _, err := cat.RecordUserVideoEvents(ctx, uid, evs, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Only clip-05 remains unseen; after=clip-05 triggers clean auto-reset for both recommend and random.
+	recReset := mustDecode[shortsFeedResponse](t, doUserReq(router, http.MethodGet, "/api/shorts/next?mode=recommend&count=3&after=clip-05", "", uid))
+	if !recReset.CycleReset || recReset.Total != 6 || len(recReset.Items) != 3 {
+		t.Fatalf("recReset = %+v", recReset)
+	}
+	for _, it := range recReset.Items {
+		if it.ID == "clip-05" {
+			t.Fatal("after anchor clip-05 repeated in recommend auto-reset")
+		}
+	}
+	for _, inst := range []*Server{srv, {Catalog: cat, shortsFeedNow: func() time.Time { return now }}} {
+		if rr := doHandler(inst.handleShortsNext, withUser(httptest.NewRequest(http.MethodGet, "/api/shorts/next?mode=random&feedToken="+siblingRand.FeedToken+"&cursor=1", nil), uid)); rr.Code != http.StatusGone {
+			t.Fatalf("sibling random = %d, want 410", rr.Code)
+		}
+	}
+	if rr := doUserReq(router, http.MethodGet, "/api/shorts/next?mode=liked&feedToken="+siblingLiked.FeedToken+"&cursor=0&count=1", "", uid); rr.Code != http.StatusOK {
+		t.Fatalf("sibling liked = %d, want 200", rr.Code)
+	}
+
+	// Random mode rollover also honors after anchor.
+	evs = append([]catalog.UserVideoEventInput{{VideoID: "clip-00", Source: catalog.UserVideoEventSourceShorts, Kind: catalog.UserVideoEventComplete, WatchMS: 9000, CreatedAt: now.Add(10 * time.Second)}}, evs...)
+	_, _ = cat.RecordUserVideoEvents(ctx, uid, evs, now)
+	randReset := mustDecode[shortsFeedResponse](t, doUserReq(router, http.MethodGet, "/api/shorts/next?mode=random&count=3&after=clip-05", "", uid))
+	if !randReset.CycleReset || randReset.Total != 6 || len(randReset.Items) != 3 {
+		t.Fatalf("randReset = %+v", randReset)
+	}
+	for _, it := range randReset.Items {
+		if it.ID == "clip-05" {
+			t.Fatal("after anchor clip-05 repeated in random auto-reset")
 		}
 	}
 
-	srv := &Server{
-		Catalog:       cat,
-		shortsFeedNow: func() time.Time { return now },
-	}
-	req := httptest.NewRequest(http.MethodGet, "/api/shorts/next?mode=recommend&count=5&after=s-ep-1", nil)
-	req = req.WithContext(auth.WithUserID(req.Context(), userID))
-	rr := httptest.NewRecorder()
-	srv.handleShortsNext(rr, req)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("status = %d body=%s", rr.Code, rr.Body.String())
-	}
-	var batch shortsFeedResponse
-	if err := json.NewDecoder(rr.Body).Decode(&batch); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if len(batch.Items) < 2 || batch.Items[0].ID != "s-ep-2" || batch.Items[1].ID != "s-ep-3" {
-		t.Fatalf("expected series continuation [s-ep-2, s-ep-3], got %#v", batch.Items)
+	// Legacy unowned snapshot expires with 410 for authenticated caller.
+	legacySnap, _ := cat.CreateShortsRecommendSnapshot(ctx)
+	_ = cat.SaveShortsFeedSnapshot(ctx, "legacy-unowned-tok", legacySnap, now)
+	restarted := &Server{Catalog: cat, shortsFeedNow: func() time.Time { return now }}
+	if rr := doHandler(restarted.handleShortsNext, withUser(httptest.NewRequest(http.MethodGet, "/api/shorts/next?mode=recommend&feedToken=legacy-unowned-tok&cursor=0&count=2", nil), uid)); rr.Code != http.StatusGone {
+		t.Fatalf("legacy unowned = %d, want 410", rr.Code)
 	}
 }

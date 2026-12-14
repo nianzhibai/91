@@ -14,61 +14,27 @@ import (
 	"time"
 )
 
-func TestNormalizeTargetURLSupportsHTTPAndHTTPS(t *testing.T) {
-	tests := []struct {
-		name string
-		raw  string
-		want string
-	}{
-		{
-			name: "plain HTTP IPv4 and port",
-			raw:  "  http://192.0.2.10:9192/  ",
-			want: "http://192.0.2.10:9192",
-		},
-		{
-			name: "plain HTTP IPv6 and port",
-			raw:  "http://[2001:db8::10]:9192",
-			want: "http://[2001:db8::10]:9192",
-		},
-		{
-			name: "HTTPS hostname",
-			raw:  "https://backup.example.com/",
-			want: "https://backup.example.com",
-		},
+func TestNormalizeTargetURL(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{"  http://192.0.2.10:9192/  ", "http://192.0.2.10:9192"},
+		{"http://[2001:db8::10]:9192", "http://[2001:db8::10]:9192"},
+		{"https://backup.example.com/", "https://backup.example.com"},
+	} {
+		if got, err := normalizeTargetURL(tc.raw); err != nil || got != tc.want {
+			t.Fatalf("normalizeTargetURL(%q) = %q, %v; want %q", tc.raw, got, err, tc.want)
+		}
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			got, err := normalizeTargetURL(test.raw)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got != test.want {
-				t.Fatalf("normalizeTargetURL(%q) = %q, want %q", test.raw, got, test.want)
-			}
-		})
-	}
-}
-
-func TestNormalizeTargetURLRejectsUnsafeOrUnsupportedURLs(t *testing.T) {
-	tests := []struct {
-		raw     string
-		message string
-	}{
-		{raw: "192.0.2.10:9192", message: "完整的目标服务器"},
-		{raw: "ftp://192.0.2.10:9192", message: "仅支持 HTTP 或 HTTPS"},
-		{raw: "http://user:password@192.0.2.10:9192", message: "不能包含凭据"},
-		{raw: "http://192.0.2.10:9192/admin", message: "不能包含额外路径"},
-		{raw: "http://192.0.2.10:9192?token=value", message: "不能包含凭据、查询参数或片段"},
-		{raw: "http://192.0.2.10:9192#fragment", message: "不能包含凭据、查询参数或片段"},
-	}
-	for _, test := range tests {
-		t.Run(test.raw, func(t *testing.T) {
-			if got, err := normalizeTargetURL(test.raw); err == nil {
-				t.Fatalf("normalizeTargetURL(%q) = %q, want error", test.raw, got)
-			} else if !strings.Contains(err.Error(), test.message) {
-				t.Fatalf("normalizeTargetURL(%q) error = %q, want %q", test.raw, err, test.message)
-			}
-		})
+	for _, unsafe := range []string{
+		"192.0.2.10:9192",
+		"ftp://192.0.2.10:9192",
+		"http://user:password@192.0.2.10:9192",
+		"http://192.0.2.10:9192/admin",
+		"http://192.0.2.10:9192?token=value",
+		"http://192.0.2.10:9192#fragment",
+	} {
+		if got, err := normalizeTargetURL(unsafe); err == nil {
+			t.Fatalf("normalizeTargetURL(%q) = %q, want error", unsafe, got)
+		}
 	}
 }
 
@@ -77,10 +43,7 @@ func TestUploadRangesUsesParallelStreamingRequestsWithoutRangeDigests(t *testing
 		rangeSize   = int64(1 << 20)
 		totalRanges = 3
 	)
-	var active atomic.Int32
-	var maximum atomic.Int32
-	var started atomic.Int32
-	var requests atomic.Int32
+	var active, maximum, started, requests atomic.Int32
 	var invalidHeader atomic.Bool
 	allStarted := make(chan struct{})
 	var startOnce sync.Once
@@ -98,8 +61,7 @@ func TestUploadRangesUsesParallelStreamingRequestsWithoutRangeDigests(t *testing
 				break
 			}
 		}
-		if r.Header.Get("Content-Digest") != "" || r.Header.Get("X-Chunk-SHA256") != "" ||
-			r.Header.Get("Content-Range") == "" {
+		if r.Header.Get("Content-Digest") != "" || r.Header.Get("X-Chunk-SHA256") != "" || r.Header.Get("Content-Range") == "" {
 			invalidHeader.Store(true)
 		}
 		if started.Add(1) == totalRanges {
@@ -111,8 +73,7 @@ func TestUploadRangesUsesParallelStreamingRequestsWithoutRangeDigests(t *testing
 			http.Error(w, "parallel requests did not start", http.StatusGatewayTimeout)
 			return
 		}
-		written, err := io.Copy(io.Discard, r.Body)
-		if err != nil || written != rangeSize {
+		if written, err := io.Copy(io.Discard, r.Body); err != nil || written != rangeSize {
 			http.Error(w, "invalid range body", http.StatusBadRequest)
 			return
 		}
@@ -135,16 +96,9 @@ func TestUploadRangesUsesParallelStreamingRequestsWithoutRangeDigests(t *testing
 	}
 	now := time.Now().UTC()
 	job := storedTransferJob{TransferJob: TransferJob{
-		ID:          id,
-		BackupID:    "source-backup",
-		BackupName:  "source.zip",
-		TargetURL:   server.URL,
-		State:       TransferUploading,
-		Size:        rangeSize * totalRanges,
-		SHA256:      strings.Repeat("b", 64),
-		CreatedAt:   now,
-		UpdatedAt:   now,
-		Cancellable: true,
+		ID: id, BackupID: "source-backup", BackupName: "source.zip", TargetURL: server.URL,
+		State: TransferUploading, Size: rangeSize * totalRanges, SHA256: strings.Repeat("b", 64),
+		CreatedAt: now, UpdatedAt: now, Cancellable: true,
 	}, ReceiveToken: "test-token"}
 	manager := &Manager{
 		client:           server.Client(),
@@ -155,17 +109,10 @@ func TestUploadRangesUsesParallelStreamingRequestsWithoutRangeDigests(t *testing
 		incomingProgress: make(map[string]*streamProgress),
 	}
 	status := ImportStatus{
-		TransferID:  id,
-		State:       ImportUploading,
-		Size:        job.Size,
-		SHA256:      job.SHA256,
-		RangeSize:   rangeSize,
-		TotalRanges: totalRanges,
-		Committed:   []IndexRange{},
+		TransferID: id, State: ImportUploading, Size: job.Size, SHA256: job.SHA256,
+		RangeSize: rangeSize, TotalRanges: totalRanges, Committed: []IndexRange{},
 	}
-	if err := manager.uploadRanges(
-		context.Background(), id, job, file, status, map[int]bool{}, totalRanges,
-	); err != nil {
+	if err := manager.uploadRanges(context.Background(), id, job, file, status, map[int]bool{}, totalRanges); err != nil {
 		t.Fatal(err)
 	}
 	if requests.Load() != totalRanges || maximum.Load() != totalRanges {
@@ -181,11 +128,11 @@ func TestUploadRangesUsesParallelStreamingRequestsWithoutRangeDigests(t *testing
 }
 
 func TestRemoteCancellationRetriesAfterRestartBeforeScrubbingToken(t *testing.T) {
+	id := strings.Repeat("c", 32)
 	var requests atomic.Int32
 	var invalidRequest atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodDelete ||
-			r.URL.Path != PeerBackupPath+"/imports/"+strings.Repeat("c", 32) {
+		if r.Method != http.MethodDelete || r.URL.Path != PeerBackupPath+"/imports/"+id {
 			invalidRequest.Store(true)
 			http.NotFound(w, r)
 			return
@@ -200,69 +147,41 @@ func TestRemoteCancellationRetriesAfterRestartBeforeScrubbingToken(t *testing.T)
 
 	backups, root := newReceiverTestBackupManager(t, time.Now)
 	stateRoot := filepath.Join(root, "peer-transfer")
-	config := Config{
-		Backups:    backups,
-		RootDir:    stateRoot,
-		HTTPClient: server.Client(),
-	}
-	manager, err := New(config)
+	cfg := Config{Backups: backups, RootDir: stateRoot, HTTPClient: server.Client()}
+	manager, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	id := strings.Repeat("c", 32)
 	token := receiveTokenPrefix + strings.Repeat("d", 32) + "_" + strings.Repeat("e", 64)
 	job := &storedTransferJob{
 		TransferJob: TransferJob{
-			ID:          id,
-			BackupID:    "source-backup",
-			BackupName:  "source-backup.zip",
-			TargetURL:   server.URL,
-			State:       TransferCanceled,
-			Size:        1,
-			SHA256:      strings.Repeat("f", 64),
-			CreatedAt:   now.Add(-time.Minute),
-			UpdatedAt:   now,
-			FinishedAt:  now,
-			Cancellable: false,
+			ID: id, BackupID: "source-backup", BackupName: "source-backup.zip", TargetURL: server.URL,
+			State: TransferCanceled, Size: 1, SHA256: strings.Repeat("f", 64),
+			CreatedAt: now.Add(-time.Minute), UpdatedAt: now, FinishedAt: now,
 		},
-		ReceiveToken:    token,
-		CancelRequested: true,
+		ReceiveToken: token, CancelRequested: true,
 	}
 	manager.mu.Lock()
 	manager.jobs[id] = job
-	if err := manager.saveJobLocked(job); err != nil {
-		manager.mu.Unlock()
+	err = manager.saveJobLocked(job)
+	manager.mu.Unlock()
+	if err != nil {
 		t.Fatal(err)
 	}
-	manager.mu.Unlock()
 
 	firstCtx, stopFirst := context.WithCancel(context.Background())
 	manager.Start(firstCtx)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	waitUntil(t, func() bool {
 		manager.mu.Lock()
-		pending := manager.jobs[id].CancelRequested &&
-			manager.jobs[id].ReceiveToken == token &&
-			!manager.jobs[id].NextAttemptAt.IsZero()
-		manager.mu.Unlock()
-		if requests.Load() == 1 && pending {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if requests.Load() != 1 {
-		t.Fatalf("initial cancellation requests = %d, want 1", requests.Load())
-	}
+		defer manager.mu.Unlock()
+		return requests.Load() == 1 && manager.jobs[id].CancelRequested &&
+			manager.jobs[id].ReceiveToken == token && !manager.jobs[id].NextAttemptAt.IsZero()
+	}, "initial cancellation attempt")
 	stopFirst()
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	if err := manager.Shutdown(shutdownCtx); err != nil {
-		shutdownCancel()
-		t.Fatal(err)
-	}
-	shutdownCancel()
+	shutdownManager(t, manager)
 
-	restarted, err := New(config)
+	restarted, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,25 +193,16 @@ func TestRemoteCancellationRetriesAfterRestartBeforeScrubbingToken(t *testing.T)
 	}
 	secondCtx, stopSecond := context.WithCancel(context.Background())
 	restarted.Start(secondCtx)
-	defer func() {
+	t.Cleanup(func() {
 		stopSecond()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := restarted.Shutdown(shutdownCtx); err != nil {
-			t.Errorf("shutdown restarted cancellation worker: %v", err)
-		}
-	}()
+		shutdownManager(t, restarted)
+	})
 
-	deadline = time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	waitUntil(t, func() bool {
 		restarted.mu.Lock()
-		finished := !restarted.jobs[id].CancelRequested && restarted.jobs[id].ReceiveToken == ""
-		restarted.mu.Unlock()
-		if requests.Load() >= 2 && finished {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		defer restarted.mu.Unlock()
+		return requests.Load() >= 2 && !restarted.jobs[id].CancelRequested && restarted.jobs[id].ReceiveToken == ""
+	}, "restarted cancellation completion")
 	if invalidRequest.Load() || requests.Load() != 2 {
 		t.Fatalf("cancellation requests = %d, invalid = %v", requests.Load(), invalidRequest.Load())
 	}

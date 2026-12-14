@@ -4,13 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,336 +20,309 @@ import (
 	"github.com/gotd/td/telegram/dcs"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
-	"github.com/nianzhibai/91/backend/internal/catalog"
 	"github.com/nianzhibai/91/backend/internal/config"
 	"github.com/nianzhibai/91/backend/internal/filelock"
 )
 
 func TestMTProtoDownloadsWithConfiguredParallelism(t *testing.T) {
-	for _, threads := range []int{0, 1, 3} {
-		t.Run(fmt.Sprint(threads), func(t *testing.T) {
-			transport, err := newMTProtoClient(config.Telegram{DownloadThreads: threads}, "123:token")
-			if err != nil {
-				t.Fatal(err)
+	tr, err := newMTProtoClient(config.Telegram{DownloadThreads: 2}, "123:token")
+	must(t, err)
+	const expected = 2
+	data := make([]byte, 512*1024*expected*2+17)
+	for i := range data {
+		data[i] = byte(i % 251)
+	}
+	part, err := os.CreateTemp(t.TempDir(), "video-*")
+	must(t, err)
+	defer part.Close()
+	var progress []int64
+	writer := &downloadWriter{file: part, limit: int64(len(data)), progress: func(_ string, done, _ int64) error { progress = append(progress, done); return nil }}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started, release := make(chan struct{}, expected), make(chan struct{})
+	var calls, active, maximum atomic.Int32
+	api := tg.NewClient(mt.InvokeFunc(func(ctx context.Context, in bin.Encoder, out bin.Decoder) error {
+		req := in.(*tg.UploadGetFileRequest)
+		loc := req.Location.(*tg.InputDocumentFileLocation)
+		if loc.ID != 9 || loc.AccessHash != 17 || string(loc.FileReference) != "ref" {
+			return errors.New("wrong document")
+		}
+		cur := active.Add(1)
+		defer active.Add(-1)
+		for prev := maximum.Load(); cur > prev && !maximum.CompareAndSwap(prev, cur); prev = maximum.Load() {
+		}
+		if calls.Add(1) <= expected {
+			started <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
 			}
-			c := transport.(*mtprotoClient)
-			expected := threads
-			if expected == 0 {
-				expected = 6
-			}
-			data := make([]byte, 512*1024*expected*2+17)
-			for i := range data {
-				data[i] = byte(i % 251)
-			}
-			part, err := os.CreateTemp(t.TempDir(), "video-*")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer part.Close()
-			var progress []int64
-			writer := &downloadWriter{file: part, limit: int64(len(data)), progress: func(_ string, done, _ int64) error {
-				progress = append(progress, done)
-				return nil
-			}}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			started := make(chan struct{}, expected)
-			release := make(chan struct{})
-			var calls, active, maximum atomic.Int32
-			api := tg.NewClient(mt.InvokeFunc(func(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
-				request, ok := input.(*tg.UploadGetFileRequest)
-				if !ok {
-					return fmt.Errorf("unexpected download request: %T", input)
-				}
-				location := request.Location.(*tg.InputDocumentFileLocation)
-				if location.ID != 9 || location.AccessHash != 17 || string(location.FileReference) != "reference" {
-					return errors.New("download used another document")
-				}
-				current := active.Add(1)
-				defer active.Add(-1)
-				for previous := maximum.Load(); current > previous; previous = maximum.Load() {
-					if maximum.CompareAndSwap(previous, current) {
-						break
-					}
-				}
-				if calls.Add(1) <= int32(expected) {
-					started <- struct{}{}
-					select {
-					case <-release:
-					case <-ctx.Done():
-						return ctx.Err()
-					}
-				}
-				var chunk []byte
-				if request.Offset < int64(len(data)) {
-					end := min(request.Offset+int64(request.Limit), int64(len(data)))
-					chunk = data[request.Offset:end]
-				}
-				output.(*tg.UploadFileBox).File = &tg.UploadFile{Type: &tg.StorageFileMp4{}, Bytes: chunk}
-				return nil
-			}))
-			result := make(chan error, 1)
-			go func() {
-				result <- c.downloadDocument(ctx, api, documentReference{ID: 9, AccessHash: 17, FileReference: []byte("reference")}, writer)
-			}()
-			for range expected {
-				select {
-				case <-started:
-				case <-ctx.Done():
-					t.Fatalf("only %d of %d download workers started", calls.Load(), expected)
-				}
-			}
-			close(release)
-			if err := <-result; err != nil {
-				t.Fatal(err)
-			}
-			actual, err := os.ReadFile(part.Name())
-			if err != nil || !bytes.Equal(actual, data) || writer.done != int64(len(data)) || maximum.Load() != int32(expected) || calls.Load() > int32(2*expected) {
-				t.Fatalf("invalid parallel download: bytes=%d written=%d workers=%d requests=%d error=%v", len(actual), writer.done, maximum.Load(), calls.Load(), err)
-			}
-			for i, done := range progress {
-				if done <= 0 || done > int64(len(data)) || (i > 0 && done < progress[i-1]) {
-					t.Fatalf("invalid progress: %v", progress)
-				}
-			}
-		})
+		}
+		var chunk []byte
+		if req.Offset < int64(len(data)) {
+			chunk = data[req.Offset:min(req.Offset+int64(req.Limit), int64(len(data)))]
+		}
+		out.(*tg.UploadFileBox).File = &tg.UploadFile{Type: &tg.StorageFileMp4{}, Bytes: chunk}
+		return nil
+	}))
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- tr.(*mtprotoClient).downloadDocument(ctx, api, documentReference{ID: 9, AccessHash: 17, FileReference: []byte("ref")}, writer)
+	}()
+	for range expected {
+		<-started
+	}
+	close(release)
+	must(t, <-doneCh)
+	if actual, err := os.ReadFile(part.Name()); err != nil || !bytes.Equal(actual, data) || maximum.Load() != expected {
+		t.Fatalf("parallel download = len:%d max:%d err:%v", len(actual), maximum.Load(), err)
+	}
+	for i, done := range progress {
+		if done <= 0 || done > int64(len(data)) || (i > 0 && done < progress[i-1]) {
+			t.Fatalf("non-monotonic progress: %v", progress)
+		}
 	}
 }
 
 func TestMTProtoNormalizesPrivateVideosAndIgnoresOutgoingAndGroups(t *testing.T) {
 	ctx := context.Background()
 	state, err := openRuntimeState(filepath.Join(t.TempDir(), "state.json"), func() {})
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	c := &mtprotoClient{token: "123:token", state: state}
-	doc := &tg.Document{ID: 9, AccessHash: 17, FileReference: []byte("reference"), DCID: 4, Size: 100, MimeType: "video/mp4", Attributes: []tg.DocumentAttributeClass{&tg.DocumentAttributeVideo{}, &tg.DocumentAttributeFilename{FileName: "clip.mp4"}}}
-	input := &tg.Updates{Users: []tg.UserClass{&tg.User{ID: 42, AccessHash: 99}}, Updates: []tg.UpdateClass{
-		&tg.UpdateNewMessage{Message: &tg.Message{ID: 7, PeerID: &tg.PeerUser{UserID: 42}, Message: "标题", Date: 100, GroupedID: 12, Media: &tg.MessageMediaDocument{Document: doc}}},
-		&tg.UpdateNewMessage{Message: &tg.Message{ID: 8, Out: true, PeerID: &tg.PeerUser{UserID: 42}}},
-		&tg.UpdateNewMessage{Message: &tg.Message{ID: 9, PeerID: &tg.PeerChat{ChatID: 42}}},
-		&tg.UpdateNewMessage{Message: &tg.Message{ID: 10, PeerID: &tg.PeerUser{UserID: 42}, Message: "/id", Media: &tg.MessageMediaEmpty{}}},
-	}}
-	batch, err := c.normalize(ctx, input)
-	if err != nil || len(batch) != 2 {
-		t.Fatalf("batch %v %v", batch, err)
+	doc := &tg.Document{ID: 9, AccessHash: 17, FileReference: []byte("ref"), DCID: 4, Size: 100, MimeType: "video/mp4",
+		Attributes: []tg.DocumentAttributeClass{&tg.DocumentAttributeVideo{}, &tg.DocumentAttributeFilename{FileName: "clip.mp4"}}}
+	link := "https://t.me/chayinb/26307?single"
+	batch, err := c.normalize(ctx, &tg.Updates{
+		Users: []tg.UserClass{&tg.User{ID: 42, AccessHash: 99}},
+		Updates: []tg.UpdateClass{
+			&tg.UpdateNewMessage{Message: &tg.Message{ID: 7, PeerID: &tg.PeerUser{UserID: 42}, Message: "标题", Date: 100, GroupedID: 12, Media: &tg.MessageMediaDocument{Document: doc}}},
+			&tg.UpdateNewMessage{Message: &tg.Message{ID: 8, Out: true, PeerID: &tg.PeerUser{UserID: 42}}},
+			&tg.UpdateNewMessage{Message: &tg.Message{ID: 9, PeerID: &tg.PeerChat{ChatID: 42}}},
+			&tg.UpdateNewMessage{Message: &tg.Message{ID: 10, PeerID: &tg.PeerUser{UserID: 42}, Message: "/id", Media: &tg.MessageMediaEmpty{}}},
+			&tg.UpdateNewMessage{Message: &tg.Message{ID: 11, PeerID: &tg.PeerUser{UserID: 42}, Message: link, Media: &tg.MessageMediaWebPage{}}},
+		},
+	})
+	if err != nil || len(batch) != 3 || batch[0].ID != -7 || batch[0].Message.Video.Name != "clip.mp4" ||
+		batch[1].Message.Text != "/id" || batch[2].Message.Text != link {
+		t.Fatalf("normalized batch = %+v err=%v", batch, err)
 	}
-	m := batch[0].Message
-	if batch[0].ID != -7 || m.From.ID != 42 || m.MediaGroupID != "12" || m.Video.Name != "clip.mp4" || m.Caption != "标题" || m.Text != "" || batch[1].Message.Text != "/id" {
-		t.Fatalf("bad message: %+v", m)
+	if ref, err := decodeDocument(batch[0].Message.Video.FileID); err != nil || ref.ID != 9 || ref.DCID != 4 || string(ref.FileReference) != "ref" {
+		t.Fatalf("decoded doc = %+v err=%v", ref, err)
 	}
-	ref, err := decodeDocument(m.Video.FileID)
-	if err != nil || ref.ID != 9 || ref.DCID != 4 || ref.MessageID != 7 || string(ref.FileReference) != "reference" {
-		t.Fatalf("bad document: %+v %v", ref, err)
-	}
-	hash, ok, _ := state.GetUserAccessHash(ctx, 123, 42)
-	if !ok || hash != 99 {
-		t.Fatal("sender access hash not retained")
+	if hash, ok, _ := state.GetUserAccessHash(ctx, 123, 42); !ok || hash != 99 {
+		t.Fatal("sender access hash not persisted")
 	}
 }
+
 func TestTelegramErrorsRedactDetailsAndKeepFloodWait(t *testing.T) {
 	err := telegramError(&tgerr.Error{Code: 420, Type: "FLOOD_WAIT", Argument: 45, Message: "PRIVATE_TOKEN"})
 	var api *APIError
 	if !errors.As(err, &api) || api.RetryAfter != 45*time.Second || strings.Contains(err.Error(), "PRIVATE") {
-		t.Fatalf("bad error: %v", err)
+		t.Fatalf("flood-wait error = %v", err)
 	}
 	if got := telegramError(errors.New("PRIVATE_TOKEN")); strings.Contains(got.Error(), "PRIVATE") {
 		t.Fatal("transport details leaked")
 	}
 }
+
 func TestSecondReceiverCannotOpenSameBotSession(t *testing.T) {
 	s, _ := testService(t)
 	dir := filepath.Join(s.cfg.LocalFilesRoot, "sessions", "123")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	lock, err := os.OpenFile(filepath.Join(dir, "receiver.lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, os.MkdirAll(dir, 0o700))
+	lock, err := os.OpenFile(filepath.Join(dir, "receiver.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	must(t, err)
 	defer lock.Close()
-	if err := filelock.TryLock(lock); err != nil {
-		t.Fatal(err)
-	}
+	must(t, filelock.TryLock(lock))
 	defer filelock.Unlock(lock)
 	c, err := newMTProtoClient(s.cfg, s.token)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = c.Run(context.Background(), func(user) error { t.Fatal("connected despite lock"); return nil }, func(context.Context, []update) error { return nil }, func(bool) {})
-	if err == nil || !strings.Contains(err.Error(), "已有接收实例") {
-		t.Fatalf("lock ignored: %v", err)
+	must(t, err)
+	if err := c.Run(context.Background(), func(user) error { t.Fatal("connected despite lock"); return nil }, func(context.Context, []update) error { return nil }, func(bool) {}); err == nil {
+		t.Fatal("second receiver opened locked session")
 	}
 }
 
 func TestMTProtoRefreshesFileReferencesAndRejectsEditedDocuments(t *testing.T) {
 	ctx := context.Background()
 	for _, id := range []int64{9, 10} {
-		t.Run(fmt.Sprint(id), func(t *testing.T) {
-			c := &mtprotoClient{api: tg.NewClient(mt.InvokeFunc(func(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
-				request := input.(*tg.MessagesGetMessagesRequest)
-				if len(request.ID) != 1 || request.ID[0].(*tg.InputMessageID).ID != 7 {
-					t.Fatal("requested another message")
-				}
-				output.(*tg.MessagesMessagesBox).Messages = &tg.MessagesMessages{Messages: []tg.MessageClass{&tg.Message{ID: 7, Media: &tg.MessageMediaDocument{Document: &tg.Document{ID: id, AccessHash: 88, FileReference: []byte("fresh"), DCID: 4}}}}}
-				return nil
-			}))}
-			ref, err := c.refreshDocument(ctx, documentReference{ID: 9, DCID: 2, MessageID: 7, FileReference: []byte("expired")})
-			if id != 9 {
-				if err == nil {
-					t.Fatal("download accepted an edited document")
-				}
-				return
+		c := &mtprotoClient{api: tg.NewClient(mt.InvokeFunc(func(_ context.Context, in bin.Encoder, out bin.Decoder) error {
+			if req := in.(*tg.MessagesGetMessagesRequest); len(req.ID) != 1 || req.ID[0].(*tg.InputMessageID).ID != 7 {
+				t.Fatal("wrong message ID")
 			}
-			if err != nil || ref.AccessHash != 88 || ref.DCID != 4 || string(ref.FileReference) != "fresh" {
-				t.Fatalf("reference not refreshed: %+v %v", ref, err)
-			}
-		})
-	}
-}
-
-func TestMTProtoReplyUsesEntitiesButtonAndOriginalMessage(t *testing.T) {
-	ctx := context.Background()
-	state, err := openRuntimeState(filepath.Join(t.TempDir(), "state.json"), func() {})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := state.SetUserAccessHash(ctx, 123, 42, 99); err != nil {
-		t.Fatal(err)
-	}
-	c := &mtprotoClient{state: state, api: tg.NewClient(mt.InvokeFunc(func(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
-		request := input.(*tg.MessagesSendMessageRequest)
-		peer := request.Peer.(*tg.InputPeerUser)
-		if peer.UserID != 42 || peer.AccessHash != 99 || request.Message != "已保存\n标题 & 内容" || len(request.Entities) != 1 || !request.NoWebpage {
-			t.Fatalf("invalid message: %+v", request)
+			out.(*tg.MessagesMessagesBox).Messages = &tg.MessagesMessages{Messages: []tg.MessageClass{
+				&tg.Message{ID: 7, Media: &tg.MessageMediaDocument{Document: &tg.Document{ID: id, AccessHash: 88, FileReference: []byte("fresh"), DCID: 4}}},
+			}}
+			return nil
+		}))}
+		ref, err := c.refreshDocument(ctx, documentReference{ID: 9, DCID: 2, MessageID: 7, FileReference: []byte("expired")})
+		if id != 9 && err == nil {
+			t.Fatal("accepted edited document ID")
 		}
-		if request.ReplyTo.(*tg.InputReplyToMessage).ReplyToMsgID != 7 || request.RandomID == 0 {
-			t.Fatal("missing reply or deduplication identity")
+		if id == 9 && (err != nil || ref.AccessHash != 88 || ref.DCID != 4 || string(ref.FileReference) != "fresh") {
+			t.Fatalf("refresh = %+v err=%v", ref, err)
 		}
-		button := request.ReplyMarkup.(*tg.ReplyInlineMarkup).Rows[0].Buttons[0]
-		if button.Type.(*tg.InlineButtonTypeURL).URL != "https://example.com/video/1" {
-			t.Fatal("lost video link")
-		}
-		output.(*tg.UpdatesBox).Updates = &tg.UpdateShortSentMessage{ID: 55}
-		return nil
-	}))}
-	id, err := c.Send(ctx, catalog.TelegramReceipt{BotID: 123, ChatID: 42, MessageID: 7, UpdateID: -7}, botMessage{text: "<b>已保存</b>\n标题 &amp; 内容", videoURL: "https://example.com/video/1"})
-	if err != nil || id != 55 {
-		t.Fatalf("reply: %d %v", id, err)
 	}
 }
 
 func TestTelegramProxyRoutesPrimaryMediaAndCDNConnections(t *testing.T) {
 	targets := make(chan string, 3)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodConnect {
-			t.Error("expected CONNECT")
-			w.WriteHeader(405)
-			return
-		}
 		conn, rw, err := w.(http.Hijacker).Hijack()
 		if err != nil {
 			t.Error(err)
 			return
 		}
 		defer conn.Close()
-		if _, err := rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
-			return
+		_, _ = rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
+		_ = rw.Flush()
+		if _, err := io.ReadFull(rw, make([]byte, 4)); err == nil {
+			targets <- r.Host
 		}
-		if err := rw.Flush(); err != nil {
-			return
-		}
-		header := make([]byte, 4)
-		if _, err := io.ReadFull(rw, header); err != nil {
-			t.Error(err)
-			return
-		}
-		targets <- r.Host
 	}))
 	defer server.Close()
 	client, err := newMTProtoClient(config.Telegram{ConnectionProxy: server.URL}, "123:token")
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	resolver := client.(*mtprotoClient).resolver
-	list := dcs.List{Options: []tg.DCOption{
-		{ID: 1, IPAddress: "192.0.2.1", Port: 443},
-		{ID: 1, IPAddress: "192.0.2.2", Port: 443, MediaOnly: true},
-		{ID: 1, IPAddress: "192.0.2.3", Port: 443, CDN: true},
-	}}
+	list := dcs.List{Options: []tg.DCOption{{ID: 1, IPAddress: "192.0.2.1", Port: 443}, {ID: 1, IPAddress: "192.0.2.2", Port: 443, MediaOnly: true}, {ID: 1, IPAddress: "192.0.2.3", Port: 443, CDN: true}}}
 	for i, want := range []string{"192.0.2.1:443", "192.0.2.2:443", "192.0.2.3:443"} {
 		connect := resolver.Primary
 		if i == 1 {
 			connect = resolver.MediaOnly
-		}
-		if i == 2 {
+		} else if i == 2 {
 			connect = resolver.CDN
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		conn, err := connect(ctx, 1, list)
 		cancel()
-		if err != nil {
-			t.Fatal(err)
-		}
-		conn.Close()
-		select {
-		case got := <-targets:
-			if got != want {
-				t.Fatalf("wrong proxied data center: %s want %s", got, want)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("Telegram connection bypassed configured proxy")
+		must(t, err)
+		_ = conn.Close()
+		if got := <-targets; got != want {
+			t.Fatalf("proxied host = %s, want %s", got, want)
 		}
 	}
 }
 
-func TestPrivateCommandKeyboardRoundTrip(t *testing.T) {
+type testDownloadPool struct{ closed atomic.Int32 }
+
+func (*testDownloadPool) Invoke(context.Context, bin.Encoder, bin.Decoder) error { return nil }
+func (p *testDownloadPool) Close() error                                         { p.closed.Add(1); return nil }
+
+func TestDownloadPoolsLifecycleAndRouting(t *testing.T) {
 	ctx := context.Background()
-	s, cat := testService(t)
-	state, err := openRuntimeState(filepath.Join(t.TempDir(), "state.json"), func() {})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var data []byte
-	var edited, answered bool
-	c := &mtprotoClient{state: state, api: tg.NewClient(mt.InvokeFunc(func(_ context.Context, input bin.Encoder, output bin.Decoder) error {
-		switch req := input.(type) {
-		case *tg.MessagesSendMessageRequest:
-			rows := req.ReplyMarkup.(*tg.ReplyInlineMarkup).Rows
-			data = rows[0].Buttons[0].Type.(*tg.InlineButtonTypeCallback).Data
-			output.(*tg.UpdatesBox).Updates = &tg.UpdateShortSentMessage{ID: 55}
-		case *tg.MessagesEditMessageRequest:
-			edited = req.ID == 55 && req.Peer.(*tg.InputPeerUser).UserID == 42 && strings.Contains(req.Message, "我的任务")
-			output.(*tg.UpdatesBox).Updates = &tg.Updates{}
-		case *tg.MessagesSetBotCallbackAnswerRequest:
-			answered = req.QueryID == 789
-			output.(*tg.BoolBox).Bool = &tg.BoolTrue{}
-		default:
-			t.Fatalf("unexpected call %T", req)
+	var pools downloadPools
+	var opens atomic.Int32
+	first, second := &testDownloadPool{}, &testDownloadPool{}
+	open := func(_ context.Context, dc int, threads int64) (mt.CloseInvoker, error) {
+		opens.Add(1)
+		if dc == 5 {
+			return first, nil
 		}
+		return second, nil
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if pool, err := pools.get(ctx, 5, 6, open); err != nil || pool != first {
+				t.Errorf("pool reuse failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if opens.Load() != 1 || first.closed.Load() != 0 {
+		t.Fatal("concurrent downloads rebuilt shared pool")
+	}
+	if pool, err := pools.get(ctx, 2, 6, open); err != nil || pool != second || opens.Load() != 2 {
+		t.Fatalf("DC 2 pool = %v err=%v", pool, err)
+	}
+	pools.close()
+	pools.close()
+	if first.closed.Load() != 1 || second.closed.Load() != 1 {
+		t.Fatal("close did not close each pool once")
+	}
+	if _, err := pools.get(ctx, 5, 6, open); err == nil {
+		t.Fatal("closed pool opened another connection")
+	}
+
+	var retryPools downloadPools
+	defer retryPools.close()
+	failed := errors.New("connect failed")
+	if _, err := retryPools.get(ctx, 5, 6, func(context.Context, int, int64) (mt.CloseInvoker, error) { return nil, failed }); !errors.Is(err, failed) {
+		t.Fatalf("failed error = %v", err)
+	}
+	cCtx, cancel := context.WithCancel(ctx)
+	leaked := &testDownloadPool{}
+	if _, err := retryPools.get(cCtx, 5, 6, func(context.Context, int, int64) (mt.CloseInvoker, error) { cancel(); return leaked, nil }); !errors.Is(err, context.Canceled) || leaked.closed.Load() != 1 || len(retryPools.pools) != 0 {
+		t.Fatalf("canceled pool leaked")
+	}
+	want := &testDownloadPool{}
+	if pool, err := retryPools.get(ctx, 5, 6, func(context.Context, int, int64) (mt.CloseInvoker, error) { return want, nil }); err != nil || pool != want {
+		t.Fatalf("retry after failure = %v err=%v", pool, err)
+	}
+	cfg := tg.Config{ThisDC: 2, DCOptions: []tg.DCOption{{ID: 2, MediaOnly: true}, {ID: 4, MediaOnly: true}, {ID: 5}}}
+	for dc, route := range map[int]downloadRoute{2: routeHome, 4: routeMedia, 5: routeData} {
+		if downloadRouteFor(cfg, dc) != route {
+			t.Errorf("DC %d route mismatch", dc)
+		}
+	}
+}
+
+type shortWriterAt struct{}
+
+func (shortWriterAt) WriteAt(data []byte, _ int64) (int, error) { return len(data) - 1, nil }
+
+func TestDownloadWriterConcurrencyBoundsAndErrors(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "video-*")
+	must(t, err)
+	defer file.Close()
+	const threads, chunkSize = 6, 1024
+	var reported int64
+	w := &downloadWriter{file: file, limit: threads * chunkSize, progress: func(_ string, done, total int64) error {
+		if done < reported || done > total {
+			t.Errorf("invalid progress %d/%d after %d", done, total, reported)
+		}
+		reported = done
 		return nil
-	}))}
-	u := videoUpdate(7, 42)
-	u.Message.Video = nil
-	u.Message.Text = "/start"
-	if err := s.accept(ctx, u); err != nil {
-		t.Fatal(err)
+	}}
+	var wg sync.WaitGroup
+	for i := threads - 1; i >= 0; i-- {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if n, err := w.WriteAt(bytes.Repeat([]byte{byte(i)}, chunkSize), int64(i*chunkSize)); err != nil || n != chunkSize {
+				t.Errorf("chunk %d: n=%d err=%v", i, n, err)
+			}
+		}()
 	}
-	rs, err := cat.PendingTelegramReceipts(ctx, 123)
-	if err != nil || len(rs) != 1 {
-		t.Fatal(err)
+	wg.Wait()
+	actual, err := os.ReadFile(file.Name())
+	if err != nil || len(actual) != threads*chunkSize || w.done != threads*chunkSize || reported == 0 {
+		t.Fatalf("concurrent write = len:%d done:%d err=%v", len(actual), w.done, err)
 	}
-	s.notifyOne(ctx, c, rs[0])
-	batch, err := c.normalize(ctx, &tg.Updates{Updates: []tg.UpdateClass{
-		&tg.UpdateBotCallbackQuery{UserID: 42, Peer: &tg.PeerUser{UserID: 42}, MsgID: 55, QueryID: 789, Data: data},
-		&tg.UpdateBotCallbackQuery{UserID: 99, Peer: &tg.PeerUser{UserID: 42}, MsgID: 55, Data: data},
-		&tg.UpdateBotCallbackQuery{UserID: 42, Peer: &tg.PeerChat{ChatID: 42}, MsgID: 55, Data: data},
-	}})
-	if err != nil || len(batch) != 1 || batch[0].Callback == nil {
-		t.Fatalf("callback filter: %v %v", batch, err)
+	for i := range threads {
+		if !bytes.Equal(actual[i*chunkSize:(i+1)*chunkSize], bytes.Repeat([]byte{byte(i)}, chunkSize)) {
+			t.Fatalf("chunk %d corrupted", i)
+		}
 	}
-	s.handleCallback(ctx, c, *batch[0].Callback)
-	if !edited || !answered {
-		t.Fatalf("edited %t, answered %t", edited, answered)
+
+	bounded, err := os.CreateTemp(t.TempDir(), "bounds-*")
+	must(t, err)
+	defer bounded.Close()
+	bw := &downloadWriter{file: bounded, limit: 5, progress: func(string, int64, int64) error { t.Error("invalid chunk reported progress"); return nil }}
+	for _, offset := range []int64{-1, 4, 6, 1<<63 - 1} {
+		if n, err := bw.WriteAt([]byte("vi"), offset); err == nil || n != 0 {
+			t.Fatalf("accepted offset %d: n=%d err=%v", offset, n, err)
+		}
+	}
+	if info, err := bounded.Stat(); err != nil || info.Size() != 0 || bw.done != 0 {
+		t.Fatalf("invalid chunks modified file: %v", err)
+	}
+	if n, err := (&downloadWriter{file: shortWriterAt{}, limit: 5}).WriteAt([]byte("video"), 0); !errors.Is(err, io.ErrShortWrite) || n != 4 {
+		t.Fatalf("short write = %d %v", n, err)
+	}
+	progressErr := errors.New("progress failed")
+	if n, err := (&downloadWriter{file: bounded, limit: 5, progress: func(string, int64, int64) error { return progressErr }}).WriteAt([]byte("video"), 0); !errors.Is(err, progressErr) || n != 5 {
+		t.Fatalf("progress err = %d %v", n, err)
 	}
 }

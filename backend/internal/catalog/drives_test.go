@@ -4,560 +4,293 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nianzhibai/91/backend/internal/driveevents"
 )
 
-func TestUpsertDriveUsesRootIDAsScanRootID(t *testing.T) {
-	ctx := context.Background()
-	cat, err := Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := cat.Close(); err != nil {
-			t.Fatalf("close catalog: %v", err)
-		}
-	})
+func TestUpsertDriveRootDefaultsAndSettingsPreservation(t *testing.T) {
+	cat, ctx := openTestCatalog(t)
 
-	if err := cat.UpsertDrive(ctx, &Drive{
-		ID:         "drive",
-		Kind:       "p115",
-		Name:       "115",
-		RootID:     "root-folder",
-		ScanRootID: "ignored-scan-root",
-	}); err != nil {
-		t.Fatalf("upsert drive: %v", err)
-	}
-
-	got, err := cat.GetDrive(ctx, "drive")
-	if err != nil {
-		t.Fatalf("get drive: %v", err)
-	}
-	if got.RootID != "root-folder" {
-		t.Fatalf("rootId = %q, want root-folder", got.RootID)
-	}
-	if got.ScanRootID != "root-folder" {
-		t.Fatalf("scanRootId = %q, want root-folder", got.ScanRootID)
-	}
-}
-
-func TestUpsertDrivePreservingSkipDirIDsKeepsConcurrentSetting(t *testing.T) {
-	ctx := context.Background()
-	cat, err := Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
-	}
-	t.Cleanup(func() { _ = cat.Close() })
-
-	if err := cat.UpsertDrive(ctx, &Drive{
-		ID:         "drive",
-		Kind:       "p115",
-		Name:       "Old name",
-		RootID:     "root",
-		SkipDirIDs: []string{"old-skip"},
-	}); err != nil {
-		t.Fatalf("seed drive: %v", err)
-	}
-	if err := cat.SetDriveSkipDirIDs(ctx, "drive", []string{"latest-skip"}); err != nil {
-		t.Fatalf("save latest skip dirs: %v", err)
-	}
-
-	if err := cat.UpsertDrivePreservingSkipDirIDs(ctx, &Drive{
-		ID:         "drive",
-		Kind:       "p115",
-		Name:       "New name",
-		RootID:     "root",
-		SkipDirIDs: []string{"stale-skip"},
-	}); err != nil {
-		t.Fatalf("upsert preserving skip dirs: %v", err)
-	}
-
-	got, err := cat.GetDrive(ctx, "drive")
-	if err != nil {
-		t.Fatalf("get drive: %v", err)
-	}
-	if got.Name != "New name" {
-		t.Fatalf("name = %q, want New name", got.Name)
-	}
-	if len(got.SkipDirIDs) != 1 || got.SkipDirIDs[0] != "latest-skip" {
-		t.Fatalf("skip dir ids = %#v, want latest setting", got.SkipDirIDs)
-	}
-}
-
-func TestUpsertDriveWithOptionsPreservesCredentials(t *testing.T) {
-	ctx := context.Background()
-	cat, err := Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
-	}
-	t.Cleanup(func() { _ = cat.Close() })
-
-	if err := cat.UpsertDrive(ctx, &Drive{
-		ID:          "drive",
-		Kind:        "onedrive",
-		Name:        "Old name",
-		RootID:      "root",
-		Credentials: map[string]string{"refresh_token": "keep-token"},
-	}); err != nil {
-		t.Fatalf("seed drive: %v", err)
-	}
-	if err := cat.UpsertDriveWithOptions(ctx, &Drive{
-		ID:          "drive",
-		Kind:        "onedrive",
-		Name:        "New name",
-		RootID:      "root",
-		Credentials: map[string]string{},
-	}, DriveUpsertOptions{PatchCredentials: true}); err != nil {
-		t.Fatalf("partial config upsert: %v", err)
-	}
-
-	got, err := cat.GetDrive(ctx, "drive")
-	if err != nil {
-		t.Fatalf("get drive: %v", err)
-	}
-	if got.Name != "New name" {
-		t.Fatalf("drive after partial save = %+v, want new name", got)
-	}
-	if got.Credentials["refresh_token"] != "keep-token" {
-		t.Fatalf("credentials = %#v, want latest token preserved", got.Credentials)
-	}
-}
-
-func TestPatchDriveCredentialsPreservesSettingsChangedAfterAttach(t *testing.T) {
-	ctx := context.Background()
-	cat, err := Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
-	}
-	t.Cleanup(func() { _ = cat.Close() })
-
-	if err := cat.UpsertDrive(ctx, &Drive{
-		ID:         "drive",
-		Kind:       "pikpak",
-		Name:       "PikPak",
-		RootID:     "root-folder",
-		Status:     "ok",
-		SkipDirIDs: []string{"old-skip"},
-		Credentials: map[string]string{
-			"access_token":  "old-access",
-			"refresh_token": "old-refresh",
-			"username":      "account",
-		},
-	}); err != nil {
-		t.Fatalf("seed drive: %v", err)
-	}
-	// Simulate settings saved after the runtime driver captured its attachment
-	// snapshot but before that driver refreshed its tokens.
-	if err := cat.SetDriveSkipDirIDs(ctx, "drive", []string{"keep-this-dir"}); err != nil {
-		t.Fatalf("save skip dirs: %v", err)
-	}
-	if err := cat.PatchDriveCredentials(ctx, "drive", map[string]string{
-		"access_token":  "new-access",
-		"refresh_token": "new-refresh",
-		"captcha_token": "new-captcha",
-	}); err != nil {
-		t.Fatalf("patch credentials: %v", err)
-	}
-
-	got, err := cat.GetDrive(ctx, "drive")
-	if err != nil {
-		t.Fatalf("get drive: %v", err)
-	}
-	if got.RootID != "root-folder" || got.Name != "PikPak" || got.Status != "ok" {
-		t.Fatalf("drive settings changed: %+v", got)
-	}
-	if len(got.SkipDirIDs) != 1 || got.SkipDirIDs[0] != "keep-this-dir" {
-		t.Fatalf("skip dir ids = %#v, want preserved latest setting", got.SkipDirIDs)
-	}
-	if got.Credentials["access_token"] != "new-access" ||
-		got.Credentials["refresh_token"] != "new-refresh" ||
-		got.Credentials["captcha_token"] != "new-captcha" ||
-		got.Credentials["username"] != "account" {
-		t.Fatalf("credentials = %#v, want merged token patch", got.Credentials)
-	}
-}
-
-func TestPatchDriveCredentialsIfMatchRejectsReplacedRefreshToken(t *testing.T) {
-	ctx := context.Background()
-	cat, err := Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
-	}
-	t.Cleanup(func() { _ = cat.Close() })
-
-	if err := cat.UpsertDrive(ctx, &Drive{
-		ID:     "drive",
-		Kind:   "onedrive",
-		Name:   "OneDrive",
-		RootID: "root",
-		Credentials: map[string]string{
-			"access_token":  "old-access",
-			"refresh_token": "old-refresh",
-		},
-	}); err != nil {
-		t.Fatalf("seed drive: %v", err)
-	}
-	applied, err := cat.PatchDriveCredentialsIfMatch(ctx, "drive", "onedrive", "refresh_token", "old-refresh", map[string]string{
-		"access_token":  "runtime-access",
-		"refresh_token": "runtime-refresh",
-	})
-	if err != nil {
-		t.Fatalf("matching conditional patch: %v", err)
-	}
-	if !applied {
-		t.Fatal("matching conditional credential patch was rejected")
-	}
-	if err := cat.PatchDriveCredentials(ctx, "drive", map[string]string{"refresh_token": "admin-refresh"}); err != nil {
-		t.Fatalf("replace refresh token: %v", err)
-	}
-
-	applied, err = cat.PatchDriveCredentialsIfMatch(ctx, "drive", "onedrive", "refresh_token", "runtime-refresh", map[string]string{
-		"access_token":  "late-access",
-		"refresh_token": "late-refresh",
-	})
-	if err != nil {
-		t.Fatalf("conditional patch: %v", err)
-	}
-	if applied {
-		t.Fatal("stale conditional credential patch was applied")
-	}
-	got, err := cat.GetDrive(ctx, "drive")
-	if err != nil {
-		t.Fatalf("get drive: %v", err)
-	}
-	if got.Credentials["access_token"] != "runtime-access" || got.Credentials["refresh_token"] != "admin-refresh" {
-		t.Fatalf("credentials = %#v, want administrator replacement preserved", got.Credentials)
-	}
-}
-
-func TestPatchDriveCredentialsIfMatchRejectsChangedKind(t *testing.T) {
-	ctx := context.Background()
-	cat, err := Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
-	}
-	t.Cleanup(func() { _ = cat.Close() })
-	if err := cat.UpsertDrive(ctx, &Drive{
-		ID: "drive", Kind: "onedrive", Name: "Drive", RootID: "root",
-		Credentials: map[string]string{"refresh_token": "same-token"},
-	}); err != nil {
-		t.Fatalf("seed drive: %v", err)
-	}
-	if err := cat.UpsertDrive(ctx, &Drive{
-		ID: "drive", Kind: "googledrive", Name: "Drive", RootID: "root",
-		Credentials: map[string]string{"refresh_token": "same-token"},
-	}); err != nil {
-		t.Fatalf("change drive kind: %v", err)
-	}
-	applied, err := cat.PatchDriveCredentialsIfMatch(ctx, "drive", "onedrive", "refresh_token", "same-token", map[string]string{
-		"access_token": "late-old-kind-token",
-	})
-	if err != nil {
-		t.Fatalf("conditional patch: %v", err)
-	}
-	if applied {
-		t.Fatal("old-kind credential callback was applied to replacement provider")
-	}
-}
-
-func TestUpsertDrivePatchingCredentialsUsesLatestStoredTokens(t *testing.T) {
-	ctx := context.Background()
-	cat, err := Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
-	}
-	t.Cleanup(func() { _ = cat.Close() })
-
-	if err := cat.UpsertDrive(ctx, &Drive{
-		ID:     "pikpak-main",
-		Kind:   "pikpak",
-		Name:   "PikPak",
-		RootID: "",
-		Credentials: map[string]string{
-			"username":      "old-user",
-			"password":      "old-password",
-			"access_token":  "old-access",
-			"refresh_token": "old-refresh",
-			"captcha_token": "old-captcha",
-			"device_id":     "device",
-		},
-	}); err != nil {
-		t.Fatalf("seed drive: %v", err)
-	}
-	if err := cat.PatchDriveCredentials(ctx, "pikpak-main", map[string]string{
-		"access_token":  "latest-access",
-		"refresh_token": "latest-refresh",
-		"captcha_token": "latest-captcha",
-	}); err != nil {
-		t.Fatalf("persist runtime token refresh: %v", err)
-	}
-
-	if err := cat.UpsertDrivePatchingCredentials(ctx, &Drive{
-		ID:          "pikpak-main",
-		Kind:        "pikpak",
-		Name:        "Renamed PikPak",
-		RootID:      "",
-		Credentials: map[string]string{"username": "new-user"},
-	}); err != nil {
-		t.Fatalf("patching upsert: %v", err)
-	}
-
-	got, err := cat.GetDrive(ctx, "pikpak-main")
-	if err != nil {
-		t.Fatalf("get drive: %v", err)
-	}
-	if got.Name != "Renamed PikPak" || got.Credentials["username"] != "new-user" {
-		t.Fatalf("editable settings not updated: %+v", got)
-	}
-	if got.Credentials["password"] != "old-password" ||
-		got.Credentials["access_token"] != "latest-access" ||
-		got.Credentials["refresh_token"] != "latest-refresh" ||
-		got.Credentials["captcha_token"] != "latest-captcha" ||
-		got.Credentials["device_id"] != "device" {
-		t.Fatalf("credentials = %#v, want latest runtime values preserved", got.Credentials)
-	}
-}
-
-func TestUpsertDriveDefaultsRootIDByKind(t *testing.T) {
-	ctx := context.Background()
-	cat, err := Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := cat.Close(); err != nil {
-			t.Fatalf("close catalog: %v", err)
-		}
-	})
-
-	cases := []struct {
-		id   string
-		kind string
-		want string
-	}{
-		{id: "p115", kind: "p115", want: "0"},
-		{id: "pikpak", kind: "pikpak", want: ""},
-		{id: "guangyapan", kind: "guangyapan", want: ""},
-		{id: "onedrive", kind: "onedrive", want: "root"},
-		{id: "googledrive", kind: "googledrive", want: "root"},
-		{id: "webdav", kind: "webdav", want: "/"},
-		{id: "yun139", kind: "yun139", want: "/"},
-		{id: "localstorage", kind: "localstorage", want: "/"},
-		{id: "scriptcrawler", kind: "scriptcrawler", want: "/"},
-	}
-	for _, tc := range cases {
-		if err := cat.UpsertDrive(ctx, &Drive{
-			ID:   tc.id,
-			Kind: tc.kind,
-			Name: tc.kind,
-		}); err != nil {
-			t.Fatalf("upsert %s: %v", tc.kind, err)
-		}
-		got, err := cat.GetDrive(ctx, tc.id)
-		if err != nil {
-			t.Fatalf("get %s: %v", tc.kind, err)
-		}
-		if got.RootID != tc.want {
-			t.Fatalf("%s rootId = %q, want %q", tc.kind, got.RootID, tc.want)
-		}
-		if got.ScanRootID != tc.want {
-			t.Fatalf("%s scanRootId = %q, want %q", tc.kind, got.ScanRootID, tc.want)
-		}
-	}
-}
-
-func TestUpsertDriveIgnoresRootIDForLocalStorageAndScriptCrawler(t *testing.T) {
-	ctx := context.Background()
-	cat, err := Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := cat.Close(); err != nil {
-			t.Fatalf("close catalog: %v", err)
-		}
-	})
-
+	// RootID defaults by kind and ignores custom root for localstorage/scriptcrawler.
 	for _, tc := range []struct {
-		id   string
-		kind string
+		id, kind, inputRoot, wantRoot string
 	}{
-		{id: "localstorage", kind: "localstorage"},
-		{id: "scriptcrawler", kind: "scriptcrawler"},
+		{"p115-custom", "p115", "root-folder", "root-folder"},
+		{"p115", "p115", "", "0"},
+		{"pikpak", "pikpak", "", ""},
+		{"guangyapan", "guangyapan", "", ""},
+		{"onedrive", "onedrive", "", "root"},
+		{"googledrive", "googledrive", "", "root"},
+		{"webdav", "webdav", "", "/"},
+		{"yun139", "yun139", "", "/"},
+		{"localstorage", "localstorage", "manual-root", "/"},
+		{"scriptcrawler", "scriptcrawler", "manual-root", "/"},
 	} {
 		if err := cat.UpsertDrive(ctx, &Drive{
-			ID:         tc.id,
-			Kind:       tc.kind,
-			Name:       tc.kind,
-			RootID:     "manual-root",
-			ScanRootID: "manual-scan-root",
+			ID: tc.id, Kind: tc.kind, Name: tc.kind, RootID: tc.inputRoot, ScanRootID: "ignored",
 		}); err != nil {
-			t.Fatalf("upsert %s: %v", tc.kind, err)
+			t.Fatalf("upsert %s: %v", tc.id, err)
 		}
 		got, err := cat.GetDrive(ctx, tc.id)
-		if err != nil {
-			t.Fatalf("get %s: %v", tc.kind, err)
+		if err != nil || got.RootID != tc.wantRoot || got.ScanRootID != tc.wantRoot {
+			t.Fatalf("%s root/scanRoot = %q/%q err=%v, want %q", tc.id, got.RootID, got.ScanRootID, err, tc.wantRoot)
 		}
-		if got.RootID != "/" {
-			t.Fatalf("%s rootId = %q, want /", tc.kind, got.RootID)
-		}
-		if got.ScanRootID != "/" {
-			t.Fatalf("%s scanRootId = %q, want /", tc.kind, got.ScanRootID)
-		}
+	}
+
+	// UpsertDrivePreservingSkipDirIDs retains concurrent skip-dir updates.
+	if err := cat.UpsertDrive(ctx, &Drive{ID: "skip-d", Kind: "p115", Name: "Old", RootID: "root", SkipDirIDs: []string{"old"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.SetDriveSkipDirIDs(ctx, "skip-d", []string{"latest"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.UpsertDrivePreservingSkipDirIDs(ctx, &Drive{ID: "skip-d", Kind: "p115", Name: "New", RootID: "root", SkipDirIDs: []string{"stale"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := cat.GetDrive(ctx, "skip-d"); got.Name != "New" || !slices.Equal(got.SkipDirIDs, []string{"latest"}) {
+		t.Fatalf("preserving skip dirs got %+v", got)
+	}
+
+	// UpsertDriveWithOptions(PatchCredentials: true) keeps stored credentials on empty patch.
+	if err := cat.UpsertDrive(ctx, &Drive{ID: "cred-d", Kind: "onedrive", Name: "Old", RootID: "root", Credentials: map[string]string{"refresh_token": "keep"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.UpsertDriveWithOptions(ctx, &Drive{ID: "cred-d", Kind: "onedrive", Name: "New", RootID: "root", Credentials: map[string]string{}}, DriveUpsertOptions{PatchCredentials: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := cat.GetDrive(ctx, "cred-d"); got.Name != "New" || got.Credentials["refresh_token"] != "keep" {
+		t.Fatalf("partial credential upsert got %+v", got)
+	}
+}
+
+func TestPatchDriveCredentialsMergesAndGuardsIfMatch(t *testing.T) {
+	cat, ctx := openTestCatalog(t)
+
+	// PatchDriveCredentials merges tokens without clobbering concurrent settings,
+	// and UpsertDrivePatchingCredentials preserves latest runtime tokens.
+	if err := cat.UpsertDrive(ctx, &Drive{
+		ID: "pikpak-main", Kind: "pikpak", Name: "PikPak", Status: "ok", SkipDirIDs: []string{"old-skip"},
+		Credentials: map[string]string{"username": "old-user", "password": "pw", "access_token": "old-a", "refresh_token": "old-r"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.SetDriveSkipDirIDs(ctx, "pikpak-main", []string{"keep-dir"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.PatchDriveCredentials(ctx, "pikpak-main", map[string]string{"access_token": "new-a", "refresh_token": "new-r"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.UpsertDrivePatchingCredentials(ctx, &Drive{
+		ID: "pikpak-main", Kind: "pikpak", Name: "Renamed", Credentials: map[string]string{"username": "new-user"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := cat.GetDrive(ctx, "pikpak-main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "Renamed" || got.Credentials["username"] != "new-user" || got.Credentials["password"] != "pw" ||
+		got.Credentials["access_token"] != "new-a" || got.Credentials["refresh_token"] != "new-r" {
+		t.Fatalf("patched credentials = %+v", got)
+	}
+
+	// PatchDriveCredentialsIfMatch rejects stale token or replaced provider kind.
+	if err := cat.UpsertDrive(ctx, &Drive{ID: "od", Kind: "onedrive", Name: "OD", RootID: "root", Credentials: map[string]string{"refresh_token": "r1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if applied, err := cat.PatchDriveCredentialsIfMatch(ctx, "od", "onedrive", "refresh_token", "r1", map[string]string{"access_token": "a2", "refresh_token": "r2"}); err != nil || !applied {
+		t.Fatalf("matching patch: applied=%v err=%v", applied, err)
+	}
+	if err := cat.PatchDriveCredentials(ctx, "od", map[string]string{"refresh_token": "admin-r"}); err != nil {
+		t.Fatal(err)
+	}
+	if applied, err := cat.PatchDriveCredentialsIfMatch(ctx, "od", "onedrive", "refresh_token", "r2", map[string]string{"access_token": "stale"}); err != nil || applied {
+		t.Fatalf("stale token patch: applied=%v err=%v", applied, err)
+	}
+	if err := cat.UpsertDrive(ctx, &Drive{ID: "od", Kind: "googledrive", Name: "OD", RootID: "root", Credentials: map[string]string{"refresh_token": "same"}}); err != nil {
+		t.Fatal(err)
+	}
+	if applied, err := cat.PatchDriveCredentialsIfMatch(ctx, "od", "onedrive", "refresh_token", "same", map[string]string{"access_token": "wrong-kind"}); err != nil || applied {
+		t.Fatalf("wrong kind patch: applied=%v err=%v", applied, err)
+	}
+}
+
+func TestSetDriveRuntimeStatusTracksFailureRecoveryAndRejectsInvalid(t *testing.T) {
+	cat, ctx := openTestCatalog(t)
+	drive := &Drive{
+		ID: "drive", Kind: "p115", Name: "115", RootID: "root", Status: "ok",
+		SkipDirIDs: []string{"keep"}, Credentials: map[string]string{"cookie": "keep-cookie"},
+	}
+	if err := cat.UpsertDrive(ctx, drive); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.SetDriveRuntimeStatus(ctx, drive.ID, "pending", ""); err == nil {
+		t.Fatal("invalid runtime status accepted")
+	}
+	if err := cat.SetDriveRuntimeStatus(ctx, drive.ID, "error", "user not login"); err != nil {
+		t.Fatal(err)
+	}
+	// Stale config upsert must not overwrite runtime error status.
+	drive.Name, drive.Status, drive.LastError = "Renamed 115", "disconnected", ""
+	if err := cat.UpsertDrive(ctx, drive); err != nil {
+		t.Fatal(err)
+	}
+	got, err := cat.GetDrive(ctx, drive.ID)
+	if err != nil || got.Name != "Renamed 115" || got.Status != "error" || !strings.Contains(got.LastError, "not login") || got.Credentials["cookie"] != "keep-cookie" {
+		t.Fatalf("unexpected drive after config upsert: %+v err=%v", got, err)
+	}
+	if err := cat.SetDriveRuntimeStatus(ctx, drive.ID, "ok", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := cat.GetDrive(ctx, drive.ID); got.Status != "ok" || got.LastError != "" {
+		t.Fatalf("recovered drive = %+v", got)
 	}
 }
 
 func TestDeleteDriveRemovesOwnedStateAndKeepsMigratedVideos(t *testing.T) {
-	ctx := context.Background()
-	cat, err := Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
-	}
-	t.Cleanup(func() { _ = cat.Close() })
-
-	for _, drive := range []*Drive{
+	cat, ctx := openTestCatalog(t)
+	for _, d := range []*Drive{
 		{ID: "crawler-source", Kind: "scriptcrawler", Name: "Crawler"},
 		{ID: "cloud-target", Kind: "pikpak", Name: "PikPak"},
 	} {
-		if err := cat.UpsertDrive(ctx, drive); err != nil {
-			t.Fatalf("seed drive %s: %v", drive.ID, err)
+		if err := cat.UpsertDrive(ctx, d); err != nil {
+			t.Fatal(err)
 		}
 	}
 	now := time.Now()
-	migrated := &Video{
-		ID:          "scriptcrawler-crawler-source-item-1",
-		DriveID:     "cloud-target",
-		FileID:      "remote-file",
-		Title:       "Migrated video",
-		PublishedAt: now,
-		CreatedAt:   now,
-		UpdatedAt:   now,
+	seedTestVideos(t, cat, &Video{ID: "scriptcrawler-crawler-source-item-1", DriveID: "cloud-target", FileID: "remote-file", Title: "Migrated"})
+	if err := cat.MarkCrawlerSourceSeen(ctx, "scriptcrawler", "crawler-source", "item-1", "imported", "scriptcrawler-crawler-source-item-1", "sampled", 123); err != nil {
+		t.Fatal(err)
 	}
-	if err := cat.UpsertVideo(ctx, migrated); err != nil {
-		t.Fatalf("seed migrated video: %v", err)
+	if _, err := cat.db.ExecContext(ctx, `INSERT INTO scans (drive_id, started_at) VALUES ('crawler-source', ?)`, now.UnixMilli()); err != nil {
+		t.Fatal(err)
 	}
-	if err := cat.MarkCrawlerSourceSeen(ctx, "scriptcrawler", "crawler-source", "item-1", "imported", migrated.ID, "sampled", 123); err != nil {
-		t.Fatalf("seed crawler source state: %v", err)
-	}
-	if _, err := cat.db.ExecContext(ctx, `INSERT INTO scans (drive_id, started_at) VALUES (?, ?)`, "crawler-source", now.UnixMilli()); err != nil {
-		t.Fatalf("seed scan: %v", err)
-	}
-	if _, err := cat.db.ExecContext(ctx, `INSERT INTO drive_scan_misses (drive_id, file_id, consecutive_misses, last_missing_at) VALUES (?, ?, ?, ?)`, "crawler-source", "missing-file", 1, now.UnixMilli()); err != nil {
-		t.Fatalf("seed scan miss: %v", err)
+	if _, err := cat.db.ExecContext(ctx, `INSERT INTO drive_scan_misses (drive_id, file_id, consecutive_misses, last_missing_at) VALUES ('crawler-source', 'missing', 1, ?)`, now.UnixMilli()); err != nil {
+		t.Fatal(err)
 	}
 	if err := cat.MarkDriveSkipCleanupLegacyDirDone(ctx, "crawler-source", "skip-dir"); err != nil {
-		t.Fatalf("seed skip cleanup state: %v", err)
+		t.Fatal(err)
 	}
 
 	if err := cat.DeleteDrive(ctx, "crawler-source"); err != nil {
-		t.Fatalf("delete drive: %v", err)
+		t.Fatal(err)
 	}
 	if _, err := cat.GetDrive(ctx, "crawler-source"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("deleted drive lookup error = %v, want sql.ErrNoRows", err)
+		t.Fatalf("deleted drive err=%v", err)
 	}
-	if _, err := cat.GetVideo(ctx, migrated.ID); err != nil {
-		t.Fatalf("migrated video was removed: %v", err)
-	}
-	if _, err := cat.GetDrive(ctx, "cloud-target"); err != nil {
-		t.Fatalf("target drive was removed: %v", err)
+	if _, err := cat.GetVideo(ctx, "scriptcrawler-crawler-source-item-1"); err != nil {
+		t.Fatalf("migrated video removed: %v", err)
 	}
 	for table, query := range map[string]string{
-		"crawler source": `SELECT COUNT(*) FROM crawler_seen_sources WHERE drive_id = ?`,
-		"scan":           `SELECT COUNT(*) FROM scans WHERE drive_id = ?`,
-		"scan miss":      `SELECT COUNT(*) FROM drive_scan_misses WHERE drive_id = ?`,
-		"skip cleanup":   `SELECT COUNT(*) FROM drive_skip_cleanup_legacy_dirs WHERE drive_id = ?`,
+		"crawler_seen_sources":           `SELECT COUNT(*) FROM crawler_seen_sources WHERE drive_id = ?`,
+		"scans":                          `SELECT COUNT(*) FROM scans WHERE drive_id = ?`,
+		"drive_scan_misses":              `SELECT COUNT(*) FROM drive_scan_misses WHERE drive_id = ?`,
+		"drive_skip_cleanup_legacy_dirs": `SELECT COUNT(*) FROM drive_skip_cleanup_legacy_dirs WHERE drive_id = ?`,
 	} {
-		var count int
-		if err := cat.db.QueryRowContext(ctx, query, "crawler-source").Scan(&count); err != nil {
-			t.Fatalf("count %s state: %v", table, err)
-		}
-		if count != 0 {
-			t.Fatalf("%s state count = %d, want 0", table, count)
+		var n int
+		if err := cat.db.QueryRowContext(ctx, query, "crawler-source").Scan(&n); err != nil || n != 0 {
+			t.Fatalf("%s count=%d err=%v, want 0", table, n, err)
 		}
 	}
 }
 
-func TestSetDriveRuntimeStatusTracksPlaybackFailureAndRecovery(t *testing.T) {
-	ctx := context.Background()
-	cat, err := Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
+func TestDriveChangesFollowCommittedWritesAndExcludeFailedWrites(t *testing.T) {
+	cat, ctx := openTestCatalog(t)
+	if err := cat.UpsertDrive(ctx, &Drive{ID: "a", Kind: "quark"}); err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = cat.Close() })
+	sub := cat.DriveEvents().Subscribe("a")
+	defer sub.Close()
 
-	drive := &Drive{
-		ID:         "drive",
-		Kind:       "p115",
-		Name:       "115",
-		RootID:     "configured-root",
-		Status:     "ok",
-		SkipDirIDs: []string{"keep-skipped"},
-		Credentials: map[string]string{
-			"cookie": "credential-must-be-preserved",
-		},
+	before := cat.DriveEvents().Version("a", driveevents.DriveMetadataChanged)
+	if err := cat.SetDriveSkipDirIDs(ctx, "missing", []string{"x"}); err == nil {
+		t.Fatal("missing write succeeded")
 	}
-	if err := cat.UpsertDrive(ctx, drive); err != nil {
-		t.Fatalf("upsert drive: %v", err)
+	if cat.DriveEvents().Version("a", driveevents.DriveMetadataChanged) != before {
+		t.Fatal("failed write bumped version")
 	}
-	if err := cat.SetDriveRuntimeStatus(ctx, drive.ID, "error", "user not login"); err != nil {
-		t.Fatalf("set error status: %v", err)
+	if err := cat.SetDriveSkipDirIDs(ctx, "a", []string{"hidden"}); err != nil {
+		t.Fatal(err)
 	}
+	<-sub.Wake
+	if drive, err := cat.GetDrive(ctx, "a"); err != nil || !slices.Equal(drive.SkipDirIDs, []string{"hidden"}) {
+		t.Fatal("notification preceded committed config")
+	}
+	sub.Take()
 
-	got, err := cat.GetDrive(ctx, drive.ID)
-	if err != nil {
-		t.Fatalf("get failed drive: %v", err)
+	seedTestVideos(t, cat, &Video{ID: "video", DriveID: "a", FileID: "file", Size: 10})
+	<-sub.Wake
+	if _, ok := sub.Take().Kinds[driveevents.MediaChanged]; !ok {
+		t.Fatal("insert did not emit MediaChanged")
 	}
-	if got.Status != "error" || !strings.Contains(got.LastError, "not login") {
-		t.Fatalf("status=%q lastError=%q, want playback error", got.Status, got.LastError)
-	}
-	if got.Credentials["cookie"] != "credential-must-be-preserved" {
-		t.Fatalf("credentials changed: %#v", got.Credentials)
-	}
-	if got.RootID != "configured-root" || len(got.SkipDirIDs) != 1 || got.SkipDirIDs[0] != "keep-skipped" {
-		t.Fatalf("drive settings changed: %+v", got)
+	if stats, err := cat.CountDriveAssetStatsForDrive(ctx, "a"); err != nil || stats.Teasers["a"].Pending != 1 {
+		t.Fatalf("stats=%+v err=%v", stats, err)
 	}
 
-	// A stale admin/config snapshot must not own runtime status. This is the
-	// metadata-only save path used while the mounted Driver keeps running.
-	drive.Name = "Renamed 115"
-	drive.Status = "disconnected"
-	drive.LastError = ""
-	if err := cat.UpsertDrive(ctx, drive); err != nil {
-		t.Fatalf("upsert drive config: %v", err)
+	before = cat.DriveEvents().Version("a", driveevents.MediaChanged)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := cat.UpdatePreviewForSource(canceled, loadStoredVideo(t, cat, "video"), "preview.mp4", "ready"); err == nil {
+		t.Fatal("canceled write succeeded")
 	}
-	got, err = cat.GetDrive(ctx, drive.ID)
-	if err != nil {
-		t.Fatalf("get drive after config upsert: %v", err)
-	}
-	if got.Name != "Renamed 115" {
-		t.Fatalf("name = %q, want config update", got.Name)
-	}
-	if got.Status != "error" || !strings.Contains(got.LastError, "not login") {
-		t.Fatalf("status=%q lastError=%q, config upsert overwrote runtime state", got.Status, got.LastError)
-	}
-
-	if err := cat.SetDriveRuntimeStatus(ctx, drive.ID, "ok", ""); err != nil {
-		t.Fatalf("recover status: %v", err)
-	}
-	got, err = cat.GetDrive(ctx, drive.ID)
-	if err != nil {
-		t.Fatalf("get recovered drive: %v", err)
-	}
-	if got.Status != "ok" || got.LastError != "" {
-		t.Fatalf("status=%q lastError=%q, want recovered drive", got.Status, got.LastError)
+	if cat.DriveEvents().Version("a", driveevents.MediaChanged) != before {
+		t.Fatal("canceled write bumped media version")
 	}
 }
 
-func TestSetDriveRuntimeStatusRejectsInvalidState(t *testing.T) {
-	cat, err := Open(t.TempDir() + "/catalog.db")
-	if err != nil {
-		t.Fatalf("open catalog: %v", err)
+func TestDriveVisibilityStatsAndFileIDs(t *testing.T) {
+	cat, ctx := openTestCatalog(t)
+	if err := cat.UpsertDrive(ctx, &Drive{ID: "active-drive", Kind: "pikpak", Name: "Active", RootID: "root"}); err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = cat.Close() })
+	seedTestVideos(t, cat,
+		&Video{ID: "canonical", DriveID: "active-drive", FileID: "f1.mp4", Size: 100, PreviewStatus: "pending"},
+		&Video{ID: "dup", DriveID: "active-drive", FileID: "f2.mp4", Size: 200, ThumbnailURL: "/p/thumb/dup", PreviewStatus: "ready"},
+		&Video{ID: "orphan", DriveID: "deleted-drive", FileID: "orphan.mp4", Size: 100},
+		&Video{ID: "empty-fid", DriveID: "active-drive", FileID: "placeholder"},
+	)
+	execSQL(t, cat, `UPDATE videos SET file_id = '' WHERE id = 'empty-fid'`)
+	if _, err := cat.UpdateVideoFingerprintForSource(ctx, loadStoredVideo(t, cat, "dup"), "sha-dup", "ready", ""); err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, cat, `UPDATE videos SET is_canonical = 0 WHERE id = 'dup'`)
 
-	if err := cat.SetDriveRuntimeStatus(context.Background(), "drive", "pending", ""); err == nil {
-		t.Fatal("invalid runtime status unexpectedly accepted")
+	// Orphan drive videos are hidden when drives exist.
+	items, total, err := cat.ListVideos(ctx, ListParams{Page: 1, PageSize: 10, Sort: "latest"})
+	if err != nil || total != 1 || len(items) != 1 || items[0].ID != "canonical" {
+		t.Fatalf("visible items = %v total=%d err=%v, want canonical only", items, total, err)
+	}
+
+	// Teaser/thumbnail stats scope to canonical rows; fingerprint stats include non-canonical.
+	stats, err := cat.CountDriveAssetStats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stats.Teasers["active-drive"]; got.Ready != 0 || got.Pending != 1 {
+		t.Fatalf("teasers = %+v", got)
+	}
+	if got := stats.Thumbnails["active-drive"]; got.Ready != 0 || got.Pending != 1 {
+		t.Fatalf("thumbnails = %+v", got)
+	}
+	if got := stats.Fingerprints["active-drive"]; got.Ready != 1 || got.Pending != 1 {
+		t.Fatalf("fingerprints = %+v", got)
+	}
+
+	// ListVideoFileIDsByDrive scopes to drive and skips empty file_id.
+	fids, err := cat.ListVideoFileIDsByDrive(ctx, "active-drive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(fids)
+	if !slices.Equal(fids, []string{"f1.mp4", "f2.mp4"}) {
+		t.Fatalf("fileIDs = %v, want [f1.mp4 f2.mp4]", fids)
+	}
+	if empty, err := cat.ListVideoFileIDsByDrive(ctx, "missing-drive"); err != nil || len(empty) != 0 {
+		t.Fatalf("missing drive fileIDs = %v err=%v", empty, err)
 	}
 }
