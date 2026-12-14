@@ -348,8 +348,12 @@ services:
   assert.match(text, /\$\{WEB_PORT:-8181\}/);
   assert.match(text, /\$\$TOKEN/);
   assert.doesNotMatch(text, /not-for-compose/);
-  assert.equal(f.raw().services[service].runtime, "nvidia");
-  assert.ok(f.raw().services.sidecar);
+  const { services } = f.raw();
+  assert.equal(services[service].runtime, "nvidia");
+  assert.ok(services.sidecar);
+  assert.partialDeepStrictEqual(f.state().starts[0].services[service].volumes, [
+    { type: "bind", source: join(f.root, "private data"), target: "/opt/91/data" },
+  ]);
 
   // Pull failure & concurrent edit leave config untouched.
   for (const scenario of ["pull", "concurrent"] as const) {
@@ -549,6 +553,10 @@ test("legacy Compose migration migrates service/overlays/anchors and handles sta
   assert.equal(services["video-site-91"], undefined);
   assert.equal(services[service].container_name, "91");
   assert.equal(services[service].ports[0].published, "8282");
+  assert.partialDeepStrictEqual(services[service].volumes, [
+    { type: "bind", source: join(f.root, "private data"), target: "/opt/video-site-91/data" },
+  ]);
+  assert.equal(readFileSync(join(f.root, "private data/video-site.db"), "utf8"), "original database");
   assert.ok(services[service].networks.private.aliases.includes("video-site-91"));
   assert.equal(services.sidecar.networks.private.aliases?.includes("video-site-91") ?? false, false);
   assert.equal(services.sidecar.depends_on[service].condition, "service_started");

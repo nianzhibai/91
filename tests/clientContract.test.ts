@@ -160,7 +160,8 @@ function trackMethodCalls<T extends Record<string, unknown>>(
 test("SDK runtime requests match OpenAPI operations in both directions", async (t) => {
   const operations = buildOpenAPIOperationIndex();
   const operationKeys = new Set(operations.map((entry) => entry.key));
-  const recorded: Array<{ method: string; pathname: string }> = [];
+  const recorded: Array<{ method: string; pathname: string; body?: BodyInit | null }> = [];
+  const lastJSONBody = () => JSON.parse(String(recorded.at(-1)?.body));
 
   const originalEventSource = globalThis.EventSource;
   class RecordingEventSource {
@@ -182,7 +183,7 @@ test("SDK runtime requests match OpenAPI operations in both directions", async (
     fetch: async (input, init) => {
       const url = new URL(String(input));
       const method = (init?.method ?? "GET").toUpperCase();
-      recorded.push({ method, pathname: url.pathname });
+      recorded.push({ method, pathname: url.pathname, body: init?.body });
 
       if (url.pathname === "/api/list") {
         return Response.json({ items: [], total: 0 });
@@ -253,6 +254,16 @@ test("SDK runtime requests match OpenAPI operations in both directions", async (
       }
       if (method === "GET" && url.pathname === "/admin/api/logs/export") {
         return new Response("log\n", { status: 200 });
+      }
+      if (url.pathname.endsWith("/deletion-preview")) {
+        return Response.json({
+          groupRevision: "group-rev",
+          requiresConfirmation: true,
+          sources: [
+            { driveId: "one", fileId: "1", fileName: "clip.mp4" },
+            { driveId: "two", fileId: "2", fileName: "copy.mp4" },
+          ],
+        });
       }
       if (method === "DELETE" && url.pathname.startsWith("/admin/api/videos/")) {
         return Response.json({ ok: true });
@@ -417,15 +428,20 @@ test("SDK runtime requests match OpenAPI operations in both directions", async (
   await admin.getBlacklistSourceDeleteStatus();
   await admin.startBlacklistSourceDelete();
   await admin.updateVideo("v1", { title: "Updated" });
-  await admin.previewVideoDeletion("v1");
   await admin.deleteVideo("v1");
+  assert.equal(lastJSONBody().deleteSource, false);
+  const preview = await admin.previewVideoDeletion("v1");
+  await admin.deleteVideo("v1", { deleteSource: true, includeDuplicates: false, groupRevision: preview.groupRevision });
+  assert.deepEqual(lastJSONBody(), { deleteSource: true, includeDuplicates: false, groupRevision: "group-rev" });
   await admin.regenPreview("v1");
   await admin.regenAllPreviews();
   await admin.listMergedVideos();
   await admin.getMergedVideo("v1");
   await admin.deleteMergedVideoSource("v1", "rev-1");
+  assert.deepEqual(lastJSONBody(), { sourceRevision: "rev-1" });
   await admin.listDuplicateReviews();
   await admin.mergeDuplicateReview("v1", "v2");
+  assert.deepEqual(lastJSONBody(), { keepVideoId: "v1", mergeVideoId: "v2" });
   await admin.dismissDuplicateReview("v1", "v2");
   await admin.updateVideoTags("v1", ["tag-1"]);
   await admin.hideVideo("v1");

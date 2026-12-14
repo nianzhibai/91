@@ -8,6 +8,17 @@ import (
 	"testing"
 )
 
+func TestHasSensitiveHeaders(t *testing.T) {
+	if HasSensitiveHeaders(http.Header{"User-Agent": {"browser"}}) {
+		t.Error("ordinary headers reported sensitive")
+	}
+	for _, key := range []string{"Authorization", "Proxy-Authorization", "Cookie"} {
+		if !HasSensitiveHeaders(http.Header{key: {"secret"}}) {
+			t.Errorf("%s alone must be treated as sensitive", key)
+		}
+	}
+}
+
 func TestLoopbackRelayKeepsCredentialsOutOfCrossOriginRedirect(t *testing.T) {
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" || r.Header.Get("Proxy-Authorization") != "" {

@@ -203,6 +203,23 @@ func TestTelegramAdmissionAtomicityConcurrencyAndCompaction(t *testing.T) {
 	}
 }
 
+func TestTelegramReceiptsMigrateExistingMessages(t *testing.T) {
+	c := openTelegramCatalog(t)
+	ctx := context.Background()
+	enqueueTG(t, c, 1, "old-file", "old-job")
+	execSQL(t, c,
+		`ALTER TABLE telegram_receipts DROP COLUMN job_ids`,
+		`ALTER TABLE telegram_receipts DROP COLUMN duplicate_job_ids`,
+	)
+	if err := MigrateImportDatabase(ctx, c.db); err != nil {
+		t.Fatal(err)
+	}
+	receipts, err := c.PendingTelegramReceipts(ctx, 123)
+	if err != nil || len(receipts) != 1 || receipts[0].JobID != "old-job" || len(receipts[0].JobIDs) != 0 || len(receipts[0].DuplicateJobIDs) != 0 {
+		t.Fatalf("migrated receipt = %+v, err=%v", receipts, err)
+	}
+}
+
 func TestTelegramDuplicateReceiptsAndGroupDeduplication(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "tgdup.db")

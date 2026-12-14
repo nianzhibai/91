@@ -51,8 +51,9 @@ type playbackTestDrive struct {
 	prepares    atomic.Int32
 	result      []drives.PlaybackSource
 	started     chan struct{}
-	prepStarted chan struct{}
 	unblock     chan struct{}
+	prepStarted chan struct{}
+	prepUnblock chan struct{}
 }
 
 func (d *playbackTestDrive) Kind() string { return "wopan" }
@@ -74,7 +75,7 @@ func (d *playbackTestDrive) PreparePlayback(ctx context.Context, _ string) ([]dr
 		close(d.prepStarted)
 	}
 	select {
-	case <-d.unblock:
+	case <-d.prepUnblock:
 		return []drives.PlaybackSource{{ID: "cloud", Kind: "transcoded", Protocol: "hls", Status: "ready", Link: &drives.StreamLink{URL: "https://ready.example/index.m3u8"}}}, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -90,6 +91,16 @@ type observedPlaybackWait struct {
 func (c *observedPlaybackWait) Done() <-chan struct{} {
 	c.once.Do(func() { close(c.waiting) })
 	return c.Context.Done()
+}
+
+func awaitPlayback[T any](t *testing.T, ch <-chan T, event string) (value T) {
+	t.Helper()
+	select {
+	case value = <-ch:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for %s", event)
+	}
+	return value
 }
 
 func TestPlaybackCacheUAScopingInflightAndInvalidation(t *testing.T) {
@@ -115,43 +126,48 @@ func TestPlaybackCacheUAScopingInflightAndInvalidation(t *testing.T) {
 		t.Fatalf("invalidation kept UA cache: %v", d.calls)
 	}
 
-	// Inflight coalesces matching UAs without blocking distinct UAs.
-	d2 := &uaPlaybackDrive{calls: map[string]int{}, started: make(chan string, 3), unblock: make(chan struct{})}
-	reg.Set("g2", d2)
-	tctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	errs := make(chan error, 3)
-	go func() { _, err := p.PlaybackSources(tctx, "g2", "f", "a", false); errs <- err }()
-	<-d2.started
-	joined := &observedPlaybackWait{Context: tctx, waiting: make(chan struct{})}
-	go func() { _, err := p.PlaybackSources(joined, "g2", "f", "a", false); errs <- err }()
-	<-joined.waiting
-	go func() { _, err := p.PlaybackSources(tctx, "g2", "f", "b", false); errs <- err }()
-	if ua := <-d2.started; ua != "b" {
-		t.Fatalf("unexpected concurrent UA: %q", ua)
-	}
-	close(d2.unblock)
-	for range 3 {
-		if err := <-errs; err != nil {
-			t.Fatal(err)
+	t.Run("only matching user agents share an inflight request", func(t *testing.T) {
+		d := &uaPlaybackDrive{calls: map[string]int{}, started: make(chan string, 3), unblock: make(chan struct{})}
+		reg.Set("g2", d)
+		release := sync.OnceFunc(func() { close(d.unblock) })
+		defer release()
+		errs := make(chan error, 3)
+		resolve := func(ctx context.Context, ua string) {
+			_, err := p.PlaybackSources(ctx, "g2", "f", ua, false)
+			errs <- err
 		}
-	}
-	if d2.calls["f/a"] != 1 || d2.calls["f/b"] != 1 {
-		t.Fatalf("inflight calls = %v", d2.calls)
-	}
+		go resolve(t.Context(), "a")
+		awaitPlayback(t, d.started, "first resolution")
+		joined := &observedPlaybackWait{Context: t.Context(), waiting: make(chan struct{})}
+		go resolve(joined, "a")
+		awaitPlayback(t, joined.waiting, "second viewer to join")
+		go resolve(t.Context(), "b")
+		if ua := awaitPlayback(t, d.started, "independent resolution for UA b"); ua != "b" {
+			t.Fatalf("unexpected concurrent UA: %q", ua)
+		}
+		release()
+		for range 3 {
+			if err := awaitPlayback(t, errs, "playback result"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if d.calls["f/a"] != 1 || d.calls["f/b"] != 1 {
+			t.Fatalf("inflight calls = %v", d.calls)
+		}
+	})
 
 	// Drive invalidation discards older inflight resolution; processing/negative sources use short TTL.
 	old := &playbackTestDrive{result: []drives.PlaybackSource{{ID: "cloud", Status: "ready", Link: &drives.StreamLink{URL: "https://old.example/m3u8"}}}, started: make(chan struct{}), unblock: make(chan struct{})}
 	reg.Set("wo", old)
 	done := make(chan struct{})
 	go func() { defer close(done); _, _ = p.PlaybackSources(ctx, "wo", "f", "", false) }()
-	<-old.started
+	awaitPlayback(t, old.started, "old drive resolution")
 	p.InvalidateDrive("wo")
 	fresh := &playbackTestDrive{result: []drives.PlaybackSource{{ID: "cloud", Status: "ready", Link: &drives.StreamLink{URL: "https://new.example/m3u8"}}, {ID: "low", Status: "processing"}}}
 	reg.Set("wo", fresh)
 	_, _ = p.PlaybackSources(ctx, "wo", "f", "", false)
 	close(old.unblock)
-	<-done
+	awaitPlayback(t, done, "invalidated drive result")
 	if links, err := p.PlaybackSources(ctx, "wo", "f", "", false); err != nil || links[0].Link.URL != "https://new.example/m3u8" || time.Until(p.playbackCache["wo/f"].until) > 11*time.Second {
 		t.Fatalf("stale result or long TTL: links=%+v err=%v", links, err)
 	}
@@ -160,34 +176,38 @@ func TestPlaybackCacheUAScopingInflightAndInvalidation(t *testing.T) {
 func TestPreparationCoalescesSurvivesCancellationAndReplacesQueryCache(t *testing.T) {
 	d := &playbackTestDrive{
 		result:      []drives.PlaybackSource{{ID: "cloud", Status: "processing"}},
-		prepStarted: make(chan struct{}), unblock: make(chan struct{}),
+		prepStarted: make(chan struct{}), prepUnblock: make(chan struct{}),
 	}
+	release := sync.OnceFunc(func() { close(d.prepUnblock) })
+	defer release()
 	reg := NewRegistry()
 	reg.Set("115", d)
 	p := New(reg)
-	ctx := context.Background()
-	_, _ = p.PlaybackSources(ctx, "115", "file", "", false)
-	if d.prepares.Load() != 0 {
-		t.Fatal("query submitted preparation")
+	ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
+	defer stop()
+	sources, err := p.PlaybackSources(ctx, "115", "file", "", false)
+	if err != nil || len(sources) != 1 || sources[0].Status != "processing" || d.prepares.Load() != 0 {
+		t.Fatalf("initial sources=%+v err=%v prepares=%d", sources, err, d.prepares.Load())
 	}
 	cctx, cancel := context.WithCancel(ctx)
 	first := make(chan error, 1)
 	go func() { _, err := p.PreparePlaybackSources(cctx, "115", "file"); first <- err }()
-	<-d.prepStarted
+	awaitPlayback(t, d.prepStarted, "playback preparation")
 	cancel()
-	if err := <-first; !errors.Is(err, context.Canceled) {
+	if err := awaitPlayback(t, first, "first caller cancellation"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancel = %v", err)
 	}
 	second := make(chan error, 1)
 	waitCtx := &observedPlaybackWait{Context: ctx, waiting: make(chan struct{})}
 	go func() { _, err := p.PreparePlaybackSources(waitCtx, "115", "file"); second <- err }()
-	<-waitCtx.waiting
-	close(d.unblock)
-	if err := <-second; err != nil {
+	awaitPlayback(t, waitCtx.waiting, "second caller to join preparation")
+	release()
+	if err := awaitPlayback(t, second, "preparation result"); err != nil {
 		t.Fatal(err)
 	}
-	if sources, err := p.PlaybackSources(ctx, "115", "file", "", false); err != nil || sources[0].Link == nil || sources[0].Link.URL != "https://ready.example/index.m3u8" || d.prepares.Load() != 1 {
-		t.Fatalf("sources=%+v err=%v prepares=%d", sources, err, d.prepares.Load())
+	sources, err = p.PlaybackSources(ctx, "115", "file", "", false)
+	if err != nil || len(sources) != 1 || sources[0].Link == nil || sources[0].Link.URL != "https://ready.example/index.m3u8" || d.calls.Load() != 1 || d.prepares.Load() != 1 {
+		t.Fatalf("sources=%+v err=%v queries=%d prepares=%d", sources, err, d.calls.Load(), d.prepares.Load())
 	}
 }
 
@@ -336,6 +356,7 @@ func TestPlaybackFileSecurityExpiryCancellationAndTruncation(t *testing.T) {
 		pHang.ServePlaybackFile(w, r, "google", "file", "cloud-22")
 	}))
 	defer sHang.Close()
+	defer hangSrv.CloseClientConnections()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, "GET", sHang.URL, nil)
@@ -344,11 +365,7 @@ func TestPlaybackFileSecurityExpiryCancellationAndTruncation(t *testing.T) {
 			_ = r.Body.Close()
 		}
 	}()
-	<-started
+	awaitPlayback(t, started, "upstream file request")
 	cancel()
-	select {
-	case <-stopped:
-	case <-time.After(3 * time.Second):
-		t.Fatal("upstream remained active after cancel")
-	}
+	awaitPlayback(t, stopped, "upstream file cancellation")
 }

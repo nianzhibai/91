@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -74,7 +75,7 @@ func (d *fakeUAStreamDrive) StreamURL(ctx context.Context, fileID string) (*driv
 }
 func (d *fakeUAStreamDrive) StreamURLWithHeader(_ context.Context, fileID string, header http.Header) (*drives.StreamLink, error) {
 	ua := header.Get("User-Agent")
-	d.calls = append(d.calls, ua)
+	d.calls = append(d.calls, fileID+"/"+ua)
 	return &drives.StreamLink{URL: "https://cdn.example/" + fileID + "?ua=" + ua, Headers: http.Header{"User-Agent": {ua}}, Expires: time.Now().Add(time.Minute), ClientRedirectSafe: true}, nil
 }
 
@@ -84,9 +85,13 @@ func TestServeStreamRedirectRelayUAScopingAndLocalFile(t *testing.T) {
 	uaDrv := &fakeUAStreamDrive{kind: "p115"}
 	reg.Set("115", uaDrv)
 	p := New(reg)
-	if err := p.WarmStreamLink(context.Background(), "115", "file-1", http.Header{"User-Agent": {"Browser-A"}}); err != nil {
-		t.Fatal(err)
+	warm := func(file, ua string) {
+		t.Helper()
+		if err := p.WarmStreamLink(t.Context(), "115", file, http.Header{"User-Agent": {ua}}); err != nil {
+			t.Fatal(err)
+		}
 	}
+	warm("file-1", "Browser-A")
 	for _, ua := range []string{"Browser-A", "Browser-B", "Browser-A"} {
 		req := httptest.NewRequest(http.MethodGet, "/p/stream/115/file-1", nil)
 		req.Header.Set("User-Agent", ua)
@@ -98,6 +103,17 @@ func TestServeStreamRedirectRelayUAScopingAndLocalFile(t *testing.T) {
 	}
 	if len(uaDrv.calls) != 2 {
 		t.Fatalf("UA-scoped calls = %v, want 2", uaDrv.calls)
+	}
+
+	// Refreshing one original link must leave other viewers and files cached.
+	warm("file-2", "Browser-A")
+	uaDrv.calls = nil
+	p.InvalidateStreamLink("115", "file-1", http.Header{"User-Agent": {"Browser-A"}})
+	warm("file-1", "Browser-A")
+	warm("file-1", "Browser-B")
+	warm("file-2", "Browser-A")
+	if !slices.Equal(uaDrv.calls, []string{"file-1/Browser-A"}) {
+		t.Fatalf("resolved after refresh = %v, want only file-1/Browser-A", uaDrv.calls)
 	}
 
 	// Non-UA-scoped redirectable drive (pikpak) reuses link across UAs.
@@ -331,7 +347,7 @@ func TestLinkCacheExpiryCoalescingAndTimeoutEviction(t *testing.T) {
 		wg.Add(1)
 		go func() { defer wg.Done(); _ = p.WarmStreamLink(context.Background(), "blk", "f", nil) }()
 	}
-	<-blk.started
+	awaitPlayback(t, blk.started, "first stream link resolution")
 	close(blk.release)
 	wg.Wait()
 	if blk.calls != 1 {
@@ -350,7 +366,7 @@ func TestLinkCacheExpiryCoalescingAndTimeoutEviction(t *testing.T) {
 		t.Fatalf("post-timeout getLink = %+v err=%v calls=%d", link, err, hung.calls)
 	}
 	hung.releaseOnce.Do(func() { close(hung.release) })
-	<-hung.firstDone
+	awaitPlayback(t, hung.firstDone, "timed-out driver to finish")
 }
 
 func TestGoogleDriveMediaTokenRefreshAndErrorClassification(t *testing.T) {

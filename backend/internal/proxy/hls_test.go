@@ -174,18 +174,16 @@ func TestHLSSessionLifecycleCredentialsCancellationAndLimits(t *testing.T) {
 
 	// Cancellation aborts upstream read.
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer upstream.CloseClientConnections()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		p.ServeHLS(httptest.NewRecorder(), httptest.NewRequest("GET", "/hls", nil).WithContext(ctx), "drive", "file", id, res["/wait"])
 	}()
-	<-started
+	awaitPlayback(t, started, "upstream HLS request")
 	cancel()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("cancellation ignored")
-	}
+	awaitPlayback(t, done, "HLS cancellation")
 
 	// Wrong scope returns 404; expiry and drive remount return 410; session pool stays bounded.
 	wrongScope := httptest.NewRecorder()
