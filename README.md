@@ -133,11 +133,4 @@ docker compose logs -f            # 查看日志
 
 感谢支持，你的支持是我前进的动力💗
 
-<table>
-  <tr>
-    <td align="center" width="120">
-      <img src="ReadMeImage/sponsors/sponsor001.png" alt="*帅的头像" width="80" height="80" /><br />
-      <sub>*帅</sub>
-    </td>
-  </tr>
-</table>
+<img src="ReadMeImage/sponsors/sponsor001.png" alt="赞助者 001" width="80" height="80" />
