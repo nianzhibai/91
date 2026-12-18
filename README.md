@@ -116,21 +116,13 @@ docker compose logs -f            # 查看日志
 
 ## 捐赠
 
-如果这个项目对你有帮助，欢迎请我喝杯咖啡
+如果你喜欢这个项目，欢迎 [支持](https://91-sponsors.nianzhibai.workers.dev/)，感谢你的支持
 
-<table>
-  <tr>
-    <td width="50%"><img src="ReadMeImage/donate-wechat.webp" alt="微信" width="100%" /></td>
-    <td width="50%"><img src="ReadMeImage/donate-alipay.webp" alt="支付宝" width="100%" /></td>
-  </tr>
-  <tr>
-    <td align="center">微信</td>
-    <td align="center">支付宝</td>
-  </tr>
-</table>
-
-## 赞助者
-
-感谢支持，你的支持是我前进的动力💗
-
-<img src="ReadMeImage/sponsors/sponsor001.png" alt="赞助者 001" width="80" height="80" />
+<p>
+  <a href="https://91-sponsors.nianzhibai.workers.dev/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://91-sponsors.nianzhibai.workers.dev/badge-dark.svg" />
+      <img alt="捐赠记录" src="https://91-sponsors.nianzhibai.workers.dev/badge.svg" />
+    </picture>
+  </a>
+</p>
