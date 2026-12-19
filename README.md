@@ -2,8 +2,6 @@
   <img width="120" height="120" alt="91" src="https://github.com/user-attachments/assets/5b323c94-bbd3-4dce-bbc8-adc86935b7de" />
 </p>
 
-<h1 align="center">91</h1>
-
 <p align="center">
   你的私有视频站 — 聚合多网盘、本地存储与 Telegram，浏览器即点即播
 </p>
