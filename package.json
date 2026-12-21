@@ -33,7 +33,7 @@
   "devDependencies": {
     "tsx": "^4.23.15",
     "typescript": "7.0.2",
-    "vite": "^8.3.5"
+    "vite": "^8.4.5"
   },
   "packageManager": "npm@12.2.1"
 }
