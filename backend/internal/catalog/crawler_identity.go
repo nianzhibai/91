@@ -458,6 +458,7 @@ func (c *Catalog) AdmitCrawlerVideo(ctx context.Context, v *Video, sourceID, key
 	if err := tx.Commit(); err != nil {
 		return "", err
 	}
+	c.catalogVersion.Add(1)
 	c.driveEvents.Notify(v.DriveID, false, driveevents.MediaChanged)
 	return CrawlerAdmissionAdded, nil
 }
@@ -495,6 +496,7 @@ func (c *Catalog) RollbackCrawlerAdmission(ctx context.Context, videoID, driveID
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	c.catalogVersion.Add(1)
 	c.driveEvents.Notify(driveID, false, driveevents.MediaChanged)
 	return nil
 }

@@ -181,14 +181,15 @@ func (c *Catalog) CreateShortsRecommendSnapshot(ctx context.Context) (*ShortsFee
 }
 
 func (c *Catalog) createAllVisibleRowIDSnapshot(ctx context.Context, mode string) (*ShortsFeedSnapshot, error) {
-	rows, err := c.db.QueryContext(ctx,
-		`SELECT videos.rowid
-		   FROM videos
-		  WHERE COALESCE(videos.hidden, 0) = 0
-		    AND `+activeDriveWhereSQL+`
-		    AND `+uniqueVideoWhereSQL+`
-		  ORDER BY videos.rowid ASC`,
-	)
+	driveClause, driveArgs, err := c.activeDriveFilter(ctx, c.db)
+	if err != nil {
+		return nil, err
+	}
+	q := `SELECT videos.rowid FROM videos WHERE COALESCE(videos.hidden, 0) = 0 AND ` + uniqueVideoWhereSQL
+	if driveClause != "" {
+		q += ` AND ` + driveClause
+	}
+	rows, err := c.db.QueryContext(ctx, q, driveArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -421,12 +422,25 @@ func (c *Catalog) PruneShortsFeeds(ctx context.Context, activeSince time.Time, m
 	if maxSessions <= 0 {
 		return nil
 	}
-	_, err := c.db.ExecContext(ctx,
-		`DELETE FROM shorts_feed_sessions WHERE token NOT IN (
-		   SELECT token FROM shorts_feed_sessions
-		    ORDER BY last_access DESC, token DESC
-		    LIMIT ?
-		 )`, maxSessions,
+	var cutAccess int64
+	var cutToken string
+	err := c.db.QueryRowContext(ctx,
+		`SELECT last_access, token
+		   FROM shorts_feed_sessions
+		  ORDER BY last_access DESC, token DESC
+		  LIMIT 1 OFFSET ?`, maxSessions,
+	).Scan(&cutAccess, &cutToken)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = c.db.ExecContext(ctx,
+		`DELETE FROM shorts_feed_sessions
+		  WHERE last_access < ?
+		     OR (last_access = ? AND token <= ?)`,
+		cutAccess, cutAccess, cutToken,
 	)
 	return err
 }

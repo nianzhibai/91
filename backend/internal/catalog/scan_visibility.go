@@ -37,6 +37,7 @@ func (c *Catalog) MarkInvalidSizeSources(ctx context.Context, driveID string, fi
 	}
 	changed, err := result.RowsAffected()
 	if changed > 0 {
+		c.catalogVersion.Add(1)
 		c.driveEvents.Notify("", false, driveevents.MediaChanged)
 	}
 	return err

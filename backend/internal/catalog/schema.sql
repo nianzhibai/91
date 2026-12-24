@@ -68,6 +68,11 @@ CREATE TABLE IF NOT EXISTS video_dedup_representatives (
 
 CREATE INDEX IF NOT EXISTS idx_video_dedup_representative
     ON video_dedup_representatives(representative_id, video_id);
+CREATE INDEX IF NOT EXISTS idx_video_dedup_vid_rep
+    ON video_dedup_representatives(video_id, representative_id);
+CREATE INDEX IF NOT EXISTS idx_video_dedup_non_self
+    ON video_dedup_representatives(video_id, representative_id)
+    WHERE representative_id != video_id;
 
 -- 管理员提交的视频直链后台任务。source_url 只在任务排队或执行期间保留；
 -- 进入 completed / failed / canceled 后由状态更新语句立即清空。
@@ -103,6 +108,9 @@ CREATE INDEX IF NOT EXISTS idx_remote_upload_jobs_recent
     ON remote_upload_jobs(sequence DESC);
 CREATE INDEX IF NOT EXISTS idx_remote_upload_jobs_finished
     ON remote_upload_jobs(finished_at);
+CREATE INDEX IF NOT EXISTS idx_remote_upload_jobs_completed_video
+    ON remote_upload_jobs(completed_video_id)
+    WHERE completed_video_id != '';
 
 -- 视频详情页按“本次访问”记录的一张匿名临时选票。visit_id 由每次页面实例
 -- 随机生成，不关联账号、Cookie 或设备；刷新/重新进入会生成新的 visit_id。
@@ -155,6 +163,9 @@ CREATE TABLE IF NOT EXISTS user_video_events (
 DROP INDEX IF EXISTS idx_user_video_events_user_time;
 CREATE INDEX IF NOT EXISTS idx_user_video_events_user_time_id
     ON user_video_events(user_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_user_video_events_user_positive
+    ON user_video_events(user_id, created_at DESC, id DESC)
+    WHERE kind != 'skip';
 CREATE INDEX IF NOT EXISTS idx_user_video_events_video
     ON user_video_events(video_id);
 
@@ -196,7 +207,24 @@ CREATE TABLE IF NOT EXISTS video_tags (
 );
 
 CREATE INDEX IF NOT EXISTS idx_video_tags_tag ON video_tags(tag_id);
-CREATE INDEX IF NOT EXISTS idx_video_tags_video ON video_tags(video_id);
+CREATE INDEX IF NOT EXISTS idx_video_tags_tag_video ON video_tags(tag_id, video_id);
+CREATE INDEX IF NOT EXISTS idx_video_tags_crawler
+    ON video_tags(tag_id)
+    WHERE lower(trim(COALESCE(source, ''))) = 'crawler';
+CREATE INDEX IF NOT EXISTS idx_video_tags_retired_source
+    ON video_tags(video_id, tag_id)
+    WHERE lower(trim(COALESCE(source, ''))) IN ('series', 'propagated', 'llm');
+
+CREATE TRIGGER IF NOT EXISTS cleanup_video_tags_after_video_delete
+AFTER DELETE ON videos
+BEGIN
+    DELETE FROM video_tags WHERE video_id = OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS cleanup_user_video_seen_after_video_delete
+AFTER DELETE ON videos
+BEGIN
+    DELETE FROM user_video_seen WHERE video_id = OLD.id;
+END;
 
 -- 用户拉黑或连同源文件删除的视频。源文件本身不再入库；blocks_content=1 时，
 -- 任何网盘或爬虫来源的相同内容也不入库，恢复同内容的视频会解除这一拦截。
@@ -317,6 +345,11 @@ CREATE TABLE IF NOT EXISTS duplicate_reviews (
     PRIMARY KEY (left_video_id, right_video_id),
     CHECK (left_video_id < right_video_id)
 );
+CREATE INDEX IF NOT EXISTS idx_duplicate_reviews_pending
+    ON duplicate_reviews(first_seen_at DESC, left_video_id, right_video_id)
+    WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_duplicate_reviews_right
+    ON duplicate_reviews(right_video_id);
 
 -- 网盘账户
 CREATE TABLE IF NOT EXISTS drives (

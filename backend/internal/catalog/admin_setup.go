@@ -66,6 +66,10 @@ func createUser(ctx context.Context, tx *sql.Tx, username, hashedPassword, role 
 }
 
 func (c *Catalog) migrateAdminSetup(ctx context.Context) error {
+	var val string
+	if err := c.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, adminInitializedSetting).Scan(&val); err == nil && val == "1" {
+		return nil
+	}
 	_, err := c.db.ExecContext(ctx, `
 INSERT INTO settings (key, value, updated_at)
 SELECT ?, '1', ? WHERE EXISTS (SELECT 1 FROM users)

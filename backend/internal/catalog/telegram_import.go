@@ -57,7 +57,9 @@ func (c *Catalog) migrateImports(ctx context.Context) error {
   UNIQUE(bot_id,chat_id,message_id)
  );
  CREATE INDEX IF NOT EXISTS idx_telegram_receipt_jobs ON telegram_receipts(job_id);
+ CREATE INDEX IF NOT EXISTS idx_telegram_receipts_bot_attempt ON telegram_receipts(bot_id, next_attempt);
  CREATE INDEX IF NOT EXISTS idx_telegram_file_jobs ON telegram_files(job_id);
+ CREATE INDEX IF NOT EXISTS idx_telegram_files_video ON telegram_files(video_id) WHERE video_id != '';
  CREATE TABLE IF NOT EXISTS telegram_media_group_updates (
   bot_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, media_group_id TEXT NOT NULL,
   message_id INTEGER NOT NULL, update_id INTEGER NOT NULL,

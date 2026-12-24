@@ -129,6 +129,7 @@ func (c *Catalog) SetUserBanned(ctx context.Context, id int64, banned bool) erro
 	if rows, err := res.RowsAffected(); err == nil && rows == 0 {
 		return sql.ErrNoRows
 	}
+	c.authEpoch.Add(1)
 	return err
 }
 
@@ -173,7 +174,12 @@ UPDATE videos
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	c.authEpoch.Add(1)
+	c.catalogVersion.Add(1)
+	return nil
 }
 
 func (c *Catalog) UpdateUserPassword(ctx context.Context, id int64, hashedPassword string) error {
@@ -209,7 +215,11 @@ func (c *Catalog) UpdateUserPasswordWithCheck(ctx context.Context, id int64, has
 	if _, err := tx.ExecContext(ctx, `DELETE FROM admin_sessions WHERE user_id = ?`, id); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	c.authEpoch.Add(1)
+	return nil
 }
 
 type BannedIP struct {

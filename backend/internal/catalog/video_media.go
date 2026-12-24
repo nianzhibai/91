@@ -117,11 +117,22 @@ func (c *Catalog) RequestMediaRenewal(ctx context.Context, ids []string) (result
 // older format, or the video was too short to sign when the job ran and is
 // long enough now.
 func (c *Catalog) markOutdatedSignaturesStale(ctx context.Context) error {
-	_, err := c.db.ExecContext(ctx, `UPDATE videos SET media_status = 'stale'
+	// Split into two conjunctive predicates matching idx_videos_outdated_sig_fmt
+	// and idx_videos_outdated_sig_nil verbatim so SQLite evaluates both in O(1).
+	fmtQuery := fmt.Sprintf(`UPDATE videos SET media_status = 'stale'
 		 WHERE media_status = 'ready'
-		   AND (content_signature IS NOT NULL AND NOT `+currentSignatureWhere+`
-		        OR content_signature IS NULL AND COALESCE(duration_seconds, 0) >= ?)`,
+		   AND content_signature IS NOT NULL
+		   AND hex(substr(content_signature, 1, 1)) != '%02X'`,
+		mediasig.SignatureFormat)
+	if _, err := c.db.ExecContext(ctx, fmtQuery); err != nil {
+		return err
+	}
+	nilQuery := fmt.Sprintf(`UPDATE videos SET media_status = 'stale'
+		 WHERE media_status = 'ready'
+		   AND content_signature IS NULL
+		   AND COALESCE(duration_seconds, 0) >= %d`,
 		int(mediasig.MinDuration/time.Second))
+	_, err := c.db.ExecContext(ctx, nilQuery)
 	return err
 }
 

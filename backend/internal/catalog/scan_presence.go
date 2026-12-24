@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -69,50 +70,165 @@ func (c *Catalog) EvaluateMissingDriveFiles(
 		return nil, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `
-SELECT file_id, COALESCE(parent_id, ''), COALESCE(ancestor_dir_ids, '')
-  FROM videos
- WHERE drive_id = ?`, driveID)
+
+	// 1) Covering index scan on idx_videos_drive(drive_id, file_id): avoids
+	// main-table heap reads, string allocations (via sql.RawBytes), and
+	// ancestor_dir_ids JSON decoding for live files.
+	fileRows, err := tx.QueryContext(ctx, `SELECT file_id FROM videos WHERE drive_id = ?`, driveID)
 	if err != nil {
 		return nil, err
 	}
+	var missingFileIDs []string
+	var missingSeen map[string]struct{}
+	var rawFileID sql.RawBytes
+	for fileRows.Next() {
+		if err := fileRows.Scan(&rawFileID); err != nil {
+			fileRows.Close()
+			return nil, err
+		}
+		trimmed := trimSpaceBytes(rawFileID)
+		if len(trimmed) == 0 {
+			continue
+		}
+		if _, live := liveFileIDs[string(trimmed)]; live {
+			continue
+		}
+		fileID := string(trimmed)
+		if missingSeen == nil {
+			missingSeen = make(map[string]struct{})
+		}
+		if _, dup := missingSeen[fileID]; !dup {
+			missingSeen[fileID] = struct{}{}
+			missingFileIDs = append(missingFileIDs, fileID)
+		}
+	}
+	if err := fileRows.Err(); err != nil {
+		fileRows.Close()
+		return nil, err
+	}
+	if err := fileRows.Close(); err != nil {
+		return nil, err
+	}
+
+	// 2) Preload existing miss counters (typically 0 or a handful) so live
+	// files do not issue thousands of redundant DELETE statements.
+	existingMisses := make(map[string]struct{})
+	missRows, err := tx.QueryContext(ctx, `SELECT file_id FROM drive_scan_misses WHERE drive_id = ?`, driveID)
+	if err != nil {
+		return nil, err
+	}
+	for missRows.Next() {
+		var fileID string
+		if err := missRows.Scan(&fileID); err != nil {
+			missRows.Close()
+			return nil, err
+		}
+		existingMisses[fileID] = struct{}{}
+	}
+	if err := missRows.Err(); err != nil {
+		missRows.Close()
+		return nil, err
+	}
+	if err := missRows.Close(); err != nil {
+		return nil, err
+	}
+
+	// Fast exit: all drive videos are live and no miss counters exist.
+	if len(missingFileIDs) == 0 && len(existingMisses) == 0 {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return make(map[string]struct{}), nil
+	}
+
+	// Clear miss marks for any live files that actually had one.
+	if len(existingMisses) > 0 {
+		var toClear []string
+		for fileID := range existingMisses {
+			if _, live := liveFileIDs[fileID]; live {
+				toClear = append(toClear, fileID)
+			}
+		}
+		const chunkSize = 500
+		for start := 0; start < len(toClear); start += chunkSize {
+			chunk := toClear[start:min(start+chunkSize, len(toClear))]
+			args := make([]any, 0, len(chunk)+1)
+			args = append(args, driveID)
+			for _, id := range chunk {
+				args = append(args, id)
+				delete(existingMisses, id)
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_scan_misses WHERE drive_id = ? AND file_id IN (`+placeholders(len(chunk))+`)`, args...); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// 3) Fetch full ancestry only for the missing file IDs.
 	var videos []scanPresenceVideo
-	for rows.Next() {
-		var video scanPresenceVideo
-		var ancestorDirIDsJSON string
-		if err := rows.Scan(&video.fileID, &video.parentID, &ancestorDirIDsJSON); err != nil {
+	const chunkSize = 500
+	for start := 0; start < len(missingFileIDs); start += chunkSize {
+		chunk := missingFileIDs[start:min(start+chunkSize, len(missingFileIDs))]
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, driveID)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		rows, err := tx.QueryContext(ctx, `
+SELECT file_id, COALESCE(parent_id, ''), COALESCE(ancestor_dir_ids, '')
+  FROM videos
+ WHERE drive_id = ?
+   AND file_id IN (`+placeholders(len(chunk))+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var video scanPresenceVideo
+			var ancestorDirIDsJSON string
+			if err := rows.Scan(&video.fileID, &video.parentID, &ancestorDirIDsJSON); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if ancestorDirIDsJSON != "" {
+				if err := json.Unmarshal([]byte(ancestorDirIDsJSON), &video.ancestorDirIDs); err != nil {
+					rows.Close()
+					return nil, fmt.Errorf("catalog: decode video %s ancestor directory IDs: %w", video.fileID, err)
+				}
+				if video.ancestorDirIDs == nil {
+					video.ancestorDirIDs = []string{}
+				}
+			}
+			videos = append(videos, video)
+		}
+		if err := rows.Err(); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		if ancestorDirIDsJSON != "" {
-			if err := json.Unmarshal([]byte(ancestorDirIDsJSON), &video.ancestorDirIDs); err != nil {
-				rows.Close()
-				return nil, fmt.Errorf("catalog: decode video %s ancestor directory IDs: %w", video.fileID, err)
-			}
-			if video.ancestorDirIDs == nil {
-				video.ancestorDirIDs = []string{}
-			}
+		if err := rows.Close(); err != nil {
+			return nil, err
 		}
-		videos = append(videos, video)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
 	}
 
 	fileIDsToRemove := make(map[string]struct{})
 	now := time.Now().UnixMilli()
+	var confirmStmt *sql.Stmt
+	if mode == MissingFileCleanupConfirmTwice && len(videos) > 0 {
+		confirmStmt, err = tx.PrepareContext(ctx, `
+INSERT INTO drive_scan_misses (drive_id, file_id, consecutive_misses, last_missing_at)
+VALUES (?, ?, 1, ?)
+ON CONFLICT(drive_id, file_id) DO UPDATE SET
+  consecutive_misses = drive_scan_misses.consecutive_misses + 1,
+  last_missing_at = excluded.last_missing_at
+RETURNING consecutive_misses`)
+		if err != nil {
+			return nil, err
+		}
+		defer confirmStmt.Close()
+	}
+
 	for _, video := range videos {
 		fileID := strings.TrimSpace(video.fileID)
 		if fileID == "" {
-			continue
-		}
-		if _, live := liveFileIDs[fileID]; live {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_scan_misses WHERE drive_id = ? AND file_id = ?`, driveID, fileID); err != nil {
-				return nil, err
-			}
 			continue
 		}
 		if !missingFileEligible(video, scope) {
@@ -120,33 +236,29 @@ SELECT file_id, COALESCE(parent_id, ''), COALESCE(ancestor_dir_ids, '')
 		}
 		if mode == MissingFileCleanupImmediate {
 			fileIDsToRemove[fileID] = struct{}{}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_scan_misses WHERE drive_id = ? AND file_id = ?`, driveID, fileID); err != nil {
-				return nil, err
+			if _, had := existingMisses[fileID]; had {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM drive_scan_misses WHERE drive_id = ? AND file_id = ?`, driveID, fileID); err != nil {
+					return nil, err
+				}
+				delete(existingMisses, fileID)
 			}
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `
-INSERT INTO drive_scan_misses (drive_id, file_id, consecutive_misses, last_missing_at)
-VALUES (?, ?, 1, ?)
-ON CONFLICT(drive_id, file_id) DO UPDATE SET
-  consecutive_misses = drive_scan_misses.consecutive_misses + 1,
-  last_missing_at = excluded.last_missing_at`, driveID, fileID, now); err != nil {
-			return nil, err
-		}
 		var misses int
-		if err := tx.QueryRowContext(ctx,
-			`SELECT consecutive_misses FROM drive_scan_misses WHERE drive_id = ? AND file_id = ?`,
-			driveID, fileID).Scan(&misses); err != nil {
+		if err := confirmStmt.QueryRowContext(ctx, driveID, fileID, now).Scan(&misses); err != nil {
 			return nil, err
 		}
+		existingMisses[fileID] = struct{}{}
 		if misses >= missingFileConfirmationThreshold {
 			fileIDsToRemove[fileID] = struct{}{}
 		}
 	}
 
 	// DeleteVideo removes the matching counter transactionally. Keep this repair
-	// path for orphan rows left by versions that predate that behavior.
-	if _, err := tx.ExecContext(ctx, `
+	// path for orphan rows left by versions that predate that behavior, only
+	// when any miss rows remain for this drive.
+	if len(existingMisses) > 0 {
+		if _, err := tx.ExecContext(ctx, `
 DELETE FROM drive_scan_misses
 WHERE drive_id = ?
   AND NOT EXISTS (
@@ -154,7 +266,8 @@ WHERE drive_id = ?
     WHERE videos.drive_id = drive_scan_misses.drive_id
       AND videos.file_id = drive_scan_misses.file_id
   )`, driveID); err != nil {
-		return nil, err
+			return nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -195,4 +308,14 @@ func unlocatedFileEligible(scope ScanPresenceScope) bool {
 	// Keep the catalog boundary fail-safe if a caller ever constructs a
 	// contradictory scope.
 	return scope.PresenceAuthoritative && !scope.ProtectUnlocated && len(scope.FailedDirIDs) == 0
+}
+
+func trimSpaceBytes(b []byte) []byte {
+	if len(b) == 0 {
+		return b
+	}
+	if b[0] > ' ' && b[0] < 0x80 && b[len(b)-1] > ' ' && b[len(b)-1] < 0x80 {
+		return b
+	}
+	return bytes.TrimSpace(b)
 }

@@ -4,13 +4,332 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/nianzhibai/91/backend/internal/applog"
+	"github.com/nianzhibai/91/backend/internal/mediasig"
 	"github.com/nianzhibai/91/backend/internal/tagging"
 )
+
+const (
+	catalogSchemaDDLStateKey = "catalog.schema_ddl_state"
+	catalogSchemaDDLVersion  = 6
+)
+
+func formatSchemaDDLToken(schemaVersion int64) string {
+	return fmt.Sprintf("v%d:s%d:sig%d:min%d",
+		catalogSchemaDDLVersion,
+		schemaVersion,
+		mediasig.SignatureFormat,
+		int(mediasig.MinDuration/time.Second),
+	)
+}
+
+func (c *Catalog) currentSchemaDDLToken(ctx context.Context) (string, error) {
+	var schemaVersion int64
+	if err := c.db.QueryRowContext(ctx, `PRAGMA schema_version`).Scan(&schemaVersion); err != nil {
+		return "", err
+	}
+	return formatSchemaDDLToken(schemaVersion), nil
+}
+
+func (c *Catalog) schemaDDLUpToDate(ctx context.Context) bool {
+	saved, err := c.GetSetting(ctx, catalogSchemaDDLStateKey, "")
+	if err != nil || saved == "" {
+		return false
+	}
+	want, err := c.currentSchemaDDLToken(ctx)
+	if err != nil {
+		return false
+	}
+	return saved == want
+}
+
+func (c *Catalog) saveSchemaDDLState(ctx context.Context) error {
+	want, err := c.currentSchemaDDLToken(ctx)
+	if err != nil {
+		return err
+	}
+	return c.SetSetting(ctx, catalogSchemaDDLStateKey, want)
+}
+
+// migrateFast runs one single read-only probe against zero-row partial indexes
+// and one-shot markers when PRAGMA schema_version proves no DDL has changed
+// since the last full migrate(). When every check is clean (the common restart
+// case), it performs zero write transactions and zero extra SQL parses.
+func (c *Catalog) migrateFast(ctx context.Context) error {
+	minDurSec := int(mediasig.MinDuration / time.Second)
+	probeSQL := fmt.Sprintf(`
+SELECT
+  EXISTS(SELECT 1 FROM videos WHERE media_status = 'ready' AND content_signature IS NOT NULL AND hex(substr(content_signature, 1, 1)) != '%02X'),
+  EXISTS(SELECT 1 FROM videos WHERE media_status = 'ready' AND content_signature IS NULL AND COALESCE(duration_seconds, 0) >= %d),
+  EXISTS(SELECT 1 FROM videos WHERE COALESCE(thumbnail_url, '') != '' AND COALESCE(thumbnail_updated_at, 0) = 0),
+  EXISTS(SELECT 1 FROM videos WHERE COALESCE(preview_local, '') != '' AND COALESCE(preview_status, 'pending') = 'ready' AND COALESCE(preview_updated_at, 0) = 0),
+  EXISTS(SELECT 1 FROM videos WHERE COALESCE(preview_status, 'pending') IN ('skipped', 'disabled')),
+  EXISTS(SELECT 1 FROM videos WHERE substr(lower(COALESCE(thumbnail_url, '')), 1, 7) = 'http://'),
+  EXISTS(SELECT 1 FROM videos WHERE substr(lower(COALESCE(thumbnail_url, '')), 1, 8) = 'https://'),
+  EXISTS(SELECT 1 FROM videos WHERE COALESCE(size_bytes, 0) <= 0 AND COALESCE(hidden, 0) = 0),
+  EXISTS(SELECT 1 FROM video_tags WHERE lower(trim(COALESCE(source, ''))) IN ('series', 'propagated', 'llm')),
+  EXISTS(SELECT 1 FROM deleted_videos WHERE reason = 'duplicate'),
+  EXISTS(SELECT 1 FROM tags WHERE COALESCE(match_rules, '') LIKE '%%"words"%%' OR COALESCE(match_rules, '') LIKE '%%"excludes"%%'),
+  EXISTS(SELECT 1 FROM tags WHERE source IS NULL OR source != CASE WHEN lower(trim(COALESCE(origin, ''))) = 'telegram' THEN 'generated' WHEN lower(trim(COALESCE(source, ''))) IN ('system', 'builtin', 'user') THEN 'user' ELSE 'generated' END),
+  EXISTS(SELECT 1 FROM video_tags vt CROSS JOIN tags t ON t.id = vt.tag_id WHERE lower(trim(COALESCE(vt.source, ''))) = 'crawler' AND COALESCE(t.origin, '') != 'crawler') OR EXISTS(SELECT 1 FROM drives WHERE kind = 'scriptcrawler'),
+  EXISTS(SELECT 1 FROM tags t WHERE lower(trim(COALESCE(t.source, ''))) = 'generated' AND lower(trim(COALESCE(t.origin, ''))) NOT IN ('crawler', 'telegram')),
+  EXISTS(SELECT 1 FROM settings WHERE key IN ('tags.auto_generate_enabled', 'tags.retag.v2_done', 'tags.maintenance.last_run_ms')),
+  EXISTS(SELECT 1 FROM telegram_local_files),
+  (SELECT COUNT(*) FROM settings WHERE (key, trim(value)) IN (
+    ('videos.duration_backfill.finish_round.v1', '1'),
+    ('videos.thumbnail_status.reconciled_v1', '1'),
+    ('videos.failed_thumbnails_with_ready_preview.requeued_v1', '1'),
+    ('videos.sampled_sha256.scheme', 's2:'),
+    ('videos.content_hash.normalized', '1'),
+    ('videos.is_canonical.v4', '1'),
+    ('videos.dedup_representatives.v4', '1'),
+    ('videos.p123.remote_thumbnails_cleared', '1'),
+    ('videos.crawler_author.synthetic_cleared_v1', '1'),
+    ('videos.scanner_author.parsed_cleared_v1', '1'),
+    ('videos.crawler_published_at.aligned_v1', '1'),
+    ('crawler_seen_sources.colliding_rows_repaired_v1', '1'),
+    ('tags.stale_json_repaired', '1'),
+    ('%s', '1'),
+    ('%s', '1'),
+    ('%s', '1')
+  ))`,
+		mediasig.SignatureFormat, minDurSec,
+		adminInitializedSetting, userVideoReactionsMigrationKey, userVideoSeenBackfillKey)
+
+	const totalExpectedMarkers = 16
+	var (
+		outdatedSigFmt, outdatedSigNil          int
+		missingThumbTS, missingPrevTS           int
+		inactivePrev, remoteHTTP, remoteHTTPS   int
+		zeroSize, retiredTagSrc, legacyDupDel   int
+		retiredRules, badTagSrc, crawlerOrigin  int
+		retiredGenTags, staleTagSettings        int
+		tgLocalFiles, satisfiedMarkers          int
+	)
+	if err := c.db.QueryRowContext(ctx, probeSQL).Scan(
+		&outdatedSigFmt, &outdatedSigNil,
+		&missingThumbTS, &missingPrevTS,
+		&inactivePrev, &remoteHTTP, &remoteHTTPS,
+		&zeroSize, &retiredTagSrc, &legacyDupDel,
+		&retiredRules, &badTagSrc, &crawlerOrigin,
+		&retiredGenTags, &staleTagSettings,
+		&tgLocalFiles, &satisfiedMarkers,
+	); err != nil {
+		return err
+	}
+
+	// Fast exit: all 16 one-shot markers present and every guarded condition clean.
+	if satisfiedMarkers == totalExpectedMarkers &&
+		(outdatedSigFmt|outdatedSigNil|missingThumbTS|missingPrevTS|
+			inactivePrev|remoteHTTP|remoteHTTPS|zeroSize|retiredTagSrc|
+			legacyDupDel|retiredRules|badTagSrc|crawlerOrigin|
+			retiredGenTags|staleTagSettings|tgLocalFiles) == 0 {
+		return nil
+	}
+
+	var markers map[string]string
+	if satisfiedMarkers != totalExpectedMarkers {
+		markers = map[string]string{}
+		if mRows, err := c.db.QueryContext(ctx, `
+SELECT key, value FROM settings WHERE key IN (
+	'videos.duration_backfill.finish_round.v1',
+	'videos.thumbnail_status.reconciled_v1',
+	'videos.failed_thumbnails_with_ready_preview.requeued_v1',
+	'videos.sampled_sha256.scheme',
+	'videos.content_hash.normalized',
+	'videos.is_canonical.v4',
+	'videos.dedup_representatives.v4',
+	'videos.p123.remote_thumbnails_cleared',
+	'videos.crawler_author.synthetic_cleared_v1',
+	'videos.scanner_author.parsed_cleared_v1',
+	'videos.crawler_published_at.aligned_v1',
+	'crawler_seen_sources.colliding_rows_repaired_v1',
+	'tags.stale_json_repaired',
+	?, ?, ?
+)`, adminInitializedSetting, userVideoReactionsMigrationKey, userVideoSeenBackfillKey); err == nil {
+			for mRows.Next() {
+				var k, v string
+				if scanErr := mRows.Scan(&k, &v); scanErr == nil {
+					markers[k] = strings.TrimSpace(v)
+				}
+			}
+			_ = mRows.Close()
+		}
+	}
+	markerMissing := func(key, want string) bool {
+		return markers != nil && markers[key] != want
+	}
+
+	if outdatedSigFmt != 0 || outdatedSigNil != 0 {
+		if err := c.markOutdatedSignaturesStale(ctx); err != nil {
+			return err
+		}
+	}
+	if missingThumbTS != 0 {
+		if _, err := c.db.ExecContext(ctx, `
+UPDATE videos
+   SET thumbnail_updated_at = updated_at
+ WHERE COALESCE(thumbnail_url, '') != ''
+   AND COALESCE(thumbnail_updated_at, 0) = 0
+`); err != nil {
+			return err
+		}
+	}
+	if missingPrevTS != 0 {
+		if _, err := c.db.ExecContext(ctx, `
+UPDATE videos
+   SET preview_updated_at = updated_at
+ WHERE COALESCE(preview_local, '') != ''
+   AND COALESCE(preview_status, 'pending') = 'ready'
+   AND COALESCE(preview_updated_at, 0) = 0
+`); err != nil {
+			return err
+		}
+	}
+	if markerMissing("videos.duration_backfill.finish_round.v1", "1") {
+		if err := c.migrateLegacyDurationBackfill(ctx); err != nil {
+			return err
+		}
+	}
+	if retiredRules != 0 {
+		if err := c.removeRetiredTagRuleFields(ctx); err != nil {
+			return err
+		}
+	}
+	if legacyDupDel != 0 {
+		if err := MigrateMergedVideos(ctx, c.db); err != nil {
+			return err
+		}
+	}
+	if markerMissing("videos.thumbnail_status.reconciled_v1", "1") {
+		if err := c.reconcileThumbnailStatusOnce(ctx); err != nil {
+			return err
+		}
+	}
+	if markerMissing("videos.failed_thumbnails_with_ready_preview.requeued_v1", "1") {
+		if err := c.requeueFailedThumbnailsWithReadyPreviewOnce(ctx); err != nil {
+			return err
+		}
+	}
+	if inactivePrev != 0 {
+		if err := c.requeueInactivePreviews(ctx); err != nil {
+			return err
+		}
+	}
+	if markerMissing("videos.sampled_sha256.scheme", "s2:") {
+		if err := c.retireLegacyFingerprintsOnce(ctx); err != nil {
+			return err
+		}
+	}
+	if markerMissing(contentHashNormalizationMarker, "1") ||
+		markerMissing(canonicalMaterializationMarker, "1") ||
+		markerMissing(dedupRepresentativesMarker, "1") {
+		if err := c.ensureCanonicalMarkersOnly(ctx); err != nil {
+			return err
+		}
+	}
+	if badTagSrc != 0 {
+		if err := c.normalizeStoredTagSources(ctx); err != nil {
+			return err
+		}
+	}
+	if crawlerOrigin != 0 {
+		if err := c.backfillCrawlerTagOrigins(ctx); err != nil {
+			return err
+		}
+	}
+	if retiredTagSrc != 0 {
+		if err := c.normalizeRetiredVideoTagSources(ctx); err != nil {
+			return err
+		}
+	}
+	if retiredTagSrc != 0 || retiredGenTags != 0 || staleTagSettings != 0 || markerMissing(staleTagJSONRepairedMarker, "1") {
+		if err := c.removeAutomaticTaggingArtifacts(ctx); err != nil {
+			return err
+		}
+	}
+	if markerMissing("videos.p123.remote_thumbnails_cleared", "1") {
+		if err := c.clearRemoteP123ThumbnailsOnce(ctx); err != nil {
+			return err
+		}
+	}
+	if remoteHTTP != 0 || remoteHTTPS != 0 {
+		if err := c.clearRemoteThumbnails(ctx); err != nil {
+			return err
+		}
+	}
+	if zeroSize != 0 {
+		if err := c.hideZeroSizeVideosFromKnownDrives(ctx); err != nil {
+			return err
+		}
+	}
+	if markerMissing("videos.crawler_author.synthetic_cleared_v1", "1") {
+		if _, err := c.clearSyntheticCrawlerAuthorsOnce(ctx); err != nil {
+			return err
+		}
+	}
+	if markerMissing("videos.scanner_author.parsed_cleared_v1", "1") {
+		if _, err := c.clearScannerParsedAuthorsOnce(ctx); err != nil {
+			return err
+		}
+	}
+	if markerMissing("videos.crawler_published_at.aligned_v1", "1") {
+		if _, err := c.alignCrawlerPublishedAtWithCreatedAtOnce(ctx); err != nil {
+			return err
+		}
+	}
+	if markerMissing("crawler_seen_sources.colliding_rows_repaired_v1", "1") {
+		if _, err := c.repairCollidingCrawlerSeenSourcesOnce(ctx); err != nil {
+			return err
+		}
+	}
+	if tgLocalFiles != 0 {
+		if err := c.migrateTelegramVideoDirectories(ctx); err != nil {
+			return err
+		}
+	}
+	if markerMissing(adminInitializedSetting, "1") {
+		if err := c.migrateAdminSetup(ctx); err != nil {
+			return err
+		}
+	}
+	if markerMissing(userVideoReactionsMigrationKey, "1") {
+		if err := c.migrateUserVideoReactions(ctx); err != nil {
+			return err
+		}
+	}
+	if markerMissing(userVideoSeenBackfillKey, "1") {
+		if err := c.migrateUserVideoSeen(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Catalog) ensureIndexExact(ctx context.Context, name, statement string) error {
+	var existing string
+	err := c.db.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'index' AND name = ?`, name).Scan(&existing)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("inspect index %s: %w", name, err)
+	}
+	if existing == statement {
+		return nil
+	}
+	if existing != "" {
+		if _, err := c.db.ExecContext(ctx, `DROP INDEX IF EXISTS `+name); err != nil {
+			return fmt.Errorf("drop outdated index %s: %w", name, err)
+		}
+	}
+	if _, err := c.db.ExecContext(ctx, statement); err != nil {
+		return fmt.Errorf("create index %s: %w", name, err)
+	}
+	return nil
+}
 
 func (c *Catalog) migrate(ctx context.Context) error {
 	if err := c.addColumnIfMissing(ctx, "scans", "result", "TEXT"); err != nil {
@@ -283,28 +602,24 @@ CREATE TABLE IF NOT EXISTS deleted_videos (
 	if err := c.requeueInactivePreviews(ctx); err != nil {
 		return err
 	}
-	if _, err := c.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_videos_content_hash ON videos(content_hash)`); err != nil {
-		return err
+	// Drop superseded prefix/unused indexes to cut write amplification.
+	for _, dropIdx := range []string{
+		`DROP INDEX IF EXISTS idx_videos_content_hash`,
+		`DROP INDEX IF EXISTS idx_videos_sampled_sha256`,
+		`DROP INDEX IF EXISTS idx_videos_file_name_size`,
+		`DROP INDEX IF EXISTS idx_videos_hidden`,
+		`DROP INDEX IF EXISTS idx_videos_last_viewed`,
+		`DROP INDEX IF EXISTS idx_videos_hot`,
+		`DROP INDEX IF EXISTS idx_video_tags_video`,
+	} {
+		if _, err := c.db.ExecContext(ctx, dropIdx); err != nil {
+			return err
+		}
 	}
 	if _, err := c.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_videos_content_hash_created ON videos(content_hash, created_at, id)`); err != nil {
 		return err
 	}
-	if _, err := c.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_videos_sampled_sha256 ON videos(size_bytes, sampled_sha256)`); err != nil {
-		return err
-	}
 	if _, err := c.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_videos_sampled_sha256_created ON videos(size_bytes, sampled_sha256, created_at, id)`); err != nil {
-		return err
-	}
-	if _, err := c.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_videos_hidden ON videos(hidden)`); err != nil {
-		return err
-	}
-	if _, err := c.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_videos_last_viewed ON videos(last_viewed_at DESC)`); err != nil {
-		return err
-	}
-	if _, err := c.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_videos_hot ON videos(likes DESC, last_liked_at DESC, published_at DESC)`); err != nil {
-		return err
-	}
-	if _, err := c.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_videos_file_name_size ON videos(file_name, size_bytes)`); err != nil {
 		return err
 	}
 	if _, err := c.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_videos_file_name_size_created ON videos(file_name, size_bytes, created_at, id)`); err != nil {
@@ -320,6 +635,9 @@ CREATE TABLE IF NOT EXISTS deleted_videos (
 		return err
 	}
 	if err := c.ensureGenerationWorkIndexes(ctx); err != nil {
+		return err
+	}
+	if err := c.ensurePerformanceIndexes(ctx); err != nil {
 		return err
 	}
 	if _, err := c.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_deleted_videos_drive_file ON deleted_videos(drive_id, file_id)`); err != nil {
@@ -338,9 +656,6 @@ CREATE TABLE IF NOT EXISTS deleted_videos (
 		return err
 	}
 	if err := c.removeAutomaticTaggingArtifacts(ctx); err != nil {
-		return err
-	}
-	if err := c.clearVolatileOneDriveThumbnails(ctx); err != nil {
 		return err
 	}
 	if err := c.clearRemoteP123ThumbnailsOnce(ctx); err != nil {
@@ -380,10 +695,74 @@ CREATE TABLE IF NOT EXISTS deleted_videos (
 	if err := c.addColumnIfMissing(ctx, "admin_sessions", "user_id", "INTEGER DEFAULT 0"); err != nil {
 		return err
 	}
+	if _, err := c.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_admin_sessions_user ON admin_sessions(user_id)`); err != nil {
+		return err
+	}
 	// video_content_samples 是被废弃的内容采样实验遗留表，代码已无引用；
 	// 现行内容级查重使用 videos.content_signature 中的感知签名（mediasig）。
 	if _, err := c.db.ExecContext(ctx, `DROP TABLE IF EXISTS video_content_samples`); err != nil {
 		return err
+	}
+	return nil
+}
+
+func (c *Catalog) ensurePerformanceIndexes(ctx context.Context) error {
+	outdatedSigFmtIdx := fmt.Sprintf(
+		`CREATE INDEX idx_videos_outdated_sig_fmt ON videos(id) WHERE media_status = 'ready' AND content_signature IS NOT NULL AND hex(substr(content_signature, 1, 1)) != '%02X'`,
+		mediasig.SignatureFormat,
+	)
+	outdatedSigNilIdx := fmt.Sprintf(
+		`CREATE INDEX idx_videos_outdated_sig_nil ON videos(id) WHERE media_status = 'ready' AND content_signature IS NULL AND COALESCE(duration_seconds, 0) >= %d`,
+		int(mediasig.MinDuration/time.Second),
+	)
+	for _, dropIdx := range []string{
+		`DROP INDEX IF EXISTS idx_videos_outdated_sig`,
+		`DROP INDEX IF EXISTS idx_videos_remote_thumbs`,
+	} {
+		if _, err := c.db.ExecContext(ctx, dropIdx); err != nil {
+			return err
+		}
+	}
+	for _, idx := range []struct{ name, stmt string }{
+		{"idx_videos_outdated_sig_fmt", outdatedSigFmtIdx},
+		{"idx_videos_outdated_sig_nil", outdatedSigNilIdx},
+	} {
+		if err := c.ensureIndexExact(ctx, idx.name, idx.stmt); err != nil {
+			return err
+		}
+	}
+	for _, stmt := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_videos_visible_id ON videos(id) WHERE COALESCE(hidden, 0) = 0`,
+		`CREATE INDEX IF NOT EXISTS idx_videos_non_public ON videos(id) WHERE is_canonical != 1 OR COALESCE(hidden, 0) != 0`,
+		`CREATE INDEX IF NOT EXISTS idx_videos_signed_duration ON videos(duration_seconds, created_at, id) WHERE COALESCE(hidden, 0) = 0 AND COALESCE(file_id, '') != '' AND COALESCE(previous_sampled_sha256, '') = '' AND content_signature IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_videos_stale_media ON videos(COALESCE(media_retries, 0) > 0 DESC, created_at ASC, id ASC) WHERE media_status = 'stale' AND COALESCE(hidden, 0) = 0 AND is_canonical = 1`,
+		`CREATE INDEX IF NOT EXISTS idx_videos_failed_thumb ON videos(drive_id) WHERE thumbnail_status = 'failed'`,
+		`CREATE INDEX IF NOT EXISTS idx_videos_failed_media ON videos(drive_id) WHERE preview_status = 'failed' OR media_status = 'failed'`,
+		`CREATE INDEX IF NOT EXISTS idx_videos_failed_fp ON videos(drive_id) WHERE fingerprint_status = 'failed'`,
+		`CREATE INDEX IF NOT EXISTS idx_videos_deferred_gen ON videos(drive_id, generation_after) WHERE generation_after > 0`,
+		`CREATE INDEX IF NOT EXISTS idx_videos_inactive_previews ON videos(id) WHERE COALESCE(preview_status, 'pending') IN ('skipped', 'disabled')`,
+		`CREATE INDEX IF NOT EXISTS idx_videos_remote_http ON videos(id) WHERE substr(lower(COALESCE(thumbnail_url, '')), 1, 7) = 'http://'`,
+		`CREATE INDEX IF NOT EXISTS idx_videos_remote_https ON videos(id) WHERE substr(lower(COALESCE(thumbnail_url, '')), 1, 8) = 'https://'`,
+		`CREATE INDEX IF NOT EXISTS idx_videos_zero_size_visible ON videos(drive_id, id) WHERE COALESCE(size_bytes, 0) <= 0 AND COALESCE(hidden, 0) = 0`,
+		`CREATE INDEX IF NOT EXISTS idx_videos_missing_thumb_ts ON videos(id) WHERE COALESCE(thumbnail_url, '') != '' AND COALESCE(thumbnail_updated_at, 0) = 0`,
+		`CREATE INDEX IF NOT EXISTS idx_videos_missing_preview_ts ON videos(id) WHERE COALESCE(preview_local, '') != '' AND COALESCE(preview_status, 'pending') = 'ready' AND COALESCE(preview_updated_at, 0) = 0`,
+		`CREATE INDEX IF NOT EXISTS idx_video_tags_tag_video ON video_tags(tag_id, video_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_video_tags_crawler ON video_tags(tag_id) WHERE lower(trim(COALESCE(source, ''))) = 'crawler'`,
+		`CREATE INDEX IF NOT EXISTS idx_video_tags_retired_source ON video_tags(video_id, tag_id) WHERE lower(trim(COALESCE(source, ''))) IN ('series', 'propagated', 'llm')`,
+		`CREATE INDEX IF NOT EXISTS idx_video_dedup_vid_rep ON video_dedup_representatives(video_id, representative_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_video_dedup_non_self ON video_dedup_representatives(video_id, representative_id) WHERE representative_id != video_id`,
+		`CREATE INDEX IF NOT EXISTS idx_deleted_videos_active_deleted_at ON deleted_videos(deleted_at DESC, id) WHERE COALESCE(restore_requested, 0) = 0`,
+		`CREATE INDEX IF NOT EXISTS idx_deleted_videos_duplicate ON deleted_videos(id) WHERE reason = 'duplicate'`,
+		`CREATE INDEX IF NOT EXISTS idx_user_video_events_user_positive ON user_video_events(user_id, created_at DESC, id DESC) WHERE kind != 'skip'`,
+		`CREATE INDEX IF NOT EXISTS idx_duplicate_reviews_pending ON duplicate_reviews(first_seen_at DESC, left_video_id, right_video_id) WHERE status = 'pending'`,
+		`CREATE INDEX IF NOT EXISTS idx_duplicate_reviews_right ON duplicate_reviews(right_video_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_remote_upload_jobs_completed_video ON remote_upload_jobs(completed_video_id) WHERE completed_video_id != ''`,
+		`CREATE TRIGGER IF NOT EXISTS cleanup_video_tags_after_video_delete AFTER DELETE ON videos BEGIN DELETE FROM video_tags WHERE video_id = OLD.id; END`,
+		`CREATE TRIGGER IF NOT EXISTS cleanup_user_video_seen_after_video_delete AFTER DELETE ON videos BEGIN DELETE FROM user_video_seen WHERE video_id = OLD.id; END`,
+	} {
+		if _, err := c.db.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -444,6 +823,27 @@ func (c *Catalog) removeRetiredTagRuleFields(ctx context.Context) error {
 // normalizeStoredTagSources 将 Telegram 来源标签归为自动生成，旧内置标签归为自定义，
 // 保留规则和关联。video_tags.source 独立记录 auto/manual/crawler/telegram 等关联来源。
 func (c *Catalog) normalizeStoredTagSources(ctx context.Context) error {
+	var needsWork int
+	if err := c.db.QueryRowContext(ctx, `
+SELECT EXISTS (
+         SELECT 1 FROM tags
+          WHERE source IS NULL
+             OR source != CASE
+                WHEN lower(trim(COALESCE(origin, ''))) = 'telegram' THEN 'generated'
+                WHEN lower(trim(COALESCE(source, ''))) IN ('system', 'builtin', 'user') THEN 'user'
+                ELSE 'generated'
+             END
+       )
+    OR EXISTS (
+         SELECT 1 FROM settings
+          WHERE key IN ('tags.builtin_pack_enabled', 'tags.builtin_pack_initialized_v1', 'tags.av_code_matching_disabled')
+       )`).Scan(&needsWork); err != nil {
+		return fmt.Errorf("check tag sources: %w", err)
+	}
+	if needsWork == 0 {
+		return nil
+	}
+
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -509,7 +909,8 @@ func (c *Catalog) normalizeRetiredVideoTagSources(ctx context.Context) error {
 	rows, err := c.db.QueryContext(ctx, `
 SELECT DISTINCT video_id
   FROM video_tags
- WHERE lower(trim(COALESCE(source, ''))) = 'llm'`)
+ WHERE lower(trim(COALESCE(source, ''))) IN ('series', 'propagated', 'llm')
+   AND lower(trim(COALESCE(source, ''))) = 'llm'`)
 	if err != nil {
 		return err
 	}
@@ -686,67 +1087,178 @@ WHEN OLD.id IS NOT NEW.id
 	OR COALESCE(OLD.size_bytes, 0) IS NOT COALESCE(NEW.size_bytes, 0)
 	OR COALESCE(OLD.file_name, '') IS NOT COALESCE(NEW.file_name, '')
 	OR OLD.created_at IS NOT NEW.created_at`
-	triggerSQL := `
-DROP TRIGGER IF EXISTS maintain_video_canonical_after_insert;
-DROP TRIGGER IF EXISTS maintain_video_canonical_after_update;
-DROP TRIGGER IF EXISTS maintain_video_canonical_after_delete;
-DROP TRIGGER IF EXISTS maintain_video_representatives_after_insert;
-DROP TRIGGER IF EXISTS maintain_video_representatives_after_update;
-DROP TRIGGER IF EXISTS maintain_video_representatives_after_delete;
-
-CREATE TRIGGER maintain_video_canonical_after_insert
+	triggers := []struct{ name, sql string }{
+		{
+			"maintain_video_canonical_after_insert",
+			`CREATE TRIGGER maintain_video_canonical_after_insert
 AFTER INSERT ON videos
 BEGIN
 	UPDATE videos
 	   SET is_canonical = ` + canonicalValueSQL + `
 	 WHERE ` + canonicalRowsMatchingNewVideoSQL + `
 	   AND is_canonical != ` + canonicalValueSQL + `;
-END;
-
-CREATE TRIGGER maintain_video_canonical_after_update
+END`,
+		},
+		{
+			"maintain_video_canonical_after_update",
+			`CREATE TRIGGER maintain_video_canonical_after_update
 ` + dedupUpdateSQL + `
 BEGIN
 	UPDATE videos
 	   SET is_canonical = ` + canonicalValueSQL + `
 	 WHERE (` + canonicalRowsMatchingOldVideoSQL + ` OR ` + canonicalRowsMatchingNewVideoSQL + `)
 	   AND is_canonical != ` + canonicalValueSQL + `;
-END;
-
-CREATE TRIGGER maintain_video_canonical_after_delete
+END`,
+		},
+		{
+			"maintain_video_canonical_after_delete",
+			`CREATE TRIGGER maintain_video_canonical_after_delete
 AFTER DELETE ON videos
 BEGIN
 	UPDATE videos
 	   SET is_canonical = ` + canonicalValueSQL + `
 	 WHERE ` + canonicalRowsMatchingOldVideoSQL + `
 	   AND is_canonical != ` + canonicalValueSQL + `;
-END;
-
-CREATE TRIGGER maintain_video_representatives_after_insert
+END`,
+		},
+		{
+			"maintain_video_representatives_after_insert",
+			`CREATE TRIGGER maintain_video_representatives_after_insert
 AFTER INSERT ON videos
 BEGIN
 ` + insertRepresentativeRefreshSQL + `
-END;
-
-CREATE TRIGGER maintain_video_representatives_after_update
+END`,
+		},
+		{
+			"maintain_video_representatives_after_update",
+			`CREATE TRIGGER maintain_video_representatives_after_update
 ` + dedupUpdateSQL + `
 BEGIN
 ` + updateRepresentativeRefreshSQL + `
-END;
-
-CREATE TRIGGER maintain_video_representatives_after_delete
+END`,
+		},
+		{
+			"maintain_video_representatives_after_delete",
+			`CREATE TRIGGER maintain_video_representatives_after_delete
 AFTER DELETE ON videos
 BEGIN
 ` + deleteRepresentativeRefreshSQL + `
-END;
-`
-	if _, err := c.db.ExecContext(ctx, triggerSQL); err != nil {
-		return fmt.Errorf("install canonical video triggers: %w", err)
+END`,
+		},
 	}
 
+	existingTriggers := make(map[string]string, len(triggers))
+	if tRows, err := c.db.QueryContext(ctx, `SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'trigger' AND name IN (
+		'maintain_video_canonical_after_insert',
+		'maintain_video_canonical_after_update',
+		'maintain_video_canonical_after_delete',
+		'maintain_video_representatives_after_insert',
+		'maintain_video_representatives_after_update',
+		'maintain_video_representatives_after_delete'
+	)`); err == nil {
+		for tRows.Next() {
+			var name, def string
+			if scanErr := tRows.Scan(&name, &def); scanErr == nil {
+				existingTriggers[name] = def
+			}
+		}
+		_ = tRows.Close()
+	}
+	triggersNeedUpdate := false
+	for _, trg := range triggers {
+		if existingTriggers[trg.name] != trg.sql {
+			triggersNeedUpdate = true
+			break
+		}
+	}
+	if triggersNeedUpdate {
+		var sb strings.Builder
+		for _, trg := range triggers {
+			sb.WriteString("DROP TRIGGER IF EXISTS ")
+			sb.WriteString(trg.name)
+			sb.WriteString(";\n")
+		}
+		for _, trg := range triggers {
+			sb.WriteString(trg.sql)
+			sb.WriteString(";\n")
+		}
+		if _, err := c.db.ExecContext(ctx, sb.String()); err != nil {
+			return fmt.Errorf("install canonical video triggers: %w", err)
+		}
+	}
+
+	if err := c.ensureCanonicalMarkersOnly(ctx); err != nil {
+		return err
+	}
+	// This legacy index makes SQLite prefer a full visible-row scan followed by
+	// a temporary sort over the canonical expression indexes below.
+	if _, err := c.db.ExecContext(ctx, `
+DROP INDEX IF EXISTS idx_videos_visible_pub;
+DROP INDEX IF EXISTS idx_videos_canonical_hot_ready;
+DROP INDEX IF EXISTS idx_videos_canonical_recent_ready;
+`); err != nil {
+		return fmt.Errorf("drop superseded visible video index: %w", err)
+	}
+
+	for _, idx := range []struct{ name, stmt string }{
+		{
+			"idx_videos_canonical_id",
+			`CREATE INDEX idx_videos_canonical_id ON videos(id, drive_id) WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0`,
+		},
+		{
+			"idx_videos_canonical_cover",
+			`CREATE INDEX idx_videos_canonical_cover ON videos(drive_id, id) WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0`,
+		},
+		{
+			"idx_videos_canonical_id_ready",
+			`CREATE INDEX idx_videos_canonical_id_ready ON videos(id, CASE WHEN COALESCE(thumbnail_url, '') != '' THEN 1 ELSE 0 END, published_at, drive_id) WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0`,
+		},
+		{
+			"idx_videos_canonical_drive_parent_order",
+			`CREATE INDEX idx_videos_canonical_drive_parent_order ON videos(drive_id, parent_id, id, file_name, title, dir_name, created_at) WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0`,
+		},
+		{
+			"idx_videos_canonical_latest",
+			`CREATE INDEX idx_videos_canonical_latest ON videos(published_at DESC, id ASC, drive_id) WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0`,
+		},
+		{
+			"idx_videos_canonical_latest_ready",
+			`CREATE INDEX idx_videos_canonical_latest_ready ON videos(CASE WHEN COALESCE(thumbnail_url, '') != '' THEN 0 ELSE 1 END, published_at DESC, id ASC, drive_id) WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0`,
+		},
+		{
+			"idx_videos_canonical_hot",
+			`CREATE INDEX idx_videos_canonical_hot ON videos(likes DESC, COALESCE(last_liked_at, 0) DESC, published_at DESC, id ASC, drive_id) WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0`,
+		},
+		{
+			"idx_videos_canonical_recent",
+			`CREATE INDEX idx_videos_canonical_recent ON videos(COALESCE(last_viewed_at, 0) DESC, published_at DESC, id ASC, drive_id) WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0`,
+		},
+		{
+			"idx_videos_canonical_drive_latest",
+			`CREATE INDEX idx_videos_canonical_drive_latest ON videos(drive_id, published_at DESC, id ASC) WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0`,
+		},
+		{
+			"idx_videos_canonical_author",
+			`CREATE INDEX idx_videos_canonical_author ON videos(author COLLATE NOCASE, published_at DESC, id ASC) WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0 AND COALESCE(author, '') != ''`,
+		},
+		{
+			"idx_videos_canonical_drive_dirpath",
+			`CREATE INDEX idx_videos_canonical_drive_dirpath ON videos(drive_id, dir_path, published_at DESC, id ASC) WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0 AND dir_path != ''`,
+		},
+	} {
+		if err := c.ensureIndexExact(ctx, idx.name, idx.stmt); err != nil {
+			return fmt.Errorf("create canonical video index: %w", err)
+		}
+	}
+	return nil
+}
+
+func (c *Catalog) ensureCanonicalMarkersOnly(ctx context.Context) error {
 	if err := c.normalizeVideoContentHashesOnce(ctx); err != nil {
 		return err
 	}
 
+	canonicalValueSQL := `CASE WHEN ` + dynamicUniqueVideoWhereSQL + ` THEN 1 ELSE 0 END`
 	marker, err := c.GetSetting(ctx, canonicalMaterializationMarker, "")
 	if err != nil {
 		return fmt.Errorf("read canonical materialization marker: %w", err)
@@ -794,41 +1306,6 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.upd
 		}
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("commit dedup representative backfill: %w", err)
-		}
-	}
-	// This legacy index makes SQLite prefer a full visible-row scan followed by
-	// a temporary sort over the canonical expression indexes below.
-	if _, err := c.db.ExecContext(ctx, `
-DROP INDEX IF EXISTS idx_videos_visible_pub;
-DROP INDEX IF EXISTS idx_videos_canonical_hot_ready;
-DROP INDEX IF EXISTS idx_videos_canonical_recent_ready;
-`); err != nil {
-		return fmt.Errorf("drop superseded visible video index: %w", err)
-	}
-
-	for _, stmt := range []string{
-		`CREATE INDEX IF NOT EXISTS idx_videos_canonical_id
-			ON videos(id)
-			WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0`,
-		`CREATE INDEX IF NOT EXISTS idx_videos_canonical_latest
-			ON videos(published_at DESC, id ASC)
-			WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0`,
-		`CREATE INDEX IF NOT EXISTS idx_videos_canonical_latest_ready
-			ON videos(
-				CASE WHEN COALESCE(thumbnail_url, '') != '' THEN 0 ELSE 1 END,
-				published_at DESC,
-				id ASC
-			)
-			WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0`,
-		`CREATE INDEX IF NOT EXISTS idx_videos_canonical_author
-			ON videos(author COLLATE NOCASE, published_at DESC, id ASC)
-			WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0 AND COALESCE(author, '') != ''`,
-		`CREATE INDEX IF NOT EXISTS idx_videos_canonical_drive_dirpath
-			ON videos(drive_id, dir_path, published_at DESC, id ASC)
-			WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0 AND dir_path != ''`,
-	} {
-		if _, err := c.db.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("create canonical video index: %w", err)
 		}
 	}
 	return nil
@@ -1317,23 +1794,29 @@ func (c *Catalog) clearRemoteP123ThumbnailsOnce(ctx context.Context) error {
 func (c *Catalog) clearRemoteThumbnails(ctx context.Context) error {
 	// 不再使用网盘侧返回的远程缩略图。清空历史 http/https thumbnail_url 后，
 	// 封面 worker 会重新从视频中间帧生成本地 /p/thumb/<id>。
-	res, err := c.db.ExecContext(ctx, `
+	now := time.Now().UnixMilli()
+	var total int64
+	for _, cond := range []string{
+		`substr(lower(COALESCE(thumbnail_url, '')), 1, 7) = 'http://'`,
+		`substr(lower(COALESCE(thumbnail_url, '')), 1, 8) = 'https://'`,
+	} {
+		res, err := c.db.ExecContext(ctx, `
 UPDATE videos
    SET thumbnail_url = '',
 	   thumbnail_updated_at = 0,
        thumbnail_status = 'pending',
        thumbnail_failures = 0,
        updated_at = ?
- WHERE (
-       lower(COALESCE(thumbnail_url, '')) LIKE 'http://%'
-       OR lower(COALESCE(thumbnail_url, '')) LIKE 'https://%'
-   )
-`, time.Now().UnixMilli())
-	if err != nil {
-		return err
+ WHERE `+cond, now)
+		if err != nil {
+			return err
+		}
+		if affected, err := res.RowsAffected(); err == nil {
+			total += affected
+		}
 	}
-	if affected, err := res.RowsAffected(); err == nil && affected > 0 {
-		applog.Info(ctx, "cleared remote thumbnails for local regeneration", "component", applog.ComponentCatalog, "stage", "migrate", "affected", affected)
+	if total > 0 {
+		applog.Info(ctx, "cleared remote thumbnails for local regeneration", "component", applog.ComponentCatalog, "stage", "migrate", "affected", total)
 	}
 	return nil
 }
@@ -1348,7 +1831,7 @@ UPDATE videos
    AND EXISTS (
 	 SELECT 1
 	   FROM drives
-	  WHERE drives.id = videos.drive_id
+	  WHERE drives.id = +videos.drive_id
    )
 `, hiddenForInvalidSize, time.Now().UnixMilli())
 	return err

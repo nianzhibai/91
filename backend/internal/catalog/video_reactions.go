@@ -147,6 +147,7 @@ ON CONFLICT(user_id, video_id) DO UPDATE SET
 	if err := tx.Commit(); err != nil {
 		return VideoReactionResult{}, err
 	}
+	c.catalogVersion.Add(1)
 	return result, nil
 }
 
@@ -236,6 +237,7 @@ UPDATE user_video_reactions
 	if err := tx.Commit(); err != nil {
 		return VideoReactionResult{}, err
 	}
+	c.catalogVersion.Add(1)
 	return result, nil
 }
 

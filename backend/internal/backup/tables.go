@@ -159,7 +159,7 @@ var catalogTables = []catalogTable{
 	{name: "admin_sessions", kind: secretRows, restoreReset: []string{`DELETE FROM main.admin_sessions`}},
 	{name: "banned_login_ips", kind: secretRows},
 	{name: "login_failures", kind: secretRows},
-	{name: "settings", kind: secretRows},
+	{name: "settings", kind: secretRows, restoreReset: []string{`DELETE FROM main.settings WHERE key IN ('catalog.schema_ddl_state', 'tags.stale_json_repaired')`}},
 	{name: "video_shares", kind: secretRows, restoreReset: []string{`DELETE FROM main.video_shares`}},
 	{name: "shorts_feed_sessions", kind: secretRows, restoreReset: []string{`DELETE FROM main.shorts_feed_sessions`}},
 	{name: "telegram_settings", kind: secretRows},

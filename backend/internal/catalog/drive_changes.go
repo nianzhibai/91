@@ -9,6 +9,7 @@ func (c *Catalog) DriveEvents() *driveevents.Hub { return &c.driveEvents }
 // video mutations publish a change for all drives.
 func (c *Catalog) notifyDriveWrite(err *error, driveID string, kinds ...driveevents.Kind) {
 	if *err == nil {
+		c.catalogVersion.Add(1)
 		c.driveEvents.Notify(driveID, false, kinds...)
 	}
 }

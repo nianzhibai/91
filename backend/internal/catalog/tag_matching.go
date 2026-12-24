@@ -278,6 +278,13 @@ func (c *Catalog) MatchTagAssignments(ctx context.Context, title, fileName, auth
 	return matchTagAssignmentsWithMatcher(matcher, title, fileName, author, dirName, ancestorDirNames...), nil
 }
 
+// MatchTagAssignmentsWithMatcher matches video metadata against a prebuilt
+// matcher so bulk callers such as scan reconciliation avoid repeated settings
+// version queries.
+func MatchTagAssignmentsWithMatcher(matcher *tagging.Matcher, title, fileName, author, dirName string, ancestorDirNames ...string) []TagAssignment {
+	return matchTagAssignmentsWithMatcher(matcher, title, fileName, author, dirName, ancestorDirNames...)
+}
+
 func matchTagAssignmentsWithMatcher(matcher *tagging.Matcher, title, fileName, author, dirName string, ancestorDirNames ...string) []TagAssignment {
 	matches := matcher.Match(matchFields(title, fileName, author, dirName, ancestorDirNames...)...)
 	out := make([]TagAssignment, 0, len(matches))

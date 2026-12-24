@@ -66,6 +66,7 @@ func (c *Catalog) InsertScannedVideo(ctx context.Context, v *Video, seenFileIDs 
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
+	c.catalogVersion.Add(1)
 	c.driveEvents.Notify("", false, driveevents.MediaChanged)
 	return true, nil
 }
@@ -134,4 +135,135 @@ ORDER BY created_at ASC, id ASC`, args...)
 		return candidate, nil
 	}
 	return nil, rows.Err()
+}
+
+type sampledDuplicateKey struct {
+	size int64
+	hash string
+}
+
+// DuplicateHashSnapshot tracks exact duplicate keys (content_hash or
+// (size_bytes, sampled_sha256)) shared by more than one live video so scan
+// reconciliation can skip per-row duplicate queries for unchanged unique rows.
+type DuplicateHashSnapshot struct {
+	version       uint64
+	contentHashes map[string]struct{}
+	sampledKeys   map[sampledDuplicateKey]struct{}
+}
+
+// LoadDuplicateHashSnapshot builds the exact-duplicate key index at a single
+// catalog version. Returns (nil, nil) if concurrent writes occurred during load.
+func (c *Catalog) LoadDuplicateHashSnapshot(ctx context.Context) (*DuplicateHashSnapshot, error) {
+	ver := c.CatalogVersion()
+	snap := &DuplicateHashSnapshot{
+		version:       ver,
+		contentHashes: make(map[string]struct{}),
+		sampledKeys:   make(map[sampledDuplicateKey]struct{}),
+	}
+
+	hRows, err := c.db.QueryContext(ctx, `
+SELECT content_hash
+  FROM videos
+ WHERE `+duplicateLookupScope+`
+   AND COALESCE(content_hash, '') != ''
+ GROUP BY content_hash
+HAVING COUNT(*) > 1`)
+	if err != nil {
+		return nil, err
+	}
+	for hRows.Next() {
+		var h string
+		if err := hRows.Scan(&h); err != nil {
+			hRows.Close()
+			return nil, err
+		}
+		snap.contentHashes[h] = struct{}{}
+	}
+	if err := hRows.Err(); err != nil {
+		hRows.Close()
+		return nil, err
+	}
+	_ = hRows.Close()
+
+	sRows, err := c.db.QueryContext(ctx, `
+SELECT size_bytes, sampled_sha256
+  FROM videos
+ WHERE `+duplicateLookupScope+`
+   AND COALESCE(sampled_sha256, '') != ''
+ GROUP BY size_bytes, sampled_sha256
+HAVING COUNT(*) > 1`)
+	if err != nil {
+		return nil, err
+	}
+	for sRows.Next() {
+		var key sampledDuplicateKey
+		if err := sRows.Scan(&key.size, &key.hash); err != nil {
+			sRows.Close()
+			return nil, err
+		}
+		snap.sampledKeys[key] = struct{}{}
+	}
+	if err := sRows.Err(); err != nil {
+		sRows.Close()
+		return nil, err
+	}
+	_ = sRows.Close()
+
+	if c.CatalogVersion() != ver {
+		return nil, nil
+	}
+	return snap, nil
+}
+
+// AdvanceVersion advances the snapshot's tracked version after an expected
+// single-step mutation performed by the owning caller.
+func (d *DuplicateHashSnapshot) AdvanceVersion(before, after uint64) {
+	if d != nil && d.version == before && after == before+1 {
+		d.version = after
+	}
+}
+
+// MarkKeyDirty conservatively marks a newly inserted or updated video's exact
+// keys as potentially duplicated for subsequent rows in the same pass.
+func (d *DuplicateHashSnapshot) MarkKeyDirty(v *Video) {
+	if d == nil || v == nil {
+		return
+	}
+	if h := normalizeContentHash(v.ContentHash); h != "" {
+		d.contentHashes[h] = struct{}{}
+	}
+	if s := normalizeContentHash(v.SampledSHA256); s != "" {
+		d.sampledKeys[sampledDuplicateKey{size: v.Size, hash: s}] = struct{}{}
+	}
+}
+
+// DefinitelyUnique reports whether an unchanged, visible existing video is
+// mathematically guaranteed to have no other matching exact-duplicate partner.
+func (d *DuplicateHashSnapshot) DefinitelyUnique(currentVersion uint64, existing *Video) bool {
+	if d == nil || existing == nil || currentVersion != d.version {
+		return false
+	}
+	// Rows excluded from duplicateLookupScope were not counted in GROUP BY.
+	if existing.Hidden || existing.FileID == "" {
+		return false
+	}
+	if ch := existing.ContentHash; ch != "" {
+		norm := normalizeContentHash(ch)
+		if norm != ch {
+			return false
+		}
+		if _, dup := d.contentHashes[norm]; dup {
+			return false
+		}
+	}
+	if sh := existing.SampledSHA256; sh != "" {
+		norm := normalizeContentHash(sh)
+		if norm != sh {
+			return false
+		}
+		if _, dup := d.sampledKeys[sampledDuplicateKey{size: existing.Size, hash: norm}]; dup {
+			return false
+		}
+	}
+	return true
 }

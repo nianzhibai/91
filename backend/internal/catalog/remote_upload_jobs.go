@@ -526,6 +526,7 @@ UPDATE remote_upload_jobs
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	c.catalogVersion.Add(1)
 	video.Tags = labels
 	return nil
 }

@@ -1,6 +1,9 @@
 package catalog
 
-import "context"
+import (
+	"context"
+	"strings"
+)
 
 // videos.dir_path is the "/"-joined chain of directories between the drive's
 // scan root and the video, stored so keyword search can match folder names
@@ -43,10 +46,38 @@ func (c *Catalog) addVideoDirPathColumn(ctx context.Context) error {
 	return err
 }
 
-// ensureVideoDirPathTriggers recreates the triggers on every open so they
-// always carry the current definition; a videos table rebuild also drops them.
+// ensureVideoDirPathTriggers creates or updates the dir_path triggers only
+// when their definition differs from sqlite_master, avoiding DDL writes on
+// every startup while keeping older/rebuilt schemas current.
 func (c *Catalog) ensureVideoDirPathTriggers(ctx context.Context) error {
-	sync := `UPDATE videos SET dir_path = ` + videoDirPathSQL("NEW") + ` WHERE id = NEW.id;`
+	dirExpr := videoDirPathSQL("NEW")
+	sync := `UPDATE videos SET dir_path = ` + dirExpr + ` WHERE id = NEW.id AND dir_path != ` + dirExpr + `;`
+	insertSQL := `CREATE TRIGGER sync_video_dir_path_on_insert AFTER INSERT ON videos WHEN NEW.dir_path = '' AND (COALESCE(NEW.ancestor_dir_names, '') != '' OR COALESCE(NEW.dir_name, '') != '') BEGIN ` + sync + ` END`
+	updateSQL := `CREATE TRIGGER sync_video_dir_path_on_update AFTER UPDATE OF ancestor_dir_names, dir_name, parent_id, drive_id ON videos BEGIN ` + sync + ` END`
+
+	existing := map[string]string{}
+	rows, err := c.db.QueryContext(ctx, `SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'trigger' AND name IN ('sync_video_dir_path_on_insert', 'sync_video_dir_path_on_update')`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var name, def string
+		if err := rows.Scan(&name, &def); err != nil {
+			rows.Close()
+			return err
+		}
+		existing[name] = def
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	if existing["sync_video_dir_path_on_insert"] == insertSQL && existing["sync_video_dir_path_on_update"] == updateSQL {
+		return nil
+	}
+
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -55,12 +86,33 @@ func (c *Catalog) ensureVideoDirPathTriggers(ctx context.Context) error {
 	for _, statement := range []string{
 		`DROP TRIGGER IF EXISTS sync_video_dir_path_on_insert`,
 		`DROP TRIGGER IF EXISTS sync_video_dir_path_on_update`,
-		`CREATE TRIGGER sync_video_dir_path_on_insert AFTER INSERT ON videos BEGIN ` + sync + ` END`,
-		`CREATE TRIGGER sync_video_dir_path_on_update AFTER UPDATE OF ancestor_dir_names, dir_name, parent_id, drive_id ON videos BEGIN ` + sync + ` END`,
+		insertSQL,
+		updateSQL,
 	} {
 		if _, err := tx.ExecContext(ctx, statement); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+// computeVideoDirPath derives videos.dir_path in Go for rows with a stored
+// ancestor_dir_names chain so normal UpsertVideo inserts avoid firing a
+// post-insert UPDATE trigger. Returns ("", false) when the fallback depends on
+// drives.root_id so the SQLite trigger derives it authoritatively.
+func computeVideoDirPath(v *Video) (string, bool) {
+	if len(v.AncestorDirNames) == 0 {
+		return "", false
+	}
+	var b strings.Builder
+	for _, seg := range v.AncestorDirNames[1:] {
+		if seg == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte('/')
+		}
+		b.WriteString(seg)
+	}
+	return b.String(), true
 }
