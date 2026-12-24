@@ -141,7 +141,7 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.upd
 		}
 	}
 
-	for _, videoID := range uniqueStrings(videoIDs) {
+	for _, videoID := range uniqueExactStrings(videoIDs) {
 		manual := hasManualTagsTx(ctx, tx, videoID)
 		if err := syncVideoTagsJSONTx(ctx, tx, videoID, manual); err != nil {
 			return err

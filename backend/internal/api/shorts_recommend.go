@@ -36,9 +36,10 @@ type shortsRecommendBatch struct {
 // recommendation sessions share one TTL and LRU eviction lifecycle.
 type shortsFeedEntry struct {
 	*catalog.ShortsFeedSnapshot
-	mu        sync.Mutex
-	lastTouch time.Time
-	states    map[int64]*shortsRecommendSession
+	mu                 sync.Mutex
+	lastPersistedTouch time.Time
+	pendingTouch       time.Time
+	states             map[int64]*shortsRecommendSession
 }
 
 func (e *shortsFeedEntry) shouldTouch(now time.Time, interval time.Duration) bool {
@@ -47,11 +48,31 @@ func (e *shortsFeedEntry) shouldTouch(now time.Time, interval time.Duration) boo
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !e.lastTouch.IsZero() && now.Sub(e.lastTouch) < interval {
+	if !e.lastPersistedTouch.IsZero() && now.Sub(e.lastPersistedTouch) < interval {
+		if now.After(e.pendingTouch) {
+			e.pendingTouch = now
+		}
 		return false
 	}
-	e.lastTouch = now
+	e.lastPersistedTouch = now
+	e.pendingTouch = time.Time{}
 	return true
+}
+
+func (e *shortsFeedEntry) takePendingTouch() (time.Time, bool) {
+	if e == nil {
+		return time.Time{}, false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.pendingTouch.IsZero() || !e.pendingTouch.After(e.lastPersistedTouch) {
+		e.pendingTouch = time.Time{}
+		return time.Time{}, false
+	}
+	ts := e.pendingTouch
+	e.lastPersistedTouch = ts
+	e.pendingTouch = time.Time{}
+	return ts, true
 }
 
 func (e *shortsFeedEntry) session(userID int64, create bool) *shortsRecommendSession {

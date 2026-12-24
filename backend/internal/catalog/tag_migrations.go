@@ -10,13 +10,18 @@ import (
 	"time"
 
 	"github.com/nianzhibai/91/backend/internal/applog"
+	"github.com/nianzhibai/91/backend/internal/dedupe"
 	"github.com/nianzhibai/91/backend/internal/mediasig"
 	"github.com/nianzhibai/91/backend/internal/tagging"
 )
 
 const (
-	catalogSchemaDDLStateKey = "catalog.schema_ddl_state"
-	catalogSchemaDDLVersion  = 6
+	catalogSchemaDDLStateKey              = "catalog.schema_ddl_state"
+	catalogSchemaDDLVersion               = 7
+	durationBackfillFinishRoundMarker     = "videos.duration_backfill.finish_round.v1"
+	thumbnailStatusReconciledMarker       = "videos.thumbnail_status.url_present_to_ready_migrated"
+	failedThumbReadyPreviewRequeuedMarker = "videos.failed_thumbnail.ready_preview_requeued_v2"
+	remoteP123ThumbnailsClearedMarker     = "videos.p123.remote_thumbnails_cleared"
 )
 
 func formatSchemaDDLToken(schemaVersion int64) string {
@@ -80,28 +85,45 @@ SELECT
   EXISTS(SELECT 1 FROM tags t WHERE lower(trim(COALESCE(t.source, ''))) = 'generated' AND lower(trim(COALESCE(t.origin, ''))) NOT IN ('crawler', 'telegram')),
   EXISTS(SELECT 1 FROM settings WHERE key IN ('tags.auto_generate_enabled', 'tags.retag.v2_done', 'tags.maintenance.last_run_ms')),
   EXISTS(SELECT 1 FROM telegram_local_files),
+  EXISTS(SELECT 1 FROM duplicate_asset_cleanup_jobs j JOIN videos v ON v.id = j.video_id),
+  EXISTS(SELECT 1 FROM merged_videos m JOIN videos v ON v.id = m.video_id),
+  EXISTS(SELECT 1 FROM drives WHERE kind = 'p123') AND NOT EXISTS(SELECT 1 FROM settings WHERE key = '%s' AND trim(value) = '1'),
   (SELECT COUNT(*) FROM settings WHERE (key, trim(value)) IN (
-    ('videos.duration_backfill.finish_round.v1', '1'),
-    ('videos.thumbnail_status.reconciled_v1', '1'),
-    ('videos.failed_thumbnails_with_ready_preview.requeued_v1', '1'),
-    ('videos.sampled_sha256.scheme', 's2:'),
-    ('videos.content_hash.normalized', '1'),
-    ('videos.is_canonical.v4', '1'),
-    ('videos.dedup_representatives.v4', '1'),
-    ('videos.p123.remote_thumbnails_cleared', '1'),
-    ('videos.crawler_author.synthetic_cleared_v1', '1'),
-    ('videos.scanner_author.parsed_cleared_v1', '1'),
-    ('videos.crawler_published_at.aligned_v1', '1'),
-    ('crawler_seen_sources.colliding_rows_repaired_v1', '1'),
-    ('tags.stale_json_repaired', '1'),
+    ('%s', '1'),
+    ('%s', '1'),
+    ('%s', '1'),
+    ('%s', '%s'),
+    ('%s', '1'),
+    ('%s', '1'),
+    ('%s', '1'),
+    ('%s', '1'),
+    ('%s', '1'),
+    ('%s', '1'),
+    ('%s', '1'),
+    ('%s', '1'),
     ('%s', '1'),
     ('%s', '1'),
     ('%s', '1')
   ))`,
 		mediasig.SignatureFormat, minDurSec,
-		adminInitializedSetting, userVideoReactionsMigrationKey, userVideoSeenBackfillKey)
+		remoteP123ThumbnailsClearedMarker,
+		durationBackfillFinishRoundMarker,
+		thumbnailStatusReconciledMarker,
+		failedThumbReadyPreviewRequeuedMarker,
+		sampledFingerprintSchemeKey, dedupe.SampledFingerprintPrefix,
+		contentHashNormalizationMarker,
+		canonicalMaterializationMarker,
+		dedupRepresentativesMarker,
+		settingCrawlerSyntheticAuthorsCleaned,
+		settingScannerParsedAuthorsCleaned,
+		settingCrawlerPublishedAtAligned,
+		settingCrawlerPrefixCollisionRepaired,
+		staleTagJSONRepairedMarker,
+		adminInitializedSetting,
+		userVideoReactionsMigrationKey,
+		userVideoSeenBackfillKey)
 
-	const totalExpectedMarkers = 16
+	const totalExpectedMarkers = 15
 	var (
 		outdatedSigFmt, outdatedSigNil          int
 		missingThumbTS, missingPrevTS           int
@@ -109,7 +131,9 @@ SELECT
 		zeroSize, retiredTagSrc, legacyDupDel   int
 		retiredRules, badTagSrc, crawlerOrigin  int
 		retiredGenTags, staleTagSettings        int
-		tgLocalFiles, satisfiedMarkers          int
+		tgLocalFiles, liveCleanupJob, liveAlias int
+		needP123ThumbClear                      int
+		satisfiedMarkers                        int
 	)
 	if err := c.db.QueryRowContext(ctx, probeSQL).Scan(
 		&outdatedSigFmt, &outdatedSigNil,
@@ -118,17 +142,20 @@ SELECT
 		&zeroSize, &retiredTagSrc, &legacyDupDel,
 		&retiredRules, &badTagSrc, &crawlerOrigin,
 		&retiredGenTags, &staleTagSettings,
-		&tgLocalFiles, &satisfiedMarkers,
+		&tgLocalFiles, &liveCleanupJob, &liveAlias,
+		&needP123ThumbClear,
+		&satisfiedMarkers,
 	); err != nil {
 		return err
 	}
 
-	// Fast exit: all 16 one-shot markers present and every guarded condition clean.
+	// Fast exit: all 15 unconditional one-shot markers present and every guarded condition clean.
 	if satisfiedMarkers == totalExpectedMarkers &&
 		(outdatedSigFmt|outdatedSigNil|missingThumbTS|missingPrevTS|
 			inactivePrev|remoteHTTP|remoteHTTPS|zeroSize|retiredTagSrc|
 			legacyDupDel|retiredRules|badTagSrc|crawlerOrigin|
-			retiredGenTags|staleTagSettings|tgLocalFiles) == 0 {
+			retiredGenTags|staleTagSettings|tgLocalFiles|
+			liveCleanupJob|liveAlias|needP123ThumbClear) == 0 {
 		return nil
 	}
 
@@ -137,21 +164,24 @@ SELECT
 		markers = map[string]string{}
 		if mRows, err := c.db.QueryContext(ctx, `
 SELECT key, value FROM settings WHERE key IN (
-	'videos.duration_backfill.finish_round.v1',
-	'videos.thumbnail_status.reconciled_v1',
-	'videos.failed_thumbnails_with_ready_preview.requeued_v1',
-	'videos.sampled_sha256.scheme',
-	'videos.content_hash.normalized',
-	'videos.is_canonical.v4',
-	'videos.dedup_representatives.v4',
-	'videos.p123.remote_thumbnails_cleared',
-	'videos.crawler_author.synthetic_cleared_v1',
-	'videos.scanner_author.parsed_cleared_v1',
-	'videos.crawler_published_at.aligned_v1',
-	'crawler_seen_sources.colliding_rows_repaired_v1',
-	'tags.stale_json_repaired',
-	?, ?, ?
-)`, adminInitializedSetting, userVideoReactionsMigrationKey, userVideoSeenBackfillKey); err == nil {
+	?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+)`,
+			durationBackfillFinishRoundMarker,
+			thumbnailStatusReconciledMarker,
+			failedThumbReadyPreviewRequeuedMarker,
+			sampledFingerprintSchemeKey,
+			contentHashNormalizationMarker,
+			canonicalMaterializationMarker,
+			dedupRepresentativesMarker,
+			settingCrawlerSyntheticAuthorsCleaned,
+			settingScannerParsedAuthorsCleaned,
+			settingCrawlerPublishedAtAligned,
+			settingCrawlerPrefixCollisionRepaired,
+			staleTagJSONRepairedMarker,
+			adminInitializedSetting,
+			userVideoReactionsMigrationKey,
+			userVideoSeenBackfillKey,
+		); err == nil {
 			for mRows.Next() {
 				var k, v string
 				if scanErr := mRows.Scan(&k, &v); scanErr == nil {
@@ -165,6 +195,16 @@ SELECT key, value FROM settings WHERE key IN (
 		return markers != nil && markers[key] != want
 	}
 
+	if liveCleanupJob != 0 {
+		if _, err := c.db.ExecContext(ctx, `DELETE FROM duplicate_asset_cleanup_jobs WHERE video_id IN (SELECT id FROM videos)`); err != nil {
+			return err
+		}
+	}
+	if liveAlias != 0 {
+		if _, err := c.db.ExecContext(ctx, `DELETE FROM merged_videos WHERE video_id IN (SELECT id FROM videos)`); err != nil {
+			return err
+		}
+	}
 	if outdatedSigFmt != 0 || outdatedSigNil != 0 {
 		if err := c.markOutdatedSignaturesStale(ctx); err != nil {
 			return err
@@ -191,7 +231,7 @@ UPDATE videos
 			return err
 		}
 	}
-	if markerMissing("videos.duration_backfill.finish_round.v1", "1") {
+	if markerMissing(durationBackfillFinishRoundMarker, "1") {
 		if err := c.migrateLegacyDurationBackfill(ctx); err != nil {
 			return err
 		}
@@ -206,12 +246,12 @@ UPDATE videos
 			return err
 		}
 	}
-	if markerMissing("videos.thumbnail_status.reconciled_v1", "1") {
+	if markerMissing(thumbnailStatusReconciledMarker, "1") {
 		if err := c.reconcileThumbnailStatusOnce(ctx); err != nil {
 			return err
 		}
 	}
-	if markerMissing("videos.failed_thumbnails_with_ready_preview.requeued_v1", "1") {
+	if markerMissing(failedThumbReadyPreviewRequeuedMarker, "1") {
 		if err := c.requeueFailedThumbnailsWithReadyPreviewOnce(ctx); err != nil {
 			return err
 		}
@@ -221,7 +261,7 @@ UPDATE videos
 			return err
 		}
 	}
-	if markerMissing("videos.sampled_sha256.scheme", "s2:") {
+	if markerMissing(sampledFingerprintSchemeKey, dedupe.SampledFingerprintPrefix) {
 		if err := c.retireLegacyFingerprintsOnce(ctx); err != nil {
 			return err
 		}
@@ -248,12 +288,12 @@ UPDATE videos
 			return err
 		}
 	}
-	if retiredTagSrc != 0 || retiredGenTags != 0 || staleTagSettings != 0 || markerMissing(staleTagJSONRepairedMarker, "1") {
+	if badTagSrc != 0 || retiredTagSrc != 0 || retiredGenTags != 0 || staleTagSettings != 0 || markerMissing(staleTagJSONRepairedMarker, "1") {
 		if err := c.removeAutomaticTaggingArtifacts(ctx); err != nil {
 			return err
 		}
 	}
-	if markerMissing("videos.p123.remote_thumbnails_cleared", "1") {
+	if needP123ThumbClear != 0 {
 		if err := c.clearRemoteP123ThumbnailsOnce(ctx); err != nil {
 			return err
 		}
@@ -268,22 +308,22 @@ UPDATE videos
 			return err
 		}
 	}
-	if markerMissing("videos.crawler_author.synthetic_cleared_v1", "1") {
+	if markerMissing(settingCrawlerSyntheticAuthorsCleaned, "1") {
 		if _, err := c.clearSyntheticCrawlerAuthorsOnce(ctx); err != nil {
 			return err
 		}
 	}
-	if markerMissing("videos.scanner_author.parsed_cleared_v1", "1") {
+	if markerMissing(settingScannerParsedAuthorsCleaned, "1") {
 		if _, err := c.clearScannerParsedAuthorsOnce(ctx); err != nil {
 			return err
 		}
 	}
-	if markerMissing("videos.crawler_published_at.aligned_v1", "1") {
+	if markerMissing(settingCrawlerPublishedAtAligned, "1") {
 		if _, err := c.alignCrawlerPublishedAtWithCreatedAtOnce(ctx); err != nil {
 			return err
 		}
 	}
-	if markerMissing("crawler_seen_sources.colliding_rows_repaired_v1", "1") {
+	if markerMissing(settingCrawlerPrefixCollisionRepaired, "1") {
 		if _, err := c.repairCollidingCrawlerSeenSourcesOnce(ctx); err != nil {
 			return err
 		}
@@ -759,6 +799,8 @@ func (c *Catalog) ensurePerformanceIndexes(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS idx_remote_upload_jobs_completed_video ON remote_upload_jobs(completed_video_id) WHERE completed_video_id != ''`,
 		`CREATE TRIGGER IF NOT EXISTS cleanup_video_tags_after_video_delete AFTER DELETE ON videos BEGIN DELETE FROM video_tags WHERE video_id = OLD.id; END`,
 		`CREATE TRIGGER IF NOT EXISTS cleanup_user_video_seen_after_video_delete AFTER DELETE ON videos BEGIN DELETE FROM user_video_seen WHERE video_id = OLD.id; END`,
+		`DELETE FROM video_tags WHERE NOT EXISTS (SELECT 1 FROM videos WHERE videos.id = video_tags.video_id)`,
+		`DELETE FROM user_video_seen WHERE NOT EXISTS (SELECT 1 FROM videos WHERE videos.id = user_video_seen.video_id)`,
 	} {
 		if _, err := c.db.ExecContext(ctx, stmt); err != nil {
 			return err
@@ -1615,7 +1657,7 @@ func (c *Catalog) addColumnIfMissingReportNew(ctx context.Context, table, column
 //
 // 幂等保证：marker setting 写过就不再跑，避免每次重启都 update 一遍。
 func (c *Catalog) reconcileThumbnailStatusOnce(ctx context.Context) error {
-	const markerKey = "videos.thumbnail_status.url_present_to_ready_migrated"
+	const markerKey = thumbnailStatusReconciledMarker
 	marker, err := c.GetSetting(ctx, markerKey, "")
 	if err != nil {
 		return fmt.Errorf("read %s marker: %w", markerKey, err)
@@ -1676,7 +1718,7 @@ func NormalizeVideoContentHashes(ctx context.Context, db *sql.DB) error {
 // transactionally by UpdatePreviewForSource; the marker prevents a permanently bad
 // source video from being retried on every process restart.
 func (c *Catalog) requeueFailedThumbnailsWithReadyPreviewOnce(ctx context.Context) error {
-	const markerKey = "videos.failed_thumbnail.ready_preview_requeued_v2"
+	const markerKey = failedThumbReadyPreviewRequeuedMarker
 	marker, err := c.GetSetting(ctx, markerKey, "")
 	if err != nil {
 		return fmt.Errorf("read %s marker: %w", markerKey, err)
@@ -1744,7 +1786,7 @@ UPDATE videos
 func (c *Catalog) clearRemoteP123ThumbnailsOnce(ctx context.Context) error {
 	// 123网盘列表返回的缩略图尺寸和稳定性都不适合作为站内封面；清空历史写入的
 	// 远程 URL，让封面 worker 统一从视频直链抽帧生成本地 /p/thumb/<id>。
-	const markerKey = "videos.p123.remote_thumbnails_cleared"
+	const markerKey = remoteP123ThumbnailsClearedMarker
 	marker, err := c.GetSetting(ctx, markerKey, "")
 	if err != nil {
 		return fmt.Errorf("read %s marker: %w", markerKey, err)

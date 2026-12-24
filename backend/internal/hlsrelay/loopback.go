@@ -178,10 +178,19 @@ func (h *Loopback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var peek [len("#EXTM3U")]byte
-	n, readErr := io.ReadFull(response.Body, peek[:])
+	n := 0
+	var readErr error
+	for n < len(peek) {
+		k, err := response.Body.Read(peek[n:])
+		n += k
+		if err != nil {
+			readErr = err
+			break
+		}
+	}
 	isMPEGURL := strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "mpegurl")
 	if bytes.Equal(peek[:n], []byte("#EXTM3U")) || isMPEGURL {
-		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			if r.Context().Err() == nil {
 				h.fail(w, errors.New("invalid HLS playlist response"))
 			}
@@ -219,7 +228,7 @@ func (h *Loopback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if copyErr == nil {
 		if readErr == nil {
 			_, copyErr = streamhttp.CopyBuffer(w, response.Body)
-		} else if !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		} else if !errors.Is(readErr, io.EOF) {
 			copyErr = readErr
 		}
 	}

@@ -129,7 +129,6 @@ func (c *Catalog) SetUserBanned(ctx context.Context, id int64, banned bool) erro
 	if rows, err := res.RowsAffected(); err == nil && rows == 0 {
 		return sql.ErrNoRows
 	}
-	c.authEpoch.Add(1)
 	return err
 }
 
@@ -177,7 +176,6 @@ UPDATE videos
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	c.authEpoch.Add(1)
 	c.catalogVersion.Add(1)
 	return nil
 }
@@ -218,7 +216,6 @@ func (c *Catalog) UpdateUserPasswordWithCheck(ctx context.Context, id int64, has
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	c.authEpoch.Add(1)
 	return nil
 }
 

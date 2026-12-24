@@ -207,6 +207,10 @@ func (m *Manager) Status() (Status, error) {
 }
 
 func (m *Manager) directory(id string) (string, error) {
+	return m.resolveDirectory(id, false)
+}
+
+func (m *Manager) resolveDirectory(id string, verifyManifest bool) (string, error) {
 	if id == "" {
 		if m.builtin == "" {
 			return "", errors.New("bundled frontend is unavailable")
@@ -221,25 +225,34 @@ func (m *Manager) directory(id string) (string, error) {
 	}
 	directory := filepath.Join(m.root, "releases", id, "site")
 
-	// Installed release directories are immutable once stored; avoid re-reading
-	// frontend.json and index.html on every static asset request.
-	m.cacheMu.RLock()
-	cachedDir, ok := m.validatedDirs[id]
-	m.cacheMu.RUnlock()
-	if ok && cachedDir == directory {
-		if info, err := os.Stat(directory); err == nil && info.IsDir() {
-			return directory, nil
+	if !verifyManifest {
+		// Installed release directories are immutable once stored; avoid re-reading
+		// frontend.json on every static asset request while still verifying that
+		// index.html remains present so missing-file recovery still triggers.
+		m.cacheMu.RLock()
+		cachedDir, ok := m.validatedDirs[id]
+		m.cacheMu.RUnlock()
+		if ok && cachedDir == directory {
+			if info, err := os.Stat(filepath.Join(directory, "index.html")); err == nil && info.Mode().IsRegular() {
+				return directory, nil
+			}
+			m.cacheMu.Lock()
+			delete(m.validatedDirs, id)
+			m.cacheMu.Unlock()
 		}
-		m.cacheMu.Lock()
-		delete(m.validatedDirs, id)
-		m.cacheMu.Unlock()
 	}
 
 	manifest, err := readManifest(directory, m.apiVersion)
 	if err != nil {
+		m.cacheMu.Lock()
+		delete(m.validatedDirs, id)
+		m.cacheMu.Unlock()
 		return "", err
 	}
 	if manifest.ID() != id {
+		m.cacheMu.Lock()
+		delete(m.validatedDirs, id)
+		m.cacheMu.Unlock()
 		return "", errors.New("frontend identity mismatch")
 	}
 	m.cacheMu.Lock()
@@ -276,11 +289,11 @@ func (m *Manager) AssetDirectory(name, version string) (string, error) {
 	if !checked {
 		if manifest, err := readManifest(m.builtin, m.apiVersion); err == nil {
 			builtinID = manifest.ID()
+			m.cacheMu.Lock()
+			m.builtinIDChecked = true
+			m.builtinManifestID = builtinID
+			m.cacheMu.Unlock()
 		}
-		m.cacheMu.Lock()
-		m.builtinIDChecked = true
-		m.builtinManifestID = builtinID
-		m.cacheMu.Unlock()
 	}
 	if builtinID == id {
 		return m.builtin, nil
@@ -291,7 +304,7 @@ func (m *Manager) AssetDirectory(name, version string) (string, error) {
 func (m *Manager) Activate(id string) error {
 	defer m.invalidateSelectionCache()
 	return m.withLock(func() error {
-		if _, err := m.directory(id); err != nil {
+		if _, err := m.resolveDirectory(id, true); err != nil {
 			return err
 		}
 		selection, err := m.selection()
@@ -319,7 +332,7 @@ func (m *Manager) Rollback() error {
 		if selection.Previous == nil {
 			return errors.New("no previous frontend is available")
 		}
-		if _, err := m.directory(*selection.Previous); err != nil {
+		if _, err := m.resolveDirectory(*selection.Previous, true); err != nil {
 			return err
 		}
 		previous := selection.Active

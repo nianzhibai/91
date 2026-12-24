@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"sync"
 	"time"
 
@@ -88,7 +89,7 @@ func (c *ttlCache[K, V]) setIfVersion(
 	if c.keyVersions == nil {
 		c.keyVersions = make(map[K]uint64)
 	}
-	if maxEntries > 0 && len(c.entries) >= maxEntries {
+	if maxEntries > 0 && (len(c.entries) >= maxEntries || len(c.keyVersions) > maxEntries*8) {
 		c.pruneLocked(now, maxEntries)
 	}
 	c.nextSeq++
@@ -130,6 +131,14 @@ func (c *ttlCache[K, V]) invalidateKey(key K) {
 	c.nextSeq++
 	c.keyVersions[key] = c.nextSeq
 	delete(c.entries, key)
+	if len(c.keyVersions) > max(len(c.entries)*8, 4096) {
+		c.globalEpoch++
+		compacted := make(map[K]uint64, len(c.entries))
+		for k, entry := range c.entries {
+			compacted[k] = entry.version
+		}
+		c.keyVersions = compacted
+	}
 }
 
 func (c *ttlCache[K, V]) invalidateAll() {
@@ -195,22 +204,32 @@ type recommendCache struct {
 }
 
 func (c *recommendCache) refreshTagStatsSingleflight(
+	ctx context.Context,
 	expectedVersion uint64,
-	load func() (recommend.TagStats, error),
+	load func(context.Context) (recommend.TagStats, error),
 ) (recommend.TagStats, error) {
+	if err := ctx.Err(); err != nil {
+		return recommend.TagStats{}, err
+	}
 	c.tagStatsMu.Lock()
 	if c.tagStatsInflight != nil && c.tagStatsFlightV == expectedVersion {
 		flight := c.tagStatsInflight
 		c.tagStatsMu.Unlock()
-		<-flight.done
-		return flight.stats, flight.err
+		select {
+		case <-flight.done:
+			return flight.stats, flight.err
+		case <-ctx.Done():
+			return recommend.TagStats{}, ctx.Err()
+		}
 	}
 	flight := &tagStatsFlight{done: make(chan struct{})}
 	c.tagStatsInflight = flight
 	c.tagStatsFlightV = expectedVersion
 	c.tagStatsMu.Unlock()
 
-	stats, err := load()
+	loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	stats, err := load(loadCtx)
+	cancel()
 	flight.stats = stats
 	flight.err = err
 	close(flight.done)
@@ -220,6 +239,9 @@ func (c *recommendCache) refreshTagStatsSingleflight(
 		c.tagStatsInflight = nil
 	}
 	c.tagStatsMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return recommend.TagStats{}, err
+	}
 	return stats, err
 }
 

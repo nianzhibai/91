@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/nianzhibai/91/backend/internal/localpath"
@@ -104,14 +105,11 @@ func ComputeContext(ctx context.Context, localDir string, refs []VideoAssetRef, 
 		dir, base := filepath.Dir(filePath), filepath.Base(filePath)
 		switch {
 		case (dir == absThumbsDir || dir == cleanThumbsDir) && thumbsIdx.scanned:
-			size, ok := thumbsIdx.files[base]
-			return size, ok, nil
+			return thumbsIdx.lookup(base)
 		case (dir == absShortsBGDir || dir == cleanShortsBGDir) && shortsBGIdx.scanned:
-			size, ok := shortsBGIdx.files[base]
-			return size, ok, nil
+			return shortsBGIdx.lookup(base)
 		case (dir == absLocalDir || dir == cleanLocalDir) && localIdx.scanned:
-			size, ok := localIdx.files[base]
-			return size, ok, nil
+			return localIdx.lookup(base)
 		default:
 			return regularFileSize(filePath)
 		}
@@ -133,7 +131,7 @@ func ComputeContext(ctx context.Context, localDir string, refs []VideoAssetRef, 
 		if seen == nil {
 			seen = make(map[seenAssetKey]struct{}, min(len(refs), 1024))
 		}
-		key := seenAssetKey{driveID: driveID, bucket: bucket, name: name}
+		key := seenAssetKey{driveID: driveID, bucket: bucket, name: foldDirEntryKey(name)}
 		if _, dup := seen[key]; dup {
 			return 0
 		}
@@ -142,10 +140,10 @@ func ComputeContext(ctx context.Context, localDir string, refs []VideoAssetRef, 
 	}
 
 	fastThumbs := thumbsIdx.scanned && shortsBGIdx.scanned
-	anyThumbFiles := len(thumbsIdx.files) > 0 || len(shortsBGIdx.files) > 0
-	hasThumbs := len(thumbsIdx.files) > 0
-	hasShortsBG := len(shortsBGIdx.files) > 0
-	hasLocalFiles := len(localIdx.files) > 0
+	hasThumbs := thumbsIdx.hasEntries()
+	hasShortsBG := shortsBGIdx.hasEntries()
+	anyThumbFiles := hasThumbs || hasShortsBG
+	hasLocalFiles := localIdx.hasEntries()
 
 	for _, ref := range refs {
 		if err := ctx.Err(); err != nil {
@@ -160,17 +158,23 @@ func ComputeContext(ctx context.Context, localDir string, refs []VideoAssetRef, 
 			if anyThumbFiles {
 				safeThumb, legacyThumb := mediaasset.ThumbnailFilenameCandidates(ref.ID)
 				if hasThumbs {
-					if size, exists := thumbsIdx.files[safeThumb]; exists {
+					if size, exists, err := thumbsIdx.lookup(safeThumb); err != nil {
+						return Usage{}, err
+					} else if exists {
 						thumbAdded += recordUnique(ref.DriveID, bucketThumb, safeThumb, size)
 					}
 					if legacyThumb != "" {
-						if size, exists := thumbsIdx.files[legacyThumb]; exists {
+						if size, exists, err := thumbsIdx.lookup(legacyThumb); err != nil {
+							return Usage{}, err
+						} else if exists {
 							thumbAdded += recordUnique(ref.DriveID, bucketThumb, legacyThumb, size)
 						}
 					}
 				}
 				if hasShortsBG {
-					if size, exists := shortsBGIdx.files[safeThumb]; exists {
+					if size, exists, err := shortsBGIdx.lookup(safeThumb); err != nil {
+						return Usage{}, err
+					} else if exists {
 						thumbAdded += recordUnique(ref.DriveID, bucketShortsBG, safeThumb, size)
 					}
 				}
@@ -189,7 +193,9 @@ func ComputeContext(ctx context.Context, localDir string, refs []VideoAssetRef, 
 		if preview != "" {
 			if localIdx.scanned && preview != "." && preview != ".." && !strings.ContainsAny(preview, `/\`) {
 				if hasLocalFiles {
-					if size, exists := localIdx.files[preview]; exists {
+					if size, exists, err := localIdx.lookup(preview); err != nil {
+						return Usage{}, err
+					} else if exists {
 						teaserAdded += recordUnique(ref.DriveID, bucketLocal, preview, size)
 					}
 				}
@@ -226,6 +232,29 @@ func ComputeContext(ctx context.Context, localDir string, refs []VideoAssetRef, 
 type dirFileIndex struct {
 	scanned bool
 	files   map[string]int64
+	errs    map[string]error
+}
+
+func foldDirEntryKey(name string) string {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(name)
+	}
+	return name
+}
+
+func (idx dirFileIndex) hasEntries() bool {
+	return len(idx.files) > 0 || len(idx.errs) > 0
+}
+
+func (idx dirFileIndex) lookup(name string) (int64, bool, error) {
+	key := foldDirEntryKey(name)
+	if idx.errs != nil {
+		if err, ok := idx.errs[key]; ok {
+			return 0, false, err
+		}
+	}
+	size, ok := idx.files[key]
+	return size, ok, nil
 }
 
 func scanFlatDir(ctx context.Context, dir string) (dirFileIndex, error) {
@@ -241,6 +270,13 @@ func scanFlatDir(ctx context.Context, dir string) (dirFileIndex, error) {
 		return dirFileIndex{scanned: false}, nil
 	}
 	files := make(map[string]int64, len(entries))
+	var errs map[string]error
+	recordErr := func(key string, err error) {
+		if errs == nil {
+			errs = make(map[string]error)
+		}
+		errs[key] = err
+	}
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return dirFileIndex{}, err
@@ -250,25 +286,32 @@ func scanFlatDir(ctx context.Context, dir string) (dirFileIndex, error) {
 			continue
 		}
 		name := entry.Name()
+		key := foldDirEntryKey(name)
 		if typ&os.ModeSymlink != 0 {
 			info, statErr := os.Stat(filepath.Join(dir, name))
 			if statErr != nil {
+				if !os.IsNotExist(statErr) {
+					recordErr(key, statErr)
+				}
 				continue
 			}
 			if info.Mode().IsRegular() {
-				files[name] = info.Size()
+				files[key] = info.Size()
 			}
 			continue
 		}
 		info, infoErr := entry.Info()
 		if infoErr != nil {
+			if !os.IsNotExist(infoErr) {
+				recordErr(key, infoErr)
+			}
 			continue
 		}
 		if info.Mode().IsRegular() {
-			files[name] = info.Size()
+			files[key] = info.Size()
 		}
 	}
-	return dirFileIndex{scanned: true, files: files}, nil
+	return dirFileIndex{scanned: true, files: files, errs: errs}, nil
 }
 
 func regularFileSize(path string) (int64, bool, error) {

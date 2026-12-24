@@ -119,21 +119,23 @@ var (
 	}()
 )
 
-var generationWorkIndexes = []struct{ name, predicate string }{
-	{"idx_videos_due_fingerprints", fingerprintIndexSQL},
-	{"idx_videos_due_generation", generationIndexSQL},
-	{"idx_videos_due_previews", previewIndexSQL},
-	{"idx_videos_due_media_noprev", dueMediaNoPrevIndexSQL},
-	{"idx_videos_due_media_prev", dueMediaPrevIndexSQL},
-	{"idx_videos_due_thumb", dueThumbIndexSQL},
-	{"idx_videos_due_dur", dueDurIndexSQL},
+const mediaThumbPriorityExpr = `CASE WHEN COALESCE(thumbnail_url, '') = '' AND COALESCE(thumbnail_status, 'pending') NOT IN ('failed', 'skipped') THEN 0 ELSE 1 END`
+
+var generationWorkIndexes = []struct{ name, cols, predicate string }{
+	{"idx_videos_due_fingerprints", "drive_id, generation_after, created_at, id", fingerprintIndexSQL},
+	{"idx_videos_due_generation", "drive_id, generation_after, created_at, id", generationIndexSQL},
+	{"idx_videos_due_previews", "drive_id, generation_after, created_at, id", previewIndexSQL},
+	{"idx_videos_due_media_noprev", "drive_id, generation_after, " + mediaThumbPriorityExpr + ", created_at, id", dueMediaNoPrevIndexSQL},
+	{"idx_videos_due_media_prev", "drive_id, generation_after, " + mediaThumbPriorityExpr + ", created_at, id", dueMediaPrevIndexSQL},
+	{"idx_videos_due_thumb", "drive_id, generation_after, created_at, id", dueThumbIndexSQL},
+	{"idx_videos_due_dur", "drive_id, generation_after, created_at, id", dueDurIndexSQL},
 }
 
 // ensureGenerationWorkIndexes creates the partial indexes of the due queries,
 // replacing any whose predicate changed.
 func (c *Catalog) ensureGenerationWorkIndexes(ctx context.Context) error {
 	for _, idx := range generationWorkIndexes {
-		statement := `CREATE INDEX ` + idx.name + ` ON videos(drive_id, generation_after, created_at, id) WHERE ` + idx.predicate
+		statement := `CREATE INDEX ` + idx.name + ` ON videos(` + idx.cols + `) WHERE ` + idx.predicate
 		var existing string
 		err := c.db.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'index' AND name = ?`, idx.name).Scan(&existing)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -215,13 +217,13 @@ func dueCountsQuery(previewsEnabled bool) dueQuery {
 // ListDueFingerprints returns up to limit videos of the drive whose
 // fingerprint is due, oldest first. Videos deferred past now are left out.
 func (c *Catalog) ListDueFingerprints(ctx context.Context, driveID string, now time.Time, limit int) ([]string, error) {
-	return c.listDueTier(ctx, fingerprintIndexSQL, "", driveID, now.UnixMilli(), max(limit, 1), nil)
+	return c.listDueTier(ctx, fingerprintIndexSQL, "", "", driveID, now.UnixMilli(), max(limit, 1), nil)
 }
 
 // ListDueAssets returns up to limit videos of the drive whose asset steps are
-// due, as GenerationSteps.AssetsDue defines them: media jobs first, then
-// covers and durations, oldest videos first. Videos deferred past now are
-// left out.
+// due, as GenerationSteps.AssetsDue defines them: media jobs first (prioritizing
+// rows that also need a thumbnail), then covers and durations, oldest videos
+// first. Videos deferred past now are left out.
 func (c *Catalog) ListDueAssets(ctx context.Context, driveID string, previewsEnabled bool, now time.Time, limit int) ([]string, error) {
 	limit = max(limit, 1)
 	nowMS := now.UnixMilli()
@@ -232,7 +234,7 @@ func (c *Catalog) ListDueAssets(ctx context.Context, driveID string, previewsEna
 	}
 	_, mediaPred, thumbPred, _ := generationStepSQL(previewsEnabled)
 
-	ids, err := c.listDueTier(ctx, mediaIdxPred, "", driveID, nowMS, limit, nil)
+	ids, err := c.listDueTier(ctx, mediaIdxPred, "", mediaThumbPriorityExpr+" ASC, ", driveID, nowMS, limit, nil)
 	if err != nil || len(ids) >= limit {
 		return ids, err
 	}
@@ -241,7 +243,7 @@ func (c *Catalog) ListDueAssets(ctx context.Context, driveID string, previewsEna
 		seen[id] = struct{}{}
 	}
 	// Tier 2: thumbnail due (excluding media-due already returned).
-	more, err := c.listDueTier(ctx, dueThumbIndexSQL, "NOT "+mediaPred, driveID, nowMS, limit-len(ids), seen)
+	more, err := c.listDueTier(ctx, dueThumbIndexSQL, "NOT "+mediaPred, "", driveID, nowMS, limit-len(ids), seen)
 	if err != nil {
 		return nil, err
 	}
@@ -253,7 +255,7 @@ func (c *Catalog) ListDueAssets(ctx context.Context, driveID string, previewsEna
 		seen[id] = struct{}{}
 	}
 	// Tier 3: duration-only due (excluding media and thumbnail tiers).
-	more, err = c.listDueTier(ctx, dueDurIndexSQL, "NOT "+mediaPred+" AND NOT "+thumbPred, driveID, nowMS, limit-len(ids), seen)
+	more, err = c.listDueTier(ctx, dueDurIndexSQL, "NOT "+mediaPred+" AND NOT "+thumbPred, "", driveID, nowMS, limit-len(ids), seen)
 	if err != nil {
 		return nil, err
 	}
@@ -261,13 +263,15 @@ func (c *Catalog) ListDueAssets(ctx context.Context, driveID string, previewsEna
 }
 
 // listDueTier reads up to limit IDs matching indexPred (and optional extraPred)
-// ordered by created_at ASC, id ASC. When no deferred-but-due rows exist (the
-// common case), fixing drive_id = ? AND generation_after = 0 lets SQLite stream
-// directly in index order with zero sorting.
+// ordered by extraOrderBy + created_at ASC, id ASC. When no non-zero
+// deferred-but-due rows exist (the common case), fixing drive_id = ? AND
+// generation_after = 0 lets SQLite stream directly in index order with zero
+// sorting.
 func (c *Catalog) listDueTier(
 	ctx context.Context,
 	indexPred string,
 	extraPred string,
+	extraOrderBy string,
 	driveID string,
 	nowMS int64,
 	limit int,
@@ -277,26 +281,28 @@ func (c *Catalog) listDueTier(
 	if extraPred != "" {
 		extraSQL = " AND " + extraPred
 	}
-	// Fast O(1) probe on the same partial index to see if any deferred row is now due.
+	// Fast O(1) probe on the same partial index to see if any non-zero deferred
+	// row (including legacy negative timestamps) is now due.
 	var hasDeferred int
 	if err := c.db.QueryRowContext(ctx,
-		`SELECT EXISTS (SELECT 1 FROM videos WHERE drive_id = ? AND generation_after > 0 AND generation_after <= ? AND `+indexPred+extraSQL+` LIMIT 1)`,
+		`SELECT EXISTS (SELECT 1 FROM videos WHERE drive_id = ? AND generation_after != 0 AND generation_after <= ? AND `+indexPred+extraSQL+` LIMIT 1)`,
 		driveID, nowMS,
 	).Scan(&hasDeferred); err != nil {
 		return nil, err
 	}
 
+	orderBy := ` ORDER BY ` + extraOrderBy + `created_at ASC, id ASC LIMIT ?`
 	var rows *sql.Rows
 	var err error
 	fetchLimit := limit + len(exclude)
 	if hasDeferred == 0 {
 		rows, err = c.db.QueryContext(ctx,
-			`SELECT id FROM videos WHERE drive_id = ? AND generation_after = 0 AND `+indexPred+extraSQL+` ORDER BY created_at ASC, id ASC LIMIT ?`,
+			`SELECT id FROM videos WHERE drive_id = ? AND generation_after = 0 AND `+indexPred+extraSQL+orderBy,
 			driveID, fetchLimit,
 		)
 	} else {
 		rows, err = c.db.QueryContext(ctx,
-			`SELECT id FROM videos WHERE drive_id = ? AND generation_after <= ? AND `+indexPred+extraSQL+` ORDER BY created_at ASC, id ASC LIMIT ?`,
+			`SELECT id FROM videos WHERE drive_id = ? AND generation_after <= ? AND `+indexPred+extraSQL+orderBy,
 			driveID, nowMS, fetchLimit,
 		)
 	}

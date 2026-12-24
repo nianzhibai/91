@@ -36,6 +36,9 @@ func (a *AdminServer) handleDriveStorage(w http.ResponseWriter, r *http.Request)
 		writeErr(w, r, http.StatusInternalServerError, errors.New("catalog is not configured"))
 		return
 	}
+	if err := r.Context().Err(); err != nil {
+		return
+	}
 	ver := a.Catalog.CatalogVersion()
 	localDir := strings.TrimSpace(a.LocalPreviewDir)
 	now := time.Now()
@@ -52,7 +55,11 @@ func (a *AdminServer) handleDriveStorage(w http.ResponseWriter, r *http.Request)
 	if a.storageCache.inflight != nil && a.storageCache.flightVer == ver && a.storageCache.localDir == localDir {
 		flight := a.storageCache.inflight
 		a.storageCache.mu.Unlock()
-		<-flight.done
+		select {
+		case <-flight.done:
+		case <-r.Context().Done():
+			return
+		}
 		if flight.err != nil {
 			writeErr(w, r, http.StatusInternalServerError, flight.err)
 			return
@@ -66,7 +73,9 @@ func (a *AdminServer) handleDriveStorage(w http.ResponseWriter, r *http.Request)
 	a.storageCache.localDir = localDir
 	a.storageCache.mu.Unlock()
 
-	usage, err := collectLocalMediaStorage(r.Context(), a.Catalog, localDir)
+	loadCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 60*time.Second)
+	usage, err := collectLocalMediaStorage(loadCtx, a.Catalog, localDir)
+	cancel()
 	flight.usage = usage
 	flight.err = err
 	close(flight.done)
@@ -83,6 +92,9 @@ func (a *AdminServer) handleDriveStorage(w http.ResponseWriter, r *http.Request)
 	}
 	a.storageCache.mu.Unlock()
 
+	if r.Context().Err() != nil {
+		return
+	}
 	if err != nil {
 		writeErr(w, r, http.StatusInternalServerError, err)
 		return

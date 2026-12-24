@@ -251,6 +251,7 @@ func (idx *mihIndex) queryCandidate(
 	i int,
 	lo int,
 	prepared []*mediasig.PreparedSignature,
+	dismissed map[uint64]struct{},
 	seenStamp []uint32,
 	stamp uint32,
 	candBuf []int32,
@@ -265,7 +266,7 @@ func (idx *mihIndex) queryCandidate(
 	i32 := int32(i)
 	// Reaching ProbableMinWindows (2) requires at least two distinct windows of
 	// i to match, so at least one matching frame must lie outside lastWin.
-	skipWin := int16(pi.NumWindows - 1)
+	skipWin := int32(pi.NumWindows - 1)
 	hashes := pi.Hashes
 	windows := pi.Windows
 
@@ -327,6 +328,11 @@ func (idx *mihIndex) queryCandidate(
 	}
 	for _, j32 := range candBuf {
 		j := int(j32)
+		if len(dismissed) > 0 {
+			if _, skip := dismissed[pairKey(i, j)]; skip {
+				continue
+			}
+		}
 		if comp, ok := mediasig.ComparePreparedAtLeast(prepared[j], pi, mediasig.VerdictProbable); ok {
 			hits = append(hits, sigHit{i: i, j: j, comp: comp})
 		}
@@ -383,13 +389,19 @@ func (s *plannerState) planSignature(ctx context.Context, candidates []Candidate
 		totalPairs += w
 	}
 
+	var dismissed map[uint64]struct{}
 	if s.hasCustomDistinct {
 		for i := range signed {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			for j := winStart[i]; j < i; j++ {
-				if !s.distinct(signed[j].ID, signed[i].ID) {
+				if s.distinct(signed[j].ID, signed[i].ID) {
+					if dismissed == nil {
+						dismissed = make(map[uint64]struct{})
+					}
+					dismissed[pairKey(i, j)] = struct{}{}
+				} else {
 					stats.Comparisons++
 				}
 			}
@@ -398,7 +410,7 @@ func (s *plannerState) planSignature(ctx context.Context, candidates []Candidate
 		stats.Comparisons += totalPairs
 	}
 
-	if totalPairs == 0 {
+	if stats.Comparisons == 0 {
 		return nil
 	}
 
@@ -455,11 +467,16 @@ func (s *plannerState) planSignature(ctx context.Context, candidates []Candidate
 					clear(seenStamp)
 					stamp = 1
 				}
-				candBuf, allHits = mih.queryCandidate(i, lo, prepared, seenStamp, stamp, candBuf, allHits)
+				candBuf, allHits = mih.queryCandidate(i, lo, prepared, dismissed, seenStamp, stamp, candBuf, allHits)
 				continue
 			}
 			pi := prepared[i]
 			for j := lo; j < i; j++ {
+				if len(dismissed) > 0 {
+					if _, skip := dismissed[pairKey(i, j)]; skip {
+						continue
+					}
+				}
 				if comp, ok := mediasig.ComparePreparedAtLeast(prepared[j], pi, mediasig.VerdictProbable); ok {
 					allHits = append(allHits, sigHit{i: i, j: j, comp: comp})
 				}
@@ -505,11 +522,16 @@ func (s *plannerState) planSignature(ctx context.Context, candidates []Candidate
 								clear(seenStamp)
 								stamp = 1
 							}
-							candBuf, localHits = mih.queryCandidate(i, lo, prepared, seenStamp, stamp, candBuf, localHits)
+							candBuf, localHits = mih.queryCandidate(i, lo, prepared, dismissed, seenStamp, stamp, candBuf, localHits)
 							continue
 						}
 						pi := prepared[i]
 						for j := lo; j < i; j++ {
+							if len(dismissed) > 0 {
+								if _, skip := dismissed[pairKey(i, j)]; skip {
+									continue
+								}
+							}
 							if comp, ok := mediasig.ComparePreparedAtLeast(prepared[j], pi, mediasig.VerdictProbable); ok {
 								localHits = append(localHits, sigHit{i: i, j: j, comp: comp})
 							}
@@ -554,9 +576,6 @@ func (s *plannerState) planSignature(ctx context.Context, candidates []Candidate
 	var strongKeys []uint64
 	sets := newDisjointSet(len(signed))
 	for _, hit := range allHits {
-		if s.hasCustomDistinct && s.distinct(signed[hit.j].ID, signed[hit.i].ID) {
-			continue
-		}
 		comp := hit.comp
 		match := Match{
 			Stage: StageSignature, Reason: ReasonSignature,

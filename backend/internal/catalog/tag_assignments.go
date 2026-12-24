@@ -82,16 +82,17 @@ SELECT id, title, COALESCE(author, ''), COALESCE(file_name, ''), COALESCE(dir_na
 		if err != nil {
 			return 0, err
 		}
-		// Re-check tags_manual and existing assignment inside the write tx in
-		// two batched IN queries instead of 4 individual transactions per row.
+		// Re-check video existence, tags_manual, and existing assignment inside
+		// the write tx in two batched IN queries so deleted or manually-locked
+		// videos never gain orphaned or overwritten assignments.
 		ids := make([]string, len(chunk))
 		args := make([]any, len(chunk))
 		for i, h := range chunk {
 			ids[i] = h.videoID
 			args[i] = h.videoID
 		}
-		manualSet := make(map[string]struct{})
-		mRows, err := tx.QueryContext(ctx, `SELECT id FROM videos WHERE id IN (`+placeholders(len(chunk))+`) AND COALESCE(tags_manual, 0) = 1`, args...)
+		liveUnlocked := make(map[string]struct{}, len(chunk))
+		mRows, err := tx.QueryContext(ctx, `SELECT id FROM videos WHERE id IN (`+placeholders(len(chunk))+`) AND COALESCE(tags_manual, 0) = 0`, args...)
 		if err != nil {
 			tx.Rollback()
 			return 0, err
@@ -103,7 +104,7 @@ SELECT id, title, COALESCE(author, ''), COALESCE(file_name, ''), COALESCE(dir_na
 				tx.Rollback()
 				return 0, err
 			}
-			manualSet[id] = struct{}{}
+			liveUnlocked[id] = struct{}{}
 		}
 		if err := mRows.Err(); err != nil {
 			mRows.Close()
@@ -150,9 +151,10 @@ SELECT id, title, COALESCE(author, ''), COALESCE(file_name, ''), COALESCE(dir_na
 			return 0, err
 		}
 
+		chunkChanged := 0
 		var addedVideoIDs []string
 		for _, h := range chunk {
-			if _, isManual := manualSet[h.videoID]; isManual {
+			if _, ok := liveUnlocked[h.videoID]; !ok {
 				continue
 			}
 			existing, exists := existingMap[h.videoID]
@@ -166,6 +168,7 @@ SELECT id, title, COALESCE(author, ''), COALESCE(file_name, ''), COALESCE(dir_na
 				}
 				if n, _ := res.RowsAffected(); n > 0 {
 					changedCount++
+					chunkChanged++
 					addedVideoIDs = append(addedVideoIDs, h.videoID)
 				}
 				continue
@@ -187,6 +190,7 @@ SELECT id, title, COALESCE(author, ''), COALESCE(file_name, ''), COALESCE(dir_na
 				return 0, err
 			}
 			changedCount++
+			chunkChanged++
 		}
 		insStmt.Close()
 		updStmt.Close()
@@ -201,9 +205,9 @@ SELECT id, title, COALESCE(author, ''), COALESCE(file_name, ''), COALESCE(dir_na
 		if err := tx.Commit(); err != nil {
 			return 0, err
 		}
-	}
-	if changedCount > 0 {
-		c.catalogVersion.Add(1)
+		if chunkChanged > 0 {
+			c.catalogVersion.Add(1)
+		}
 	}
 	return changedCount, nil
 }
@@ -1044,7 +1048,7 @@ func (c *Catalog) validateTagsExist(ctx context.Context, labels []string) error 
 // prepared UPDATE statement. When manualOverride is nil, each video's current
 // tags_manual value is preserved.
 func syncVideoTagsJSONBatchTx(ctx context.Context, tx *sql.Tx, videoIDs []string, manualOverride *bool) error {
-	unique := uniqueStrings(videoIDs)
+	unique := uniqueExactStrings(videoIDs)
 	if len(unique) == 0 {
 		return nil
 	}

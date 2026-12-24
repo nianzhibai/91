@@ -153,6 +153,9 @@ INSERT INTO settings (key, value, updated_at) VALUES (?, '1', ?)
 ON CONFLICT(key) DO UPDATE SET
   value = CAST(CAST(settings.value AS INTEGER) + 1 AS TEXT),
   updated_at = excluded.updated_at`, settingTagRulesVersion, time.Now().UnixMilli())
+	if err == nil {
+		c.catalogVersion.Add(1)
+	}
 	return err
 }
 
@@ -355,6 +358,9 @@ func (c *Catalog) EnsureCrawlerTagForVideo(ctx context.Context, videoID, label s
 		if err := c.syncVideoTagsJSON(ctx, videoID, c.hasManualTags(ctx, videoID)); err != nil {
 			return changed, err
 		}
+	}
+	if changed {
+		c.catalogVersion.Add(1)
 	}
 	return changed, nil
 }

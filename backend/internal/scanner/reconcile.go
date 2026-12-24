@@ -38,6 +38,9 @@ func (s *Scanner) loadReconcileCache(ctx context.Context) (*reconcileCache, erro
 	if existingRows, err := s.Catalog.ListVideosByDrive(ctx, s.Drive.ID()); err == nil {
 		byFile := make(map[string][]*catalog.Video, len(existingRows))
 		for _, v := range existingRows {
+			if v.FileID == "" {
+				continue
+			}
 			byFile[v.FileID] = append(byFile[v.FileID], v)
 		}
 		rc.existingByFileID = byFile
@@ -123,7 +126,7 @@ func (s *Scanner) reconcileFile(ctx context.Context, file File, result *Result, 
 	var existing []*catalog.Video
 	var err error
 	usedExistingCache := false
-	if cache != nil && cache.existingByFileID != nil && s.Catalog.CatalogVersion() == cache.version {
+	if entry.ID != "" && cache != nil && cache.existingByFileID != nil && s.Catalog.CatalogVersion() == cache.version {
 		if _, mutated := cache.mutatedFileIDs[entry.ID]; !mutated {
 			existing = cache.existingByFileID[entry.ID]
 			usedExistingCache = true

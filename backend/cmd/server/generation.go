@@ -72,22 +72,20 @@ func (a *App) newDriveGenerationRunner(drv drives.Drive, media preview.MediaGene
 	gate := a.driveOperationGate(driveID)
 	runtimeGeneration := gate.currentGeneration()
 	// Local disk sources do not face cloud provider rate limits: skip the
-	// 500ms inter-video sleep and allow modest concurrent fingerprinting while
-	// keeping cloud drives serialized and paced.
+	// 500ms inter-video sleep while keeping fingerprints serialized so older
+	// copies always establish canonical identity before newer duplicates enter
+	// asset generation.
 	var pace time.Duration
-	fingerprintParallelism := 1
 	if drives.DefaultGenerationParallelism(drv.Kind()) == 0 {
 		pace = generation.NoPace
-		fingerprintParallelism = 4
 	}
 	return generation.New(generation.Config{
-		DriveID:                driveID,
-		Store:                  a.cat,
-		Steps:                  steps,
-		Limiter:                a.generationLimiter(),
-		Parallelism:            a.driveGenerationParallelism(context.Background(), driveID, drv.Kind()),
-		FingerprintParallelism: fingerprintParallelism,
-		Pace:                   pace,
+		DriveID:         driveID,
+		Store:           a.cat,
+		Steps:           steps,
+		Limiter:         a.generationLimiter(),
+		Parallelism:     a.driveGenerationParallelism(context.Background(), driveID, drv.Kind()),
+		Pace:            pace,
 		Cooldown:               cooldown,
 		PreviewsEnabled:        a.previewEnabled,
 		Admit: func() func() {

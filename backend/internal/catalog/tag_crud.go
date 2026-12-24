@@ -179,8 +179,6 @@ ON CONFLICT(video_id, tag_id) DO UPDATE SET
 		if err := tx.Commit(); err != nil {
 			return 0, err
 		}
-	}
-	if len(videoIDs) > 0 {
 		c.catalogVersion.Add(1)
 	}
 	return len(videoIDs), nil
@@ -225,7 +223,7 @@ func (c *Catalog) DeleteTag(ctx context.Context, tagID int64) (int, error) {
 		return 0, err
 	}
 
-	affectedVideoIDs := uniqueStrings(videoIDs)
+	affectedVideoIDs := uniqueExactStrings(videoIDs)
 	if err := syncVideoTagsJSONBatchTx(ctx, tx, affectedVideoIDs, nil); err != nil {
 		return 0, err
 	}
@@ -286,15 +284,17 @@ func (c *Catalog) ListTags(ctx context.Context) ([]Tag, error) {
 		if err != nil {
 			return nil, err
 		}
+		rowCount := 0
 		for rows.Next() {
 			var vid, rep string
 			if err := rows.Scan(&vid, &rep); err != nil {
 				rows.Close()
 				return nil, err
 			}
+			rowCount++
 			exceptional[vid] = struct{}{}
 			exceptional[rep] = struct{}{}
-			if len(exceptional) > maxExceptionalVideos {
+			if rowCount > maxExceptionalVideos || len(exceptional) > maxExceptionalVideos {
 				tooLarge = true
 				break
 			}

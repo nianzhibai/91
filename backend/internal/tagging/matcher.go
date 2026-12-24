@@ -260,7 +260,7 @@ type acNode struct {
 	edgeStart uint32
 	edgeLen   uint16
 	outStart  uint32
-	outLen    uint16
+	outLen    uint32
 }
 
 type acAutomaton struct {
@@ -352,7 +352,7 @@ func buildACAutomaton(rules []compiledRule) *acAutomaton {
 		}
 		if len(trie[i].outputs) > 0 {
 			ac.nodes[i].outStart = uint32(len(ac.outputs))
-			ac.nodes[i].outLen = uint16(len(trie[i].outputs))
+			ac.nodes[i].outLen = uint32(len(trie[i].outputs))
 			ac.outputs = append(ac.outputs, trie[i].outputs...)
 		}
 	}

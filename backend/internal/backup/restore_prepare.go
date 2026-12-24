@@ -461,7 +461,7 @@ func copyDirectory(source, destination string) error {
 		if !info.Mode().IsRegular() {
 			return errors.New("backup: non-regular file appeared in restore staging")
 		}
-		return linkOrCopy(current, target, info.Mode().Perm())
+		return linkOrCopyFile(current, target, info.Mode().Perm(), syncExtractedFilesPerFile)
 	})
 	if err != nil {
 		return err

@@ -62,7 +62,7 @@ const DurationToleranceSeconds = 2
 // SignatureEligible reports whether a candidate is long enough for its
 // signature verdict to be trusted.
 func SignatureEligible(c Candidate) bool {
-	return time.Duration(c.DurationSeconds)*time.Second >= mediasig.MinDuration
+	return c.DurationSeconds > 0 && time.Duration(c.DurationSeconds)*time.Second >= mediasig.MinDuration
 }
 
 // MatchSignature compares the perceptual signatures of two candidates whose
@@ -74,9 +74,6 @@ func MatchSignature(left, right Candidate) (Match, mediasig.Verdict) {
 		return Match{}, mediasig.VerdictNone
 	}
 	comparison := mediasig.Compare(left.Signature, right.Signature)
-	if comparison.Verdict == mediasig.VerdictNone {
-		return Match{}, mediasig.VerdictNone
-	}
 	return Match{
 		Stage: StageSignature, Reason: ReasonSignature, LeftID: left.ID, RightID: right.ID,
 		Score: comparison.FrameRatio(), Comparisons: comparison.Frames, Signature: &comparison,

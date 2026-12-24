@@ -193,9 +193,49 @@ func TestSessionLifecycleRenewalAndOpaqueIdentity(t *testing.T) {
 
 func TestRequiredRejectsInvalidatedAndLegacySessions(t *testing.T) {
 	ctx := context.Background()
-	cat := openTestCatalog(t)
+	dbPath := t.TempDir() + "/catalog.db"
+	cat, err := catalog.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open catalog: %v", err)
+	}
+	t.Cleanup(func() { _ = cat.Close() })
 	authr := &Authenticator{Catalog: cat}
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+
+	// Cross-process password reset (separate Catalog handle) must revoke an active session immediately.
+	resetID := createTestUser(t, cat, "reset-admin", "secret123", "admin")
+	resetLogin := httptest.NewRecorder()
+	if role, err := authr.UserLogin(resetLogin, loginRequest("203.0.113.29"), "reset-admin", "secret123"); err != nil || role != "admin" {
+		t.Fatalf("login role=%q err=%v", role, err)
+	}
+	resetCookie := responseCookie(t, resetLogin, sessionCookie)
+	warmReq := httptest.NewRequest(http.MethodGet, "/api/home", nil)
+	warmReq.AddCookie(resetCookie)
+	warmRes := httptest.NewRecorder()
+	authr.AdminRequired(next).ServeHTTP(warmRes, warmReq)
+	if warmRes.Code != http.StatusNoContent {
+		t.Fatalf("pre-reset status = %d, want 204", warmRes.Code)
+	}
+	otherCat, err := catalog.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open second catalog: %v", err)
+	}
+	newHash, err := HashPassword("new-secret123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := otherCat.UpdateUserPassword(ctx, resetID, newHash); err != nil {
+		_ = otherCat.Close()
+		t.Fatal(err)
+	}
+	_ = otherCat.Close()
+	postResetReq := httptest.NewRequest(http.MethodGet, "/api/home", nil)
+	postResetReq.AddCookie(resetCookie)
+	postResetRes := httptest.NewRecorder()
+	authr.AdminRequired(next).ServeHTTP(postResetRes, postResetReq)
+	if postResetRes.Code != http.StatusUnauthorized {
+		t.Fatalf("post-reset status = %d, want 401", postResetRes.Code)
+	}
 
 	bannedID := createTestUser(t, cat, "banned-viewer", "secret123", "user")
 	rr := httptest.NewRecorder()

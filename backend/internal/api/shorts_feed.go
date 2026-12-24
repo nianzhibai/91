@@ -429,6 +429,7 @@ func (s *Server) storeShortsFeed(token string, videoIDs []string) {
 		applog.Warn(ctx, "persist shorts feed session failed", err, "component", applog.ComponentAPI, "stage", "shorts")
 		return
 	}
+	s.flushPendingShortsTouches(ctx)
 	if err := s.Catalog.PruneShortsFeeds(ctx, now.Add(-shortsFeedTTL), maxShortsFeedSessions); err != nil {
 		applog.Warn(ctx, "prune persisted shorts feed sessions failed", err, "component", applog.ComponentAPI, "stage", "shorts")
 	}
@@ -442,7 +443,7 @@ func (s *Server) storeShortsFeedSnapshot(token string, snapshot *catalog.ShortsF
 }
 
 func (s *Server) rememberShortsFeed(token string, snapshot *catalog.ShortsFeedSnapshot, now time.Time) *shortsFeedEntry {
-	entry := &shortsFeedEntry{ShortsFeedSnapshot: snapshot, lastTouch: now}
+	entry := &shortsFeedEntry{ShortsFeedSnapshot: snapshot, lastPersistedTouch: now}
 	_, stored := s.shortsFeeds.put(
 		token,
 		entry,
@@ -467,9 +468,23 @@ func (s *Server) persistShortsFeedSnapshot(token string, snapshot *catalog.Short
 		applog.Warn(ctx, "persist shorts feed session failed", err, "component", applog.ComponentAPI, "stage", "shorts")
 		return
 	}
+	s.flushPendingShortsTouches(ctx)
 	if err := s.Catalog.PruneShortsFeeds(ctx, now.Add(-shortsFeedTTL), maxShortsFeedSessions); err != nil {
 		applog.Warn(ctx, "prune persisted shorts feed sessions failed", err, "component", applog.ComponentAPI, "stage", "shorts")
 	}
+}
+
+func (s *Server) flushPendingShortsTouches(ctx context.Context) {
+	if s.Catalog == nil {
+		return
+	}
+	s.shortsFeeds.forEach(func(token string, entry *shortsFeedEntry) {
+		if ts, ok := entry.takePendingTouch(); ok {
+			if err := s.Catalog.TouchShortsFeed(ctx, token, ts); err != nil {
+				applog.Warn(ctx, "flush persisted shorts feed touch failed", err, "component", applog.ComponentAPI, "stage", "shorts")
+			}
+		}
+	})
 }
 
 func (s *Server) loadShortsFeedSnapshot(token string) (*shortsFeedEntry, error) {

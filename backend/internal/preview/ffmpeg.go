@@ -322,7 +322,13 @@ func (g *Generator) GenerateThumbnailTemp(ctx context.Context, link *drives.Stre
 	if task.fallbackToCPU(ctx, err) {
 		path, err = task.generateThumbnailTemp(ctx, link, duration)
 	}
-	return path, mediaInputError(ctx, err)
+	if err = mediaInputError(ctx, err); err != nil {
+		if path != "" {
+			_ = os.Remove(path)
+		}
+		return "", err
+	}
+	return path, nil
 }
 
 func (g *Generator) generateThumbnailTemp(ctx context.Context, link *drives.StreamLink, duration float64) (string, error) {
@@ -643,8 +649,9 @@ func (g *Generator) generateSerialWithRefresh(
 	// Only segments read at the planned starts are comparable with other
 	// videos; fallback segments fill the teaser alone.
 	sampleSignature := !request.SkipSignature && secondsDuration(duration) >= mediasig.MinDuration
+	faststartSegment := !fadeSegments || (duration > 0 && duration < 30)
 	segmentRead := func(ctx context.Context, candidate teaserSegmentCandidate, link *drives.StreamLink) (segmentFiles, error) {
-		return g.generateSingleSegment(ctx, candidate.index, candidate.start, eachSec, fadeSegments, !fadeSegments, segmentOutputs{
+		return g.generateSingleSegment(ctx, candidate.index, candidate.start, eachSec, fadeSegments, faststartSegment, segmentOutputs{
 			thumbnail: request.Thumbnail,
 			signature: sampleSignature && slices.Contains(starts, candidate.start),
 		}, link, &colorRepair)
@@ -755,16 +762,20 @@ segmentLoop:
 			covers = append(covers, coverCandidate{path: result.thumbnail, at: result.start + eachSec/2})
 		}
 	}
-	if media.ThumbnailPath = pickCover(covers, duration/2); media.ThumbnailPath != "" {
-		keep(media.ThumbnailPath)
-	}
+	media.ThumbnailPath = pickCover(covers, duration/2)
 	if !request.Teaser {
+		if media.ThumbnailPath != "" {
+			keep(media.ThumbnailPath)
+		}
 		return media, nil
 	}
 
-	if len(segmentPaths) == 1 && !fadeSegments {
+	if len(segmentPaths) == 1 {
 		media.TeaserPath = segmentPaths[0]
 		keep(media.TeaserPath)
+		if media.ThumbnailPath != "" {
+			keep(media.ThumbnailPath)
+		}
 		return media, nil
 	}
 
@@ -828,6 +839,9 @@ segmentLoop:
 	}
 
 	media.TeaserPath = tmpPath
+	if media.ThumbnailPath != "" {
+		keep(media.ThumbnailPath)
+	}
 	return media, nil
 }
 
@@ -1528,13 +1542,12 @@ func (w *ThumbnailJob) generateThumbnailFromLink(ctx context.Context, v *catalog
 		if err != nil {
 			return err
 		}
-		if err := ctx.Err(); err != nil {
+		if err := persistence.RLockContext(ctx); err != nil {
 			_ = os.Remove(tmpPath)
 			return err
 		}
-		ctx = context.WithoutCancel(ctx)
-		persistence.RLock()
 		defer persistence.RUnlock()
+		ctx = context.WithoutCancel(ctx)
 		local, err = staged.MoveThumbnailToLocal(tmpPath, v.ID)
 		if err != nil {
 			_ = os.Remove(tmpPath)

@@ -608,7 +608,15 @@ func (s *Store) writerLoop() {
 				_ = flushBatch()
 			}
 		case <-ticker.C:
-			_ = flushBatch()
+			if len(batch) > 0 {
+				_ = flushBatch()
+			} else if writtenBytesSincePrune > 0 {
+				if now := s.now(); shouldAutoPrune(now) {
+					writtenBytesSincePrune = 0
+					lastPrune = now
+					_ = s.pruneLocked(false)
+				}
+			}
 		case req := <-s.ctrlCh:
 			switch req.op {
 			case controlFlush:

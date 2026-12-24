@@ -418,8 +418,14 @@ func verifyArchive(
 	defer cancel()
 
 	var extractedPaths []string
-	if syncRoot != "" && !syncExtractedFilesPerFile {
-		extractedPaths = make([]string, len(names))
+	if syncRoot != "" {
+		if syncExtractedFilesPerFile {
+			// Non-nil empty slice signals syncExtractedTree that every extracted
+			// file was already synced before close during extraction.
+			extractedPaths = []string{}
+		} else {
+			extractedPaths = make([]string, len(names))
+		}
 	}
 
 	var nextIdx atomic.Int64

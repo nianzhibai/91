@@ -22,16 +22,42 @@ var copyBufPool = sync.Pool{
 	},
 }
 
-type writerOnly struct {
-	io.Writer
-}
-
 // CopyBuffer copies src to dst using a pooled 128 KiB buffer, bypassing
-// http.ResponseWriter.ReadFrom's smaller internal buffer.
+// http.ResponseWriter.ReadFrom's smaller internal buffer while flushing the
+// first chunk immediately so playback startup and range probes do not stall
+// behind net/http's response buffer.
 func CopyBuffer(dst io.Writer, src io.Reader) (int64, error) {
 	bufPtr := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bufPtr)
-	return io.CopyBuffer(writerOnly{dst}, src, *bufPtr)
+	buf := *bufPtr
+	flusher, canFlush := dst.(http.Flusher)
+	var written int64
+	flushedFirst := false
+	for {
+		nr, rerr := src.Read(buf)
+		if nr > 0 {
+			nw, werr := dst.Write(buf[:nr])
+			if nw > 0 {
+				written += int64(nw)
+			}
+			if werr != nil {
+				return written, werr
+			}
+			if nr != nw {
+				return written, io.ErrShortWrite
+			}
+			if canFlush && !flushedFirst {
+				flusher.Flush()
+				flushedFirst = true
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return written, nil
+			}
+			return written, rerr
+		}
+	}
 }
 
 // HasSensitiveHeaders reports whether a StreamLink contains credentials that

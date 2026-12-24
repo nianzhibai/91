@@ -422,25 +422,14 @@ func (c *Catalog) PruneShortsFeeds(ctx context.Context, activeSince time.Time, m
 	if maxSessions <= 0 {
 		return nil
 	}
-	var cutAccess int64
-	var cutToken string
-	err := c.db.QueryRowContext(ctx,
-		`SELECT last_access, token
-		   FROM shorts_feed_sessions
-		  ORDER BY last_access DESC, token DESC
-		  LIMIT 1 OFFSET ?`, maxSessions,
-	).Scan(&cutAccess, &cutToken)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	_, err = c.db.ExecContext(ctx,
+	_, err := c.db.ExecContext(ctx,
 		`DELETE FROM shorts_feed_sessions
-		  WHERE last_access < ?
-		     OR (last_access = ? AND token <= ?)`,
-		cutAccess, cutAccess, cutToken,
+		  WHERE token NOT IN (
+		    SELECT token
+		      FROM shorts_feed_sessions
+		     ORDER BY last_access DESC, token DESC
+		     LIMIT ?
+		  )`, maxSessions,
 	)
 	return err
 }

@@ -104,7 +104,7 @@ func (c Comparison) FrameRatio() float64 {
 type PreparedSignature struct {
 	At         []time.Duration
 	Hashes     []uint64
-	Windows    []int16
+	Windows    []int32
 	NumWindows int
 	Duration   time.Duration
 	Static     bool
@@ -116,7 +116,7 @@ type PreparedSignature struct {
 	// and Windows in one contiguous allocation with zero pointer chasing.
 	inlineAt     [24]time.Duration
 	inlineHashes [24]uint64
-	inlineWin    [24]int16
+	inlineWin    [24]int32
 }
 
 // Prepare builds a reusable PreparedSignature for repeated comparisons.
@@ -137,7 +137,7 @@ func Prepare(s *Signature) *PreparedSignature {
 
 	var at []time.Duration
 	var hashes []uint64
-	var windows []int16
+	var windows []int32
 	if n <= len(p.inlineAt) {
 		at = p.inlineAt[:n]
 		hashes = p.inlineHashes[:n]
@@ -145,7 +145,7 @@ func Prepare(s *Signature) *PreparedSignature {
 	} else {
 		at = make([]time.Duration, n)
 		hashes = make([]uint64, n)
-		windows = make([]int16, n)
+		windows = make([]int32, n)
 	}
 	var origWinStack [24]int
 	var origWindows []int
@@ -239,7 +239,7 @@ func Prepare(s *Signature) *PreparedSignature {
 		} else {
 			extraCounts[dense]++
 		}
-		windows[i] = int16(dense)
+		windows[i] = int32(dense)
 	}
 
 	p.At = at
@@ -502,7 +502,7 @@ func comparePreparedDirected(a, b *PreparedSignature) Comparison {
 		useDirectAt = false
 	}
 	scale := 1.0
-	if !useDirectAt {
+	if !useDirectAt && a.Duration > 0 && b.Duration > 0 {
 		scale = float64(b.Duration) / float64(a.Duration)
 	}
 
@@ -553,7 +553,7 @@ func couldMatchAtLeast(a, b *PreparedSignature, minWindows int) bool {
 		useDirectAt = false
 	}
 	scale := 1.0
-	if !useDirectAt {
+	if !useDirectAt && a.Duration > 0 && b.Duration > 0 {
 		scale = float64(b.Duration) / float64(a.Duration)
 	}
 

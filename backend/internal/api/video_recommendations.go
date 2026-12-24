@@ -223,8 +223,8 @@ func (s *Server) cachedRecommendationTagStats(ctx context.Context) (recommend.Ta
 	if cached, version, ok := s.recommendCache.getTagStats(now); ok {
 		return cached, nil
 	} else {
-		return s.recommendCache.refreshTagStatsSingleflight(version, func() (recommend.TagStats, error) {
-			return s.refreshRecommendationTagStats(ctx, version, now)
+		return s.recommendCache.refreshTagStatsSingleflight(ctx, version, func(loadCtx context.Context) (recommend.TagStats, error) {
+			return s.refreshRecommendationTagStats(loadCtx, version, now)
 		})
 	}
 }

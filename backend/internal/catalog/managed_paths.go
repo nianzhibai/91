@@ -38,18 +38,17 @@ func (c *Catalog) MigrateManagedPaths(ctx context.Context, previewDir string) (r
 		return nil
 	}
 	for _, table := range []struct{ name, key string }{{"videos", "id"}, {"duplicate_asset_cleanup_jobs", "video_id"}} {
-		// Pre-filter in SQL for legacy path shapes (absolute, dot-relative,
-		// backslash, or legacy data/previews/...) so already-portable rows are
-		// skipped without loading the entire catalog on every startup.
+		// Pre-filter in SQL for any non-portable path shape (contains any path
+		// separator, starts with '.', or contains ':') so already-portable bare
+		// filenames are skipped without missing custom relative preview paths.
 		rows, err := readManagedPathRows(ctx, tx, `
 SELECT `+table.key+`, preview_local
   FROM `+table.name+`
  WHERE COALESCE(preview_local, '') != ''
    AND (
-     preview_local LIKE '/%'
+     INSTR(preview_local, '/') > 0
+     OR INSTR(preview_local, '\') > 0
      OR preview_local LIKE '.%'
-     OR preview_local LIKE '%\%'
-     OR preview_local LIKE 'data/previews/%'
      OR preview_local LIKE '%:%'
    )`)
 		if err != nil {

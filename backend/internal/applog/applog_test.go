@@ -16,6 +16,7 @@ func TestRedactionPreservesDiagnosticContextAndProtectsSecrets(t *testing.T) {
 		`Authorization: Bearer private-token`,
 		`Cookie: session=private-session; other=private-cookie`,
 		`{"access_token":"private-access","refresh_token":"private-refresh","password":"private-pass"}`,
+		`provider failed: body={"password":"a\"private-tail"}`,
 		`GET /api/status?token=private-token&dir=42`,
 		`request failed: Get "https://example.com/path?signature=private-signature": deadline exceeded`,
 		`https://example.com/file?X-Amz-Signature=private-signature&X-Amz-Credential=private-credential&auth_key=private-auth`,

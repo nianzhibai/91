@@ -188,7 +188,8 @@ INSERT INTO user_video_events (
 
 	seenStmt, err := tx.PrepareContext(ctx, `
 INSERT INTO user_video_seen (user_id, video_id, seen_at)
-VALUES (?, ?, ?)
+SELECT ?, ?, ?
+ WHERE EXISTS (SELECT 1 FROM videos WHERE id = ?)
 ON CONFLICT(user_id, video_id) DO UPDATE SET
   seen_at = MAX(user_video_seen.seen_at, excluded.seen_at)`)
 	if err != nil {
@@ -227,7 +228,7 @@ ON CONFLICT(user_id, video_id) DO UPDATE SET
 		); err != nil {
 			return nil, err
 		}
-		if _, err := seenStmt.ExecContext(ctx, userID, videoID, createdMS); err != nil {
+		if _, err := seenStmt.ExecContext(ctx, userID, videoID, createdMS, videoID); err != nil {
 			return nil, err
 		}
 		persisted = append(persisted, UserVideoEventInput{

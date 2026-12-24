@@ -74,16 +74,19 @@ func handleOpenAPI(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	ae := strings.ToLower(r.Header.Get("Accept-Encoding"))
-	if len(openAPIBrotli) > 0 && strings.Contains(ae, "br") && !strings.Contains(ae, "br;q=0") {
-		w.Header().Set("Content-Encoding", "br")
-		_, _ = w.Write(openAPIBrotli)
-		return
-	}
-	if len(openAPIGzip) > 0 && strings.Contains(ae, "gzip") && !strings.Contains(ae, "gzip;q=0") {
-		w.Header().Set("Content-Encoding", "gzip")
-		_, _ = w.Write(openAPIGzip)
-		return
+	switch httpapi.NegotiateEncoding(r.Header.Values("Accept-Encoding")) {
+	case "br":
+		if len(openAPIBrotli) > 0 {
+			w.Header().Set("Content-Encoding", "br")
+			_, _ = w.Write(openAPIBrotli)
+			return
+		}
+	case "gzip":
+		if len(openAPIGzip) > 0 {
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(openAPIGzip)
+			return
+		}
 	}
 	_, _ = w.Write(openAPIDocument)
 }

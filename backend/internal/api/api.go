@@ -827,11 +827,15 @@ func (s *Server) videoCollectionSummary(ctx context.Context, current *catalog.Vi
 }
 
 func (s *Server) handleTags(w http.ResponseWriter, r *http.Request) {
+	if err := r.Context().Err(); err != nil {
+		return
+	}
 	now := time.Now()
 	s.tagCacheMu.Lock()
 	cacheVersion := s.tagCacheVersion
 	if s.tagCache != nil && now.Before(s.tagCacheUntil) {
-		out := append([]TagDTO(nil), s.tagCache...)
+		out := make([]TagDTO, len(s.tagCache))
+		copy(out, s.tagCache)
 		s.tagCacheMu.Unlock()
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, out)
@@ -840,13 +844,19 @@ func (s *Server) handleTags(w http.ResponseWriter, r *http.Request) {
 	if s.tagCacheInflight != nil && s.tagCacheFlightV == cacheVersion {
 		flight := s.tagCacheInflight
 		s.tagCacheMu.Unlock()
-		<-flight.done
+		select {
+		case <-flight.done:
+		case <-r.Context().Done():
+			return
+		}
 		if flight.err != nil {
 			writeErr(w, r, http.StatusInternalServerError, flight.err)
 			return
 		}
+		out := make([]TagDTO, len(flight.out))
+		copy(out, flight.out)
 		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, http.StatusOK, append([]TagDTO(nil), flight.out...))
+		writeJSON(w, http.StatusOK, out)
 		return
 	}
 	flight := &tagListFlight{done: make(chan struct{})}
@@ -854,7 +864,9 @@ func (s *Server) handleTags(w http.ResponseWriter, r *http.Request) {
 	s.tagCacheFlightV = cacheVersion
 	s.tagCacheMu.Unlock()
 
-	stats, err := s.Catalog.ListTags(r.Context())
+	loadCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+	stats, err := s.Catalog.ListTags(loadCtx)
+	cancel()
 	var out []TagDTO
 	if err == nil {
 		out = make([]TagDTO, 0, len(stats))
@@ -871,11 +883,16 @@ func (s *Server) handleTags(w http.ResponseWriter, r *http.Request) {
 		s.tagCacheInflight = nil
 	}
 	if err == nil && cacheVersion == s.tagCacheVersion {
-		s.tagCache = append([]TagDTO(nil), out...)
+		cached := make([]TagDTO, len(out))
+		copy(cached, out)
+		s.tagCache = cached
 		s.tagCacheUntil = now.Add(30 * time.Second)
 	}
 	s.tagCacheMu.Unlock()
 
+	if r.Context().Err() != nil {
+		return
+	}
 	if err != nil {
 		writeErr(w, r, http.StatusInternalServerError, err)
 		return

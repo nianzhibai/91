@@ -52,7 +52,7 @@ func (c *Catalog) addVideoDirPathColumn(ctx context.Context) error {
 func (c *Catalog) ensureVideoDirPathTriggers(ctx context.Context) error {
 	dirExpr := videoDirPathSQL("NEW")
 	sync := `UPDATE videos SET dir_path = ` + dirExpr + ` WHERE id = NEW.id AND dir_path != ` + dirExpr + `;`
-	insertSQL := `CREATE TRIGGER sync_video_dir_path_on_insert AFTER INSERT ON videos WHEN NEW.dir_path = '' AND (COALESCE(NEW.ancestor_dir_names, '') != '' OR COALESCE(NEW.dir_name, '') != '') BEGIN ` + sync + ` END`
+	insertSQL := `CREATE TRIGGER sync_video_dir_path_on_insert AFTER INSERT ON videos WHEN NEW.dir_path != ` + dirExpr + ` BEGIN ` + sync + ` END`
 	updateSQL := `CREATE TRIGGER sync_video_dir_path_on_update AFTER UPDATE OF ancestor_dir_names, dir_name, parent_id, drive_id ON videos BEGIN ` + sync + ` END`
 
 	existing := map[string]string{}

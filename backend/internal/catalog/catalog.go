@@ -31,9 +31,6 @@ type Catalog struct {
 	db          *sql.DB
 	driveEvents driveevents.Hub
 
-	// authEpoch increments on every session/user mutation made through Catalog
-	// so HTTP auth caches invalidate immediately without DB queries.
-	authEpoch atomic.Uint64
 	// catalogVersion increments on every video/drive/tag/reaction write made
 	// through Catalog so deterministic feed caches can skip full SQL re-queries.
 	catalogVersion atomic.Uint64
@@ -47,14 +44,6 @@ type Catalog struct {
 	// tagMaintenanceMu serializes rule edits with full-library maintenance so a
 	// matcher built from an older rule set cannot overwrite a just-edited tag.
 	tagMaintenanceMu sync.Mutex
-}
-
-// AuthVersion returns a monotonic counter incremented on local session/user changes.
-func (c *Catalog) AuthVersion() uint64 {
-	if c == nil {
-		return 0
-	}
-	return c.authEpoch.Load()
 }
 
 // CatalogVersion returns a monotonic counter incremented on local catalog mutations.
@@ -87,12 +76,12 @@ func Open(path string) (*Catalog, error) {
 	// Reserve the writer before a read-modify-write transaction takes a snapshot.
 	// Deferred transactions can fail on promotion with SQLITE_BUSY even with a
 	// busy timeout. Read-only transactions and ordinary WAL reads stay concurrent.
-	// synchronous=NORMAL is SQLite's recommended WAL durability setting (crash-safe
-	// without per-commit fsync stalls), cache_size=-16000 gives 16 MiB per conn,
-	// temp_store=MEMORY avoids spilling sorts to disk, and mmap_size shares the
-	// OS page cache across connections. A 15s busy_timeout avoids writer
+	// Retain SQLite WAL default synchronous=FULL so acknowledged security and
+	// blacklist commits remain durable across sudden power loss; cache_size=-16000
+	// gives 16 MiB per conn, temp_store=MEMORY avoids spilling sorts to disk,
+	// mmap_size shares OS page cache, and busy_timeout(15000) prevents writer
 	// starvation under heavy concurrent scans.
-	dsn := path + "?_pragma=busy_timeout(15000)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(268435456)&_pragma=wal_autocheckpoint(4000)&_txlock=immediate"
+	dsn := path + "?_pragma=busy_timeout(15000)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(268435456)&_pragma=wal_autocheckpoint(4000)&_txlock=immediate"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -4356,9 +4345,6 @@ func (c *Catalog) CreateSessionUntil(ctx context.Context, token string, expiresA
 	_, err := c.db.ExecContext(ctx,
 		`INSERT INTO admin_sessions (token, created_at, expires_at, user_id) VALUES (?, ?, ?, ?)`,
 		token, now.UnixMilli(), expiresAt.UnixMilli(), userID)
-	if err == nil {
-		c.authEpoch.Add(1)
-	}
 	return err
 }
 
@@ -4373,10 +4359,48 @@ SELECT ?, ?, ?, id FROM users WHERE id = ? AND password = ? AND banned = 0`,
 		return false, err
 	}
 	rows, err := result.RowsAffected()
-	if err == nil && rows == 1 {
-		c.authEpoch.Add(1)
-	}
 	return rows == 1, err
+}
+
+// SessionUserInfo combines a session row with its owning user's authorization
+// fields in one live SQLite lookup so online cross-process password resets and
+// revocations take effect immediately without an extra roundtrip.
+type SessionUserInfo struct {
+	ExpiresAt time.Time
+	UserID    int64
+	Role      string
+	Banned    bool
+	UserFound bool
+}
+
+func (c *Catalog) GetSessionWithUser(ctx context.Context, token string) (SessionUserInfo, bool, error) {
+	var expires int64
+	var userID int64
+	var role string
+	var banned int
+	var userFound int
+	err := c.db.QueryRowContext(ctx, `
+SELECT s.expires_at,
+       COALESCE(s.user_id, 0),
+       COALESCE(u.role, ''),
+       COALESCE(u.banned, 0),
+       CASE WHEN u.id IS NOT NULL THEN 1 ELSE 0 END
+  FROM admin_sessions s
+  LEFT JOIN users u ON u.id = s.user_id
+ WHERE s.token = ?`, token).Scan(&expires, &userID, &role, &banned, &userFound)
+	if err == sql.ErrNoRows {
+		return SessionUserInfo{}, false, nil
+	}
+	if err != nil {
+		return SessionUserInfo{}, false, err
+	}
+	return SessionUserInfo{
+		ExpiresAt: time.UnixMilli(expires),
+		UserID:    userID,
+		Role:      role,
+		Banned:    banned != 0,
+		UserFound: userFound != 0,
+	}, true, nil
 }
 
 func (c *Catalog) GetSession(ctx context.Context, token string) (SessionInfo, bool, error) {
@@ -4415,15 +4439,11 @@ func (c *Catalog) UpdateSessionExpires(ctx context.Context, token string, expire
 	if rows, err := res.RowsAffected(); err == nil && rows == 0 {
 		return sql.ErrNoRows
 	}
-	c.authEpoch.Add(1)
 	return nil
 }
 
 func (c *Catalog) DeleteSession(ctx context.Context, token string) error {
 	_, err := c.db.ExecContext(ctx, `DELETE FROM admin_sessions WHERE token = ?`, token)
-	if err == nil {
-		c.authEpoch.Add(1)
-	}
 	return err
 }
 
@@ -4432,9 +4452,6 @@ func (c *Catalog) DeleteSessionsForUser(ctx context.Context, userID int64) error
 		return nil
 	}
 	_, err := c.db.ExecContext(ctx, `DELETE FROM admin_sessions WHERE user_id = ?`, userID)
-	if err == nil {
-		c.authEpoch.Add(1)
-	}
 	return err
 }
 

@@ -170,6 +170,27 @@ func (s *feedSessionStore[K, V]) peek(token string) (V, bool) {
 	return entry.value, true
 }
 
+func (s *feedSessionStore[K, V]) forEach(fn func(token string, value V)) {
+	if fn == nil {
+		return
+	}
+	type pair struct {
+		token string
+		value V
+	}
+	s.mu.Lock()
+	items := make([]pair, 0, len(s.sessions))
+	for token, entry := range s.sessions {
+		if entry != nil {
+			items = append(items, pair{token: token, value: entry.value})
+		}
+	}
+	s.mu.Unlock()
+	for _, item := range items {
+		fn(item.token, item.value)
+	}
+}
+
 func (s *feedSessionStore[K, V]) deleteWhere(match func(V) bool) {
 	if match == nil {
 		return

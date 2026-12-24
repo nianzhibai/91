@@ -296,4 +296,18 @@ func TestDirectoryTagsBoundariesPriorityAndMigration(t *testing.T) {
 	if got := loadStoredVideo(t, cat, "move").AncestorDirNames; len(got) != 0 {
 		t.Fatalf("migrated ancestor dirs = %v, want nil", got)
 	}
+
+	// Batch tag sync must preserve case-distinct Base64 video IDs.
+	seedTestVideos(t, cat,
+		&Video{ID: "YWFhLm1wNA", FileName: "aaa.mp4", Title: "旅行 clip 1", Size: 100},
+		&Video{ID: "YWFHLm1wNA", FileName: "aaG.mp4", Title: "旅行 clip 2", Size: 100},
+	)
+	if err := cat.ReconcileVideoTags(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"YWFhLm1wNA", "YWFHLm1wNA"} {
+		if got := loadStoredVideo(t, cat, id).Tags; !slices.Equal(got, []string{"旅行"}) {
+			t.Fatalf("case-distinct video %s tags = %v, want [旅行]", id, got)
+		}
+	}
 }
