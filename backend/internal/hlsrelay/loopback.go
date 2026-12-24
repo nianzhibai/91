@@ -1,9 +1,10 @@
 package hlsrelay
 
 import (
-	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -30,13 +31,13 @@ const maxResources = 64 * 1024
 type Loopback struct {
 	URL       string
 	root      *url.URL
+	rootURL   string
 	headers   http.Header
 	policy    drives.HLSRelay
 	client    *http.Client
 	prefix    string
 	mu        sync.Mutex
 	resources map[string]*url.URL
-	paths     map[string]string
 	lastErr   error
 	ctx       context.Context
 	cancel    context.CancelCauseFunc
@@ -61,12 +62,12 @@ func Start(ctx context.Context, link *drives.StreamLink, policy drives.HLSRelay)
 	if err != nil {
 		return nil, err
 	}
-	relay := &Loopback{root: root, headers: link.Headers.Clone(), policy: policy,
+	relay := &Loopback{root: root, rootURL: root.String(), headers: link.Headers.Clone(), policy: policy,
 		client: streamhttp.NewClient(0), prefix: "/" + uuid.NewString() + "/",
-		resources: make(map[string]*url.URL), paths: make(map[string]string)}
+		resources: make(map[string]*url.URL)}
 	relay.policy.AllowedHosts = append([]string(nil), policy.AllowedHosts...)
 	rootPath := relay.prefix + "index.m3u8"
-	relay.resources[rootPath], relay.paths[root.String()] = root, rootPath
+	relay.resources[rootPath] = root
 	relay.URL = "http://" + listener.Addr().String() + rootPath
 	relayCtx, cancel := context.WithCancelCause(ctx)
 	relay.ctx, relay.cancel = relayCtx, cancel
@@ -167,20 +168,43 @@ func (h *Loopback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
 		return
 	}
-	body := bufio.NewReader(response.Body)
-	if r.Method != http.MethodHead {
-		prefix, _ := body.Peek(len("#EXTM3U"))
-		if bytes.Equal(prefix, []byte("#EXTM3U")) || strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "mpegurl") {
-			data, err := io.ReadAll(io.LimitReader(body, maxPlaylistBytes+1))
-			if err != nil || len(data) > maxPlaylistBytes {
+	if r.Method == http.MethodHead {
+		for _, key := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"} {
+			if value := response.Header.Get(key); value != "" {
+				w.Header().Set(key, value)
+			}
+		}
+		w.WriteHeader(response.StatusCode)
+		return
+	}
+	var peek [len("#EXTM3U")]byte
+	n, readErr := io.ReadFull(response.Body, peek[:])
+	isMPEGURL := strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "mpegurl")
+	if bytes.Equal(peek[:n], []byte("#EXTM3U")) || isMPEGURL {
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			if r.Context().Err() == nil {
+				h.fail(w, errors.New("invalid HLS playlist response"))
+			}
+			return
+		}
+		var buf bytes.Buffer
+		buf.Write(peek[:n])
+		if readErr == nil {
+			if _, err := io.Copy(&buf, io.LimitReader(response.Body, int64(maxPlaylistBytes+1-n))); err != nil {
 				if r.Context().Err() == nil {
 					h.fail(w, errors.New("invalid HLS playlist response"))
 				}
 				return
 			}
-			h.playlist(w, r, response.Request.URL, string(data))
+		}
+		if buf.Len() > maxPlaylistBytes {
+			if r.Context().Err() == nil {
+				h.fail(w, errors.New("invalid HLS playlist response"))
+			}
 			return
 		}
+		h.playlist(w, r, response.Request.URL, buf.String())
+		return
 	}
 	for _, key := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"} {
 		if value := response.Header.Get(key); value != "" {
@@ -188,27 +212,32 @@ func (h *Loopback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(response.StatusCode)
-	if r.Method != http.MethodHead {
-		if _, err := io.Copy(w, body); err != nil && r.Context().Err() == nil {
-			h.record(errors.New("HLS media read failed"))
+	var copyErr error
+	if n > 0 {
+		_, copyErr = w.Write(peek[:n])
+	}
+	if copyErr == nil {
+		if readErr == nil {
+			_, copyErr = streamhttp.CopyBuffer(w, response.Body)
+		} else if !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			copyErr = readErr
 		}
+	}
+	if copyErr != nil && r.Context().Err() == nil {
+		h.record(errors.New("HLS media read failed"))
 	}
 }
 
 func (h *Loopback) playlist(w http.ResponseWriter, r *http.Request, base *url.URL, data string) {
+	staged := make(map[string]*url.URL)
 	local, err := hlsplaylist.Rewrite(data, func(raw string) (string, error) {
 		target, err := Resolve(h.root, base, raw, h.policy.AllowedHosts)
 		if err != nil {
 			return "", err
 		}
-		h.mu.Lock()
-		defer h.mu.Unlock()
 		key := target.String()
-		if local, ok := h.paths[key]; ok {
-			return local, nil
-		}
-		if len(h.resources) >= maxResources {
-			return "", errors.New("HLS resource limit reached")
+		if key == h.rootURL {
+			return h.prefix + "index.m3u8", nil
 		}
 		ext := path.Ext(target.Path)
 		// Preserve standard extensions for FFmpeg's HLS demuxer without disclosing
@@ -216,14 +245,35 @@ func (h *Loopback) playlist(w http.ResponseWriter, r *http.Request, base *url.UR
 		if len(ext) > 10 || strings.ContainsAny(ext, "?#%") {
 			ext = ""
 		}
-		local := h.prefix + strconv.Itoa(len(h.resources)) + ext
-		h.resources[local], h.paths[key] = target, local
+		digest := sha256.Sum256([]byte(key))
+		local := h.prefix + hex.EncodeToString(digest[:16]) + ext
+		if _, exists := staged[local]; !exists {
+			staged[local] = target
+		}
 		return local, nil
 	})
 	if err != nil {
 		h.fail(w, errors.New("invalid HLS resource playlist"))
 		return
 	}
+	h.mu.Lock()
+	newCount := 0
+	for localPath := range staged {
+		if h.resources[localPath] == nil {
+			newCount++
+		}
+	}
+	if len(h.resources)+newCount > maxResources {
+		h.mu.Unlock()
+		h.fail(w, errors.New("invalid HLS resource playlist"))
+		return
+	}
+	for localPath, target := range staged {
+		if h.resources[localPath] == nil {
+			h.resources[localPath] = target
+		}
+	}
+	h.mu.Unlock()
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	if r.Method != http.MethodHead {
 		_, _ = io.WriteString(w, local)

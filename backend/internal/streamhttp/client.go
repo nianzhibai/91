@@ -9,6 +9,28 @@ import (
 	"time"
 )
 
+var sharedTransport = newSharedTransport()
+
+func newSharedTransport() *http.Transport {
+	var t *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		t = base.Clone()
+	} else {
+		t = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ForceAttemptHTTP2:     true,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	t.MaxIdleConns = 256
+	t.MaxIdleConnsPerHost = 64
+	t.ReadBufferSize = 64 << 10
+	t.WriteBufferSize = 64 << 10
+	return t
+}
+
 // NewClient returns a streaming client that follows redirects without leaking
 // drive credentials or adding an implicit Referer to a different origin.
 //
@@ -19,6 +41,7 @@ import (
 func NewClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout:       timeout,
+		Transport:     sharedTransport,
 		CheckRedirect: CheckRedirect,
 	}
 }
@@ -27,7 +50,8 @@ func NewClient(timeout time.Duration) *http.Client {
 // response is returned to the caller even when it is a redirect.
 func NewNoRedirectClient(timeout time.Duration) *http.Client {
 	return &http.Client{
-		Timeout: timeout,
+		Timeout:   timeout,
+		Transport: sharedTransport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

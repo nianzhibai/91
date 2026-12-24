@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -31,6 +30,7 @@ const (
 	linkCacheExpiryMargin = 15 * time.Second
 	linkCacheMaxEntries   = 2048
 	linkResolveTimeout    = 15 * time.Second
+	cachePruneInterval    = 30 * time.Second
 )
 
 // Registry 管理多个 Drive 实例
@@ -76,13 +76,18 @@ func (r *Registry) Remove(id string) {
 type Proxy struct {
 	Registry *Registry
 	// linkCache key: driveID + "/" + fileID (+ User-Agent for UA-bound links)
-	cacheMu            sync.Mutex
-	cache              map[string]cachedLink
-	inflight           map[string]*linkCall
-	playbackCache      map[string]cachedPlayback
-	playbackInflight   map[string]*playbackCall
-	playbackPreparing  map[string]*playbackCall
+	cacheMu                sync.Mutex
+	cache                  map[string]cachedLink
+	cacheLastPrune         time.Time
+	inflight               map[string]*linkCall
+	playbackCache          map[string]cachedPlayback
+	playbackCacheLastPrune time.Time
+	playbackInflight       map[string]*playbackCall
+	playbackPreparing      map[string]*playbackCall
+
+	observedMu         sync.Mutex
 	observedURLSources map[streamObservationKey]observedURLSource
+	observedLastPrune  time.Time
 	// resolveTimeout is kept on the proxy so timeout behavior can be tested
 	// without making production tests wait for the full provider deadline.
 	resolveTimeout time.Duration
@@ -211,11 +216,6 @@ func (p *Proxy) invalidateDriveLinks(driveID string, retire bool) {
 		}
 	}
 	if retire {
-		for key := range p.observedURLSources {
-			if key.driveID == driveID {
-				delete(p.observedURLSources, key)
-			}
-		}
 		for key := range p.playbackInflight {
 			if strings.HasPrefix(key, prefix) {
 				delete(p.playbackInflight, key)
@@ -233,6 +233,16 @@ func (p *Proxy) invalidateDriveLinks(driveID string, retire bool) {
 		}
 	}
 	p.cacheMu.Unlock()
+
+	if retire {
+		p.observedMu.Lock()
+		for key := range p.observedURLSources {
+			if key.driveID == driveID {
+				delete(p.observedURLSources, key)
+			}
+		}
+		p.observedMu.Unlock()
+	}
 }
 
 func (p *Proxy) driveInitError(driveID string) (driveInitError, bool) {
@@ -347,16 +357,20 @@ func cachedLinkValid(c cachedLink, now time.Time) bool {
 }
 
 func (p *Proxy) storeCachedLinkLocked(key string, link *drives.StreamLink, now time.Time) {
-	for existingKey, cached := range p.cache {
-		if !cachedLinkValid(cached, now) {
-			delete(p.cache, existingKey)
-		}
-	}
 	next := cachedLink{link: link, fetched: now, used: now}
 	if !cachedLinkValid(next, now) {
 		return
 	}
-	if len(p.cache) >= linkCacheMaxEntries {
+	_, exists := p.cache[key]
+	if (!exists && len(p.cache) >= linkCacheMaxEntries) || now.Sub(p.cacheLastPrune) >= cachePruneInterval {
+		for existingKey, cached := range p.cache {
+			if !cachedLinkValid(cached, now) {
+				delete(p.cache, existingKey)
+			}
+		}
+		p.cacheLastPrune = now
+	}
+	if !exists && len(p.cache) >= linkCacheMaxEntries {
 		var oldestKey string
 		var oldestUsed time.Time
 		for existingKey, cached := range p.cache {
@@ -540,7 +554,10 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, d drives.Drive, li
 	}
 	w.Header().Set("Cache-Control", "private, max-age=300")
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	if r.Method == http.MethodHead {
+		return nil
+	}
+	_, _ = streamhttp.CopyBuffer(w, resp.Body)
 	return nil
 }
 

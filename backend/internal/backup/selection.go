@@ -7,12 +7,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/nianzhibai/91/backend/internal/catalog"
 )
+
+type sqlQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
 
 // snapshotSelectionState is the small amount of catalog state needed while
 // selecting file assets after the SQLite snapshot has been filtered.
@@ -156,39 +162,114 @@ func filterSnapshotDatabase(
 	return state, nil
 }
 
+// collectLiveSnapshotSelectionState reads the minimal catalog metadata needed
+// to snapshot live asset files while persistence.Lock is held, without writing,
+// deleting, or vacuuming the snapshot database.
+func collectLiveSnapshotSelectionState(
+	ctx context.Context,
+	databasePath string,
+	selection BackupSelection,
+) (snapshotSelectionState, error) {
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(databasePath),
+		RawQuery: "mode=ro&_pragma=busy_timeout(5000)",
+	}).String()
+	database, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return snapshotSelectionState{}, fmt.Errorf("backup: open SQLite snapshot for asset selection: %w", err)
+	}
+	database.SetMaxOpenConns(1)
+	defer database.Close()
+
+	state, selectedDrives, err := loadSnapshotDrives(ctx, database, selection)
+	if err != nil {
+		return snapshotSelectionState{}, err
+	}
+	if selection.UploadStorage {
+		selectedDrives["local-upload"] = struct{}{}
+		selectedDrives[catalog.TelegramLocalDriveID] = struct{}{}
+		tgFiles, err := queryTelegramSnapshotFiles(ctx, database)
+		if err != nil {
+			return snapshotSelectionState{}, err
+		}
+		state.TelegramUploadFiles = tgFiles
+	} else {
+		state.TelegramUploadFiles = make(map[string]catalog.TelegramLocalFile)
+	}
+	if !selection.AllResources() || len(state.LocalStorageRoots) > 0 {
+		var filterDrives map[string]struct{}
+		if !selection.AllResources() {
+			filterDrives = selectedDrives
+		}
+		if err := collectSnapshotAssetsFrom(ctx, database, &state, filterDrives); err != nil {
+			return snapshotSelectionState{}, err
+		}
+	}
+	return state, nil
+}
+
 // selectSnapshotDrives records the selected drives in the temporary
 // backup_selected_drives table and prepares the per-drive asset state.
 func selectSnapshotDrives(ctx context.Context, tx *sql.Tx, selection BackupSelection) (snapshotSelectionState, error) {
+	state, selectedDrives, err := loadSnapshotDrives(ctx, tx, selection)
+	if err != nil {
+		return snapshotSelectionState{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE backup_selected_drives (id TEXT PRIMARY KEY)`); err != nil {
+		return snapshotSelectionState{}, err
+	}
+	for id := range selectedDrives {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO backup_selected_drives (id) VALUES (?)`, id); err != nil {
+			return snapshotSelectionState{}, err
+		}
+	}
+	// The built-in local upload drive is intentionally not stored as a drives row
+	// on every deployment, but its videos still belong to the upload selection.
+	if selection.UploadStorage {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO backup_selected_drives (id) VALUES ('local-upload')`); err != nil {
+			return snapshotSelectionState{}, err
+		}
+	}
+	return state, nil
+}
+
+func loadSnapshotDrives(
+	ctx context.Context,
+	q sqlQuerier,
+	selection BackupSelection,
+) (snapshotSelectionState, map[string]struct{}, error) {
 	type driveInfo struct {
 		id        string
 		kind      string
 		localPath string
 	}
 	var drives []driveInfo
-	rows, err := tx.QueryContext(ctx, `SELECT id, kind, COALESCE(credentials, '{}') FROM drives`)
+	rows, err := q.QueryContext(ctx, `SELECT id, kind, COALESCE(credentials, '{}') FROM drives`)
 	if err != nil {
-		return snapshotSelectionState{}, err
+		return snapshotSelectionState{}, nil, err
 	}
 	for rows.Next() {
 		var id, kind, credentialsJSON string
 		if err := rows.Scan(&id, &kind, &credentialsJSON); err != nil {
 			_ = rows.Close()
-			return snapshotSelectionState{}, err
+			return snapshotSelectionState{}, nil, err
 		}
 		var credentials map[string]string
 		if err := json.Unmarshal([]byte(credentialsJSON), &credentials); err != nil {
 			_ = rows.Close()
-			return snapshotSelectionState{}, fmt.Errorf("backup: decode credentials for drive %s: %w", id, err)
+			return snapshotSelectionState{}, nil, fmt.Errorf("backup: decode credentials for drive %s: %w", id, err)
 		}
 		drives = append(drives, driveInfo{id: id, kind: kind, localPath: strings.TrimSpace(credentials["path"])})
 	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return snapshotSelectionState{}, nil, err
+	}
 	if err := rows.Close(); err != nil {
-		return snapshotSelectionState{}, err
+		return snapshotSelectionState{}, nil, err
 	}
 
-	if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE backup_selected_drives (id TEXT PRIMARY KEY)`); err != nil {
-		return snapshotSelectionState{}, err
-	}
 	state := snapshotSelectionState{
 		Selection:             selection,
 		SelectedVideoIDs:      make(map[string]struct{}),
@@ -196,23 +277,22 @@ func selectSnapshotDrives(ctx context.Context, tx *sql.Tx, selection BackupSelec
 		SelectedUploadFiles:   make(map[string]struct{}),
 		SelectedCrawlerDrives: make(map[string]struct{}),
 	}
+	selectedDrives := make(map[string]struct{}, len(drives))
 	for _, drive := range drives {
 		if !driveKindSelected(drive.kind, selection) {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO backup_selected_drives (id) VALUES (?)`, drive.id); err != nil {
-			return snapshotSelectionState{}, err
-		}
+		selectedDrives[drive.id] = struct{}{}
 		switch strings.ToLower(strings.TrimSpace(drive.kind)) {
 		case "scriptcrawler":
 			state.SelectedCrawlerDrives[drive.id] = struct{}{}
 		case "localstorage":
 			if drive.localPath == "" {
-				return snapshotSelectionState{}, fmt.Errorf("backup: local storage %s has no configured path", drive.id)
+				return snapshotSelectionState{}, nil, fmt.Errorf("backup: local storage %s has no configured path", drive.id)
 			}
 			resolvedPath, err := resolveLocalStoragePath(drive.localPath)
 			if err != nil {
-				return snapshotSelectionState{}, fmt.Errorf("backup: resolve local storage %s: %w", drive.id, err)
+				return snapshotSelectionState{}, nil, fmt.Errorf("backup: resolve local storage %s: %w", drive.id, err)
 			}
 			state.LocalStorageRoots = append(state.LocalStorageRoots, snapshotLocalStorageRoot{
 				LocalStorageRoot: LocalStorageRoot{
@@ -224,14 +304,7 @@ func selectSnapshotDrives(ctx context.Context, tx *sql.Tx, selection BackupSelec
 			})
 		}
 	}
-	// The built-in local upload drive is intentionally not stored as a drives row
-	// on every deployment, but its videos still belong to the upload selection.
-	if selection.UploadStorage {
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO backup_selected_drives (id) VALUES ('local-upload')`); err != nil {
-			return snapshotSelectionState{}, err
-		}
-	}
-	return state, nil
+	return state, selectedDrives, nil
 }
 
 // pruneSnapshotTables applies the catalogTables policy to a snapshot: rows of
@@ -281,7 +354,16 @@ func pruneSnapshotTables(ctx context.Context, tx *sql.Tx, selection BackupSelect
 
 // collectSnapshotAssets records the files owned by the archived videos.
 func collectSnapshotAssets(ctx context.Context, tx *sql.Tx, state *snapshotSelectionState) error {
-	rows, err := tx.QueryContext(ctx, `
+	return collectSnapshotAssetsFrom(ctx, tx, state, nil)
+}
+
+func collectSnapshotAssetsFrom(
+	ctx context.Context,
+	q sqlQuerier,
+	state *snapshotSelectionState,
+	selectedDrives map[string]struct{},
+) error {
+	rows, err := q.QueryContext(ctx, `
 SELECT id, drive_id, file_id, COALESCE(preview_local, '')
   FROM videos
 UNION ALL SELECT '',drive_id,file_id,'' FROM merged_videos WHERE file_id!='' AND source_state='recorded'`)
@@ -293,6 +375,11 @@ UNION ALL SELECT '',drive_id,file_id,'' FROM merged_videos WHERE file_id!='' AND
 		var id, driveID, fileID, previewPath string
 		if err := rows.Scan(&id, &driveID, &fileID, &previewPath); err != nil {
 			return err
+		}
+		if selectedDrives != nil {
+			if _, ok := selectedDrives[driveID]; !ok {
+				continue
+			}
 		}
 		if id != "" {
 			state.SelectedVideoIDs[id] = struct{}{}

@@ -13,6 +13,27 @@ import (
 	"time"
 )
 
+const copyBufferSize = 128 << 10
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, copyBufferSize)
+		return &buf
+	},
+}
+
+type writerOnly struct {
+	io.Writer
+}
+
+// CopyBuffer copies src to dst using a pooled 128 KiB buffer, bypassing
+// http.ResponseWriter.ReadFrom's smaller internal buffer.
+func CopyBuffer(dst io.Writer, src io.Reader) (int64, error) {
+	bufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufPtr)
+	return io.CopyBuffer(writerOnly{dst}, src, *bufPtr)
+}
+
 // HasSensitiveHeaders reports whether a StreamLink contains credentials that
 // must not be placed in an ffmpeg/ffprobe command line or forwarded by those
 // processes across redirects.
@@ -80,7 +101,7 @@ func StartLoopbackRelay(ctx context.Context, rawURL string, headers http.Header)
 			}
 			w.WriteHeader(resp.StatusCode)
 			if r.Method != http.MethodHead {
-				_, _ = io.Copy(w, resp.Body)
+				_, _ = CopyBuffer(w, resp.Body)
 			}
 		}),
 	}

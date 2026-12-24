@@ -21,12 +21,23 @@ import (
 )
 
 const (
-	dbFileName         = "logs.db"
-	writeQueueCapacity = 4096
-	writeBatchSize     = 128
-	writeFlushInterval = 100 * time.Millisecond
-	pruneIntervalCount = 256
+	dbFileName             = "logs.db"
+	writeQueueCapacity     = 4096
+	writeBatchSize         = 128
+	writeFlushInterval     = 100 * time.Millisecond
+	autoPruneInterval      = 60 * time.Second
+	autoPruneBytesMax      = 2 << 20
+	walCheckpointThreshold = 4 << 20
+	significantPruneRows   = 256
+	metaComponentsLimit    = 200
 )
+
+const insertLogSQL = `INSERT INTO logs (
+	id, ts_ns, level, source, component, message, error, stack,
+	request_id, task_id, drive_id, video_id, file_id, stage,
+	http_method, http_path, http_route, http_status, http_bytes, http_dur_us, http_remote,
+	attrs_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 const storeSchemaSQL = `
 CREATE TABLE IF NOT EXISTS logs (
@@ -130,12 +141,13 @@ type controlRequest struct {
 // Store persists structured log records in a dedicated SQLite WAL database
 // (`logs.db`) using a single asynchronous batch writer and concurrent readers.
 type Store struct {
-	directory string
-	dbPath    string
-	writeDB   *sql.DB
-	readDB    *sql.DB
-	hub       *Hub
-	levelFunc func() Level
+	directory  string
+	dbPath     string
+	writeDB    *sql.DB
+	readDB     *sql.DB
+	insertStmt *sql.Stmt // owned exclusively by writerLoop
+	hub        *Hub
+	levelFunc  func() Level
 
 	nextID atomic.Int64
 	closed atomic.Bool
@@ -143,6 +155,12 @@ type Store struct {
 	limitsMu          sync.RWMutex
 	maxTotalSizeBytes int64
 	retentionDays     int
+
+	metaMu         sync.RWMutex
+	metaValid      bool
+	metaGen        uint64
+	metaTotalCount int64
+	metaComponents map[string]struct{}
 
 	healthMu         sync.Mutex
 	writeHealth      WriteHealth
@@ -180,12 +198,13 @@ func Open(cfg StoreConfig) (*Store, error) {
 		return nil, err
 	}
 
-	var maxID int64
-	if err := readDB.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM logs`).Scan(&maxID); err != nil {
+	var maxID, totalCount int64
+	if err := readDB.QueryRow(`SELECT COALESCE(MAX(id), 0), COUNT(*) FROM logs`).Scan(&maxID, &totalCount); err != nil {
 		_ = readDB.Close()
 		_ = writeDB.Close()
 		return nil, fmt.Errorf("recover last log id: %w", err)
 	}
+	metaComponents, metaValid := loadInitialComponents(readDB)
 
 	store := &Store{
 		directory:         absDir,
@@ -196,6 +215,9 @@ func Open(cfg StoreConfig) (*Store, error) {
 		levelFunc:         cfg.LevelFunc,
 		maxTotalSizeBytes: cfg.MaxTotalSizeBytes,
 		retentionDays:     cfg.RetentionDays,
+		metaValid:         metaValid,
+		metaTotalCount:    totalCount,
+		metaComponents:    metaComponents,
 		recordsCh:         make(chan Record, writeQueueCapacity),
 		ctrlCh:            make(chan controlRequest),
 		doneCh:            make(chan struct{}),
@@ -204,6 +226,28 @@ func Open(cfg StoreConfig) (*Store, error) {
 	store.nextID.Store(maxID)
 	go store.writerLoop()
 	return store, nil
+}
+
+func loadInitialComponents(db *sql.DB) (map[string]struct{}, bool) {
+	rows, err := db.Query(`SELECT DISTINCT component FROM logs WHERE component != '' ORDER BY component ASC LIMIT ?`, metaComponentsLimit)
+	if err != nil {
+		return make(map[string]struct{}), false
+	}
+	defer rows.Close()
+	components := make(map[string]struct{})
+	for rows.Next() {
+		var comp string
+		if scanErr := rows.Scan(&comp); scanErr != nil {
+			return make(map[string]struct{}), false
+		}
+		if comp != "" {
+			components[comp] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return make(map[string]struct{}), false
+	}
+	return components, len(components) < metaComponentsLimit
 }
 
 func openLogDatabasesWithRecovery(dbPath string) (*sql.DB, *sql.DB, error) {
@@ -378,7 +422,13 @@ func (s *Store) Submit(rec Record) int64 {
 	if s == nil || s.closed.Load() {
 		return 0
 	}
-	rec = normalizeRecord(rec)
+	return s.submitNormalized(normalizeRecord(rec))
+}
+
+func (s *Store) submitNormalized(rec Record) int64 {
+	if s == nil || s.closed.Load() {
+		return 0
+	}
 	id := s.nextID.Add(1)
 	rec.ID = id
 	s.hub.Publish(rec)
@@ -496,26 +546,42 @@ func (s *Store) sendControl(ctx context.Context, op controlOp) error {
 
 func (s *Store) writerLoop() {
 	defer close(s.doneCh)
+	defer s.closeInsertStmt()
 	batch := make([]Record, 0, writeBatchSize)
 	ticker := time.NewTicker(writeFlushInterval)
 	defer ticker.Stop()
 
-	writtenSincePrune := 0
+	lastPrune := s.now()
+	var writtenBytesSincePrune int64
+	shouldAutoPrune := func(now time.Time) bool {
+		if now.Sub(lastPrune) >= autoPruneInterval {
+			return true
+		}
+		maxBytes, _ := s.limits()
+		threshold := int64(autoPruneBytesMax)
+		if maxBytes > 0 {
+			if tenth := maxBytes / 10; tenth > 0 && tenth < threshold {
+				threshold = tenth
+			}
+		}
+		return writtenBytesSincePrune >= threshold
+	}
 	flushBatch := func() error {
 		if len(batch) == 0 {
 			return nil
 		}
-		err := s.writeBatch(batch)
-		writtenSincePrune += len(batch)
+		writtenBytes, err := s.writeBatch(batch)
 		batch = batch[:0]
 		if err != nil {
 			s.recordWriteError(err)
 			return err
 		}
+		writtenBytesSincePrune += writtenBytes
 		s.recordWriteSuccess()
-		if writtenSincePrune >= pruneIntervalCount {
-			writtenSincePrune = 0
-			_ = s.pruneLocked()
+		if now := s.now(); shouldAutoPrune(now) {
+			writtenBytesSincePrune = 0
+			lastPrune = now
+			_ = s.pruneLocked(false)
 		}
 		return nil
 	}
@@ -551,13 +617,17 @@ func (s *Store) writerLoop() {
 			case controlPrune:
 				drainQueued()
 				err := flushBatch()
-				if pruneErr := s.pruneLocked(); err == nil {
+				writtenBytesSincePrune = 0
+				lastPrune = s.now()
+				if pruneErr := s.pruneLocked(true); err == nil {
 					err = pruneErr
 				}
 				req.done <- err
 			case controlClear:
 				drainQueued()
 				batch = batch[:0]
+				writtenBytesSincePrune = 0
+				lastPrune = s.now()
 				req.done <- s.clearLocked()
 			case controlClose:
 				drainQueued()
@@ -568,23 +638,37 @@ func (s *Store) writerLoop() {
 	}
 }
 
-func (s *Store) writeBatch(batch []Record) error {
+func (s *Store) closeInsertStmt() {
+	if s.insertStmt != nil {
+		_ = s.insertStmt.Close()
+		s.insertStmt = nil
+	}
+}
+
+func (s *Store) ensureInsertStmt() (*sql.Stmt, error) {
+	if s.insertStmt != nil {
+		return s.insertStmt, nil
+	}
+	stmt, err := s.writeDB.Prepare(insertLogSQL)
+	if err != nil {
+		return nil, err
+	}
+	s.insertStmt = stmt
+	return stmt, nil
+}
+
+func (s *Store) writeBatch(batch []Record) (int64, error) {
+	baseStmt, err := s.ensureInsertStmt()
+	if err != nil {
+		return 0, fmt.Errorf("prepare log insert: %w", err)
+	}
 	tx, err := s.writeDB.Begin()
 	if err != nil {
-		return fmt.Errorf("begin log batch: %w", err)
+		return 0, fmt.Errorf("begin log batch: %w", err)
 	}
-	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO logs (
-		id, ts_ns, level, source, component, message, error, stack,
-		request_id, task_id, drive_id, video_id, file_id, stage,
-		http_method, http_path, http_route, http_status, http_bytes, http_dur_us, http_remote,
-		attrs_json
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-	if err != nil {
-		_ = tx.Rollback()
-		return fmt.Errorf("prepare log insert: %w", err)
-	}
-	defer stmt.Close()
+	stmt := tx.Stmt(baseStmt)
 
+	var writtenBytes int64
 	for _, rec := range batch {
 		var method, path, route, remote string
 		var status, bytesCount int
@@ -611,16 +695,39 @@ func (s *Store) writeBatch(batch []Record) error {
 			method, path, route, status, bytesCount, durUS, remote, attrsJSON,
 		); err != nil {
 			_ = tx.Rollback()
-			return fmt.Errorf("insert log record: %w", err)
+			s.closeInsertStmt()
+			return 0, fmt.Errorf("insert log record: %w", err)
 		}
+		writtenBytes += int64(128 + len(rec.Component) + len(rec.Message) + len(rec.Error) + len(rec.Stack) +
+			len(rec.RequestID) + len(rec.TaskID) + len(rec.DriveID) + len(rec.VideoID) + len(rec.FileID) +
+			len(rec.Stage) + len(path) + len(route) + len(remote) + len(attrsJSON))
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit log batch: %w", err)
+		return 0, fmt.Errorf("commit log batch: %w", err)
 	}
-	return nil
+	s.metaMu.Lock()
+	s.metaGen++
+	if s.metaValid {
+		s.metaTotalCount += int64(len(batch))
+		for _, rec := range batch {
+			if rec.Component == "" {
+				continue
+			}
+			if _, exists := s.metaComponents[rec.Component]; !exists {
+				if len(s.metaComponents) >= metaComponentsLimit {
+					s.metaValid = false
+					break
+				}
+				s.metaComponents[rec.Component] = struct{}{}
+			}
+		}
+	}
+	s.metaMu.Unlock()
+	return writtenBytes, nil
 }
 
 func (s *Store) clearLocked() error {
+	s.closeInsertStmt()
 	tx, err := s.writeDB.Begin()
 	if err != nil {
 		return fmt.Errorf("begin clear logs: %w", err)
@@ -636,14 +743,27 @@ func (s *Store) clearLocked() error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit clear logs: %w", err)
 	}
+	s.metaMu.Lock()
+	s.metaGen++
+	s.metaValid = true
+	s.metaTotalCount = 0
+	clear(s.metaComponents)
+	s.metaMu.Unlock()
 	_, _ = s.writeDB.Exec(`PRAGMA incremental_vacuum`)
 	_, _ = s.writeDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	return nil
 }
 
-func (s *Store) pruneLocked() error {
+func (s *Store) invalidateMetaCache() {
+	s.metaMu.Lock()
+	s.metaGen++
+	s.metaValid = false
+	s.metaMu.Unlock()
+}
+
+func (s *Store) pruneLocked(explicit bool) error {
 	maxBytes, retentionDays := s.limits()
-	changed := false
+	var expiredDeleted int64
 	if retentionDays > 0 {
 		cutoff := s.now().UTC().Add(-time.Duration(retentionDays) * 24 * time.Hour).UnixNano()
 		res, err := s.writeDB.Exec(`DELETE FROM logs WHERE ts_ns < ?`, cutoff)
@@ -651,11 +771,18 @@ func (s *Store) pruneLocked() error {
 			return fmt.Errorf("prune expired logs: %w", err)
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
-			changed = true
+			expiredDeleted = n
+			s.invalidateMetaCache()
 		}
 	}
-	if changed {
-		_, _ = s.writeDB.Exec(`PRAGMA incremental_vacuum`)
+	needReclaim := (explicit && expiredDeleted > 0) ||
+		expiredDeleted >= significantPruneRows ||
+		s.walBytes() >= walCheckpointThreshold ||
+		(expiredDeleted > 0 && maxBytes > 0 && s.storageBytes() > maxBytes)
+	if needReclaim {
+		if expiredDeleted > 0 {
+			_, _ = s.writeDB.Exec(`PRAGMA incremental_vacuum`)
+		}
 		_, _ = s.writeDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	}
 
@@ -677,13 +804,24 @@ func (s *Store) pruneLocked() error {
 		if toDelete >= total {
 			toDelete = total - 1
 		}
-		if _, err := s.writeDB.Exec(`DELETE FROM logs WHERE id IN (SELECT id FROM logs ORDER BY id ASC LIMIT ?)`, toDelete); err != nil {
+		res, err := s.writeDB.Exec(`DELETE FROM logs WHERE id IN (SELECT id FROM logs ORDER BY id ASC LIMIT ?)`, toDelete)
+		if err != nil {
 			return fmt.Errorf("prune oldest logs: %w", err)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			s.invalidateMetaCache()
 		}
 		_, _ = s.writeDB.Exec(`PRAGMA incremental_vacuum`)
 		_, _ = s.writeDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	}
 	return nil
+}
+
+func (s *Store) walBytes() int64 {
+	if info, err := os.Stat(s.dbPath + "-wal"); err == nil {
+		return info.Size()
+	}
+	return 0
 }
 
 func (s *Store) storageBytes() int64 {
@@ -856,22 +994,59 @@ func (s *Store) Meta(ctx context.Context) (Meta, error) {
 		return Meta{}, err
 	}
 	maxBytes, retentionDays := s.limits()
+
 	var totalCount int64
-	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM logs`).Scan(&totalCount); err != nil {
-		return Meta{}, fmt.Errorf("count logs: %w", err)
-	}
-	rows, err := s.readDB.QueryContext(ctx, `SELECT DISTINCT component FROM logs WHERE component != '' ORDER BY component ASC LIMIT 200`)
-	if err != nil {
-		return Meta{}, fmt.Errorf("list log components: %w", err)
-	}
-	defer rows.Close()
-	components := make([]string, 0)
-	for rows.Next() {
-		var comp string
-		if scanErr := rows.Scan(&comp); scanErr == nil && comp != "" {
+	var components []string
+	var gen uint64
+	cached := false
+
+	s.metaMu.RLock()
+	if s.metaValid {
+		totalCount = s.metaTotalCount
+		components = make([]string, 0, len(s.metaComponents))
+		for comp := range s.metaComponents {
 			components = append(components, comp)
 		}
+		cached = true
+	} else {
+		gen = s.metaGen
 	}
+	s.metaMu.RUnlock()
+
+	if !cached {
+		if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM logs`).Scan(&totalCount); err != nil {
+			return Meta{}, fmt.Errorf("count logs: %w", err)
+		}
+		rows, err := s.readDB.QueryContext(ctx, `SELECT DISTINCT component FROM logs WHERE component != '' ORDER BY component ASC LIMIT ?`, metaComponentsLimit)
+		if err != nil {
+			return Meta{}, fmt.Errorf("list log components: %w", err)
+		}
+		components = make([]string, 0)
+		for rows.Next() {
+			var comp string
+			if scanErr := rows.Scan(&comp); scanErr == nil && comp != "" {
+				components = append(components, comp)
+			}
+		}
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		if rowsErr != nil {
+			return Meta{}, fmt.Errorf("iterate log components: %w", rowsErr)
+		}
+		if len(components) < metaComponentsLimit {
+			s.metaMu.Lock()
+			if !s.metaValid && s.metaGen == gen {
+				s.metaTotalCount = totalCount
+				clear(s.metaComponents)
+				for _, comp := range components {
+					s.metaComponents[comp] = struct{}{}
+				}
+				s.metaValid = true
+			}
+			s.metaMu.Unlock()
+		}
+	}
+
 	SortComponents(components)
 	level := LevelInfo
 	if s.levelFunc != nil {
@@ -975,8 +1150,13 @@ func buildWhereClause(q Query) (string, []any) {
 	if search := strings.TrimSpace(q.Search); search != "" {
 		if utf8.RuneCountInString(search) >= 3 {
 			ftsPhrase := `"` + strings.ReplaceAll(search, `"`, `""`) + `"`
-			conds = append(conds, "(id IN (SELECT rowid FROM logs_fts WHERE logs_fts MATCH ?) OR CAST(http_status AS TEXT) = ?)")
-			args = append(args, ftsPhrase, search)
+			if code, ok := parseHTTPStatusSearch(search); ok {
+				conds = append(conds, "id IN (SELECT rowid FROM logs_fts WHERE logs_fts MATCH ? UNION SELECT id FROM logs WHERE http_status > 0 AND http_status = ?)")
+				args = append(args, ftsPhrase, code)
+			} else {
+				conds = append(conds, "id IN (SELECT rowid FROM logs_fts WHERE logs_fts MATCH ?)")
+				args = append(args, ftsPhrase)
+			}
 		} else {
 			pattern := "%" + escapeLike(strings.ToLower(search)) + "%"
 			conds = append(conds, `(
@@ -992,6 +1172,16 @@ func buildWhereClause(q Query) (string, []any) {
 		return "", args
 	}
 	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+func parseHTTPStatusSearch(s string) (int, bool) {
+	if len(s) != 3 {
+		return 0, false
+	}
+	if s[0] < '1' || s[0] > '5' || s[1] < '0' || s[1] > '9' || s[2] < '0' || s[2] > '9' {
+		return 0, false
+	}
+	return int(s[0]-'0')*100 + int(s[1]-'0')*10 + int(s[2]-'0'), true
 }
 
 func escapeLike(s string) string {

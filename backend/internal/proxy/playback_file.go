@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -117,7 +116,7 @@ func (p *Proxy) ServePlaybackFile(w http.ResponseWriter, r *http.Request, driveI
 	if r.Method == http.MethodHead {
 		return
 	}
-	if _, err := io.Copy(w, resp.Body); err != nil && r.Context().Err() == nil {
+	if _, err := streamhttp.CopyBuffer(w, resp.Body); err != nil && r.Context().Err() == nil {
 		// Headers are already committed. Abort the HTTP stream so a truncated
 		// response cannot be presented as a successfully completed video range.
 		panic(http.ErrAbortHandler)

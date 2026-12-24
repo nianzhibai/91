@@ -38,14 +38,18 @@ func (p *Proxy) observeStreamURLSource(driveID, fileID, playbackID, source strin
 	}
 	now := time.Now()
 	key := streamObservationKey{driveID, fileID, playbackID}
-	p.cacheMu.Lock()
-	defer p.cacheMu.Unlock()
-	for k, value := range p.observedURLSources {
-		if now.Sub(value.used) >= streamObservationTTL {
-			delete(p.observedURLSources, k)
+	p.observedMu.Lock()
+	defer p.observedMu.Unlock()
+	_, exists := p.observedURLSources[key]
+	if (!exists && len(p.observedURLSources) >= linkCacheMaxEntries) || now.Sub(p.observedLastPrune) >= cachePruneInterval {
+		for k, value := range p.observedURLSources {
+			if now.Sub(value.used) >= streamObservationTTL {
+				delete(p.observedURLSources, k)
+			}
 		}
+		p.observedLastPrune = now
 	}
-	if _, exists := p.observedURLSources[key]; !exists && len(p.observedURLSources) >= linkCacheMaxEntries {
+	if !exists && len(p.observedURLSources) >= linkCacheMaxEntries {
 		var oldest streamObservationKey
 		var used time.Time
 		for k, value := range p.observedURLSources {
@@ -63,8 +67,8 @@ func (p *Proxy) observeStreamURLSource(driveID, fileID, playbackID, source strin
 // new link, fetch video bytes, or change which interface a viewer is using.
 func (p *Proxy) ObservedStreamURLSource(driveID, fileID, playbackID string) string {
 	key := streamObservationKey{driveID, fileID, playbackID}
-	p.cacheMu.Lock()
-	defer p.cacheMu.Unlock()
+	p.observedMu.Lock()
+	defer p.observedMu.Unlock()
 	if value, ok := p.observedURLSources[key]; ok {
 		if time.Since(value.used) < streamObservationTTL {
 			return value.source

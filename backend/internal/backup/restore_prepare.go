@@ -404,12 +404,16 @@ func moveOrCopyRestoreSource(source, destination, kind string) error {
 		if err != nil {
 			return err
 		}
-		if err := linkOrCopy(source, destination, info.Mode().Perm()); err != nil {
+		if err := linkOrCopyFile(source, destination, info.Mode().Perm(), true); err != nil {
 			return err
 		}
 		return os.Remove(source)
 	}
 	if err := copyDirectory(source, destination); err != nil {
+		return err
+	}
+	if err := syncExtractedTree(context.Background(), destination, nil); err != nil {
+		_ = os.RemoveAll(destination)
 		return err
 	}
 	return os.RemoveAll(source)

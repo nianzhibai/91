@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
@@ -16,6 +15,7 @@ import (
 	"github.com/nianzhibai/91/backend/internal/drives"
 	"github.com/nianzhibai/91/backend/internal/hlsplaylist"
 	"github.com/nianzhibai/91/backend/internal/hlsrelay"
+	"github.com/nianzhibai/91/backend/internal/streamhttp"
 )
 
 const (
@@ -33,6 +33,8 @@ type hlsSession struct {
 	policy          drives.HLSRelay
 	expires, used   time.Time
 	resources       map[string]*url.URL // protected by Proxy.hlsMu
+	cachedIndexBase string              // protected by Proxy.hlsMu
+	cachedIndexBody string              // protected by Proxy.hlsMu
 	failureStatus   int                 // last source rejection, protected by Proxy.hlsMu
 	retryAfter      string
 }
@@ -117,6 +119,12 @@ func (p *Proxy) ServeHLS(w http.ResponseWriter, r *http.Request, driveID, fileID
 	target := session.resources[resourceID]
 	root := session.resources["index.m3u8"]
 	failureStatus, retryAfter := session.failureStatus, session.retryAfter
+	var cachedIndex string
+	if resourceID == "index.m3u8" && session.policy.Playlist != "" && session.cachedIndexBody != "" {
+		if session.cachedIndexBase == playlistBasePath(r) {
+			cachedIndex = session.cachedIndexBody
+		}
+	}
 	session.used = now
 	session.expires = now.Add(hlsSessionTTL)
 	p.hlsMu.Unlock()
@@ -129,7 +137,14 @@ func (p *Proxy) ServeHLS(w http.ResponseWriter, r *http.Request, driveID, fileID
 		return
 	}
 	if resourceID == "index.m3u8" && session.policy.Playlist != "" {
-		p.serveHLSPlaylist(w, r, sessionID, session, root, session.policy.Playlist)
+		if cachedIndex != "" {
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			if r.Method != http.MethodHead {
+				_, _ = io.WriteString(w, cachedIndex)
+			}
+			return
+		}
+		p.serveHLSPlaylist(w, r, sessionID, session, root, root, session.policy.Playlist, true)
 		return
 	}
 	resp, err := hlsrelay.Fetch(p.http, r, root, target, session.headers, session.policy)
@@ -161,21 +176,39 @@ func (p *Proxy) ServeHLS(w http.ResponseWriter, r *http.Request, driveID, fileID
 		w.WriteHeader(resp.StatusCode)
 		return
 	}
-	body := bufio.NewReader(resp.Body)
-	prefix, _ := body.Peek(len("#EXTM3U"))
+	var peek [len("#EXTM3U")]byte
+	n, readErr := io.ReadFull(resp.Body, peek[:])
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
-	if bytes.Equal(prefix, []byte("#EXTM3U")) || strings.Contains(contentType, "mpegurl") {
-		data, err := io.ReadAll(io.LimitReader(body, hlsMaxPlaylistBytes+1))
-		if err != nil || len(data) > hlsMaxPlaylistBytes {
+	if bytes.Equal(peek[:n], []byte("#EXTM3U")) || strings.Contains(contentType, "mpegurl") {
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
 			hlsRequestFailed(w)
 			return
 		}
-		p.serveHLSPlaylist(w, r, sessionID, session, resp.Request.URL, string(data))
+		var buf bytes.Buffer
+		buf.Write(peek[:n])
+		if readErr == nil {
+			if _, err := io.Copy(&buf, io.LimitReader(resp.Body, int64(hlsMaxPlaylistBytes+1-n))); err != nil {
+				hlsRequestFailed(w)
+				return
+			}
+		}
+		if buf.Len() > hlsMaxPlaylistBytes {
+			hlsRequestFailed(w)
+			return
+		}
+		p.serveHLSPlaylist(w, r, sessionID, session, root, resp.Request.URL, buf.String(), false)
 		return
 	}
 	copyHLSMediaHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, body)
+	if n > 0 {
+		if _, err := w.Write(peek[:n]); err != nil {
+			return
+		}
+	}
+	if readErr == nil {
+		_, _ = streamhttp.CopyBuffer(w, resp.Body)
+	}
 }
 
 func writeHLSUpstreamFailure(w http.ResponseWriter, status int, retryAfter string) {
@@ -195,16 +228,14 @@ func writeHLSUpstreamFailure(w http.ResponseWriter, status int, retryAfter strin
 	}
 }
 
-func (p *Proxy) serveHLSPlaylist(w http.ResponseWriter, r *http.Request, id string, session *hlsSession, base *url.URL, playlist string) {
+func playlistBasePath(r *http.Request) string {
 	basePath := r.URL.EscapedPath()
-	basePath = basePath[:strings.LastIndex(basePath, "/")+1]
-	p.hlsMu.Lock()
-	if p.hlsSessions[id] != session {
-		p.hlsMu.Unlock()
-		writePlaybackSourceExpired(w)
-		return
-	}
-	root := session.resources["index.m3u8"]
+	return basePath[:strings.LastIndex(basePath, "/")+1]
+}
+
+func (p *Proxy) serveHLSPlaylist(w http.ResponseWriter, r *http.Request, id string, session *hlsSession, root, base *url.URL, playlist string, cacheAsIndex bool) {
+	basePath := playlistBasePath(r)
+	staged := make(map[string]*url.URL)
 	local, err := hlsplaylist.Rewrite(playlist, func(raw string) (string, error) {
 		target, err := resolveHLSResource(root, base, raw, session.policy.AllowedHosts)
 		if err != nil {
@@ -212,22 +243,50 @@ func (p *Proxy) serveHLSPlaylist(w http.ResponseWriter, r *http.Request, id stri
 		}
 		digest := sha256.Sum256([]byte(target.String()))
 		resourceID := hex.EncodeToString(digest[:16])
-		if session.resources[resourceID] == nil {
-			for p.hlsResources >= hlsMaxResources {
-				if !p.evictHLSSessionLocked(id) {
-					return "", errors.New("HLS resource limit reached")
-				}
-			}
-			session.resources[resourceID] = target
-			p.hlsResources++
+		if _, exists := staged[resourceID]; !exists {
+			staged[resourceID] = target
 		}
 		return basePath + resourceID, nil
 	})
-	p.hlsMu.Unlock()
 	if err != nil {
 		hlsRequestFailed(w)
 		return
 	}
+	p.hlsMu.Lock()
+	if p.hlsSessions[id] != session {
+		p.hlsMu.Unlock()
+		writePlaybackSourceExpired(w)
+		return
+	}
+	newCount := 0
+	for resourceID := range staged {
+		if session.resources[resourceID] == nil {
+			newCount++
+		}
+	}
+	if len(session.resources)+newCount > hlsMaxResources {
+		p.hlsMu.Unlock()
+		hlsRequestFailed(w)
+		return
+	}
+	for p.hlsResources+newCount > hlsMaxResources {
+		if !p.evictHLSSessionLocked(id) {
+			p.hlsMu.Unlock()
+			hlsRequestFailed(w)
+			return
+		}
+	}
+	for resourceID, target := range staged {
+		if session.resources[resourceID] == nil {
+			session.resources[resourceID] = target
+			p.hlsResources++
+		}
+	}
+	if cacheAsIndex {
+		session.cachedIndexBase = basePath
+		session.cachedIndexBody = local
+	}
+	p.hlsMu.Unlock()
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	if r.Method != http.MethodHead {
 		_, _ = io.WriteString(w, local)

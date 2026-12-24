@@ -2,6 +2,7 @@ package backup
 
 import (
 	"archive/zip"
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -10,14 +11,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -29,7 +34,45 @@ const (
 	maxManifestBytes      int64 = 64 << 20
 	maxExpandedBytes      int64 = 8 << 40
 	maxCompressionRatio         = uint64(10_000)
+	backupCopyBufSize           = 256 << 10
+	backupSmallCopyBufSize      = 32 << 10
 )
+
+var (
+	backupCopyBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, backupCopyBufSize)
+			return &buf
+		},
+	}
+	backupSmallCopyBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, backupSmallCopyBufSize)
+			return &buf
+		},
+	}
+)
+
+func getBackupCopyBuf(sizeHint int64) (*[]byte, *sync.Pool) {
+	if sizeHint >= 0 && sizeHint <= backupSmallCopyBufSize {
+		return backupSmallCopyBufPool.Get().(*[]byte), &backupSmallCopyBufPool
+	}
+	return backupCopyBufPool.Get().(*[]byte), &backupCopyBufPool
+}
+
+func backupWorkerCount(items int) int {
+	if items <= 1 {
+		return 1
+	}
+	workers := min(runtime.GOMAXPROCS(0), 8)
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > items {
+		workers = items
+	}
+	return workers
+}
 
 type VerifyOptions struct {
 	CurrentVersion string
@@ -58,8 +101,9 @@ func writeArchive(
 	}()
 	// The archive digest is computed from the bytes as they are written, so
 	// publishing does not need another full read of the archive.
+	buffered := bufio.NewWriterSize(file, backupCopyBufSize)
 	digest := sha256.New()
-	output := &countingWriter{writer: io.MultiWriter(file, digest)}
+	output := &countingWriter{writer: io.MultiWriter(buffered, digest)}
 	writer := zip.NewWriter(output)
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
@@ -136,7 +180,7 @@ func writeArchive(
 			_ = writer.Close()
 			return "", 0, err
 		}
-		written, err := copyWithContext(ctx, output, input, func(n int64) {
+		written, err := copyWithContextSized(ctx, output, input, entry.Size, func(n int64) {
 			if progress != nil {
 				progress(n, false)
 			}
@@ -160,6 +204,9 @@ func writeArchive(
 	}
 	if err := writer.Close(); err != nil {
 		return "", 0, fmt.Errorf("backup: finalize ZIP: %w", err)
+	}
+	if err := buffered.Flush(); err != nil {
+		return "", 0, fmt.Errorf("backup: flush ZIP: %w", err)
 	}
 	if err := file.Sync(); err != nil {
 		return "", 0, fmt.Errorf("backup: sync ZIP: %w", err)
@@ -226,7 +273,19 @@ func compressionMethod(name string) uint16 {
 }
 
 func copyWithContext(ctx context.Context, destination io.Writer, source io.Reader, onWrite func(int64)) (int64, error) {
-	buffer := make([]byte, 1<<20)
+	return copyWithContextSized(ctx, destination, source, -1, onWrite)
+}
+
+func copyWithContextSized(ctx context.Context, destination io.Writer, source io.Reader, sizeHint int64, onWrite func(int64)) (int64, error) {
+	bufPtr, pool := getBackupCopyBuf(sizeHint)
+	defer pool.Put(bufPtr)
+	buffer := *bufPtr
+	if sizeHint >= 0 && sizeHint < int64(len(buffer)) {
+		n := max(int(sizeHint), 4096)
+		if n < len(buffer) {
+			buffer = buffer[:n]
+		}
+	}
 	var total int64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -284,7 +343,7 @@ func VerifyArchive(ctx context.Context, archivePath string, options VerifyOption
 	if err := databaseFile.Close(); err != nil {
 		return ValidationReport{}, err
 	}
-	return verifyArchive(ctx, archivePath, options, databasePath, func(name string, _ os.FileMode) (*os.File, error) {
+	return verifyArchive(ctx, archivePath, options, databasePath, "", func(name string, _ os.FileMode) (*os.File, error) {
 		if name != databaseArchivePath {
 			return nil, nil
 		}
@@ -302,7 +361,7 @@ func VerifyAndExtractArchive(
 	options VerifyOptions,
 ) (ValidationReport, error) {
 	databasePath := filepath.Join(stageRoot, filepath.FromSlash(databaseArchivePath))
-	return verifyArchive(ctx, archivePath, options, databasePath, func(name string, mode os.FileMode) (*os.File, error) {
+	return verifyArchive(ctx, archivePath, options, databasePath, stageRoot, func(name string, mode os.FileMode) (*os.File, error) {
 		target := filepath.Join(stageRoot, filepath.FromSlash(name))
 		relative, err := filepath.Rel(stageRoot, target)
 		if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
@@ -323,6 +382,7 @@ func verifyArchive(
 	archivePath string,
 	options VerifyOptions,
 	databasePath string,
+	syncRoot string,
 	open func(name string, mode os.FileMode) (*os.File, error),
 ) (ValidationReport, error) {
 	reader, err := zip.OpenReader(archivePath)
@@ -334,50 +394,121 @@ func verifyArchive(
 	if err != nil {
 		return ValidationReport{}, err
 	}
-	progress := OperationProgress{
-		Phase:      "files",
-		TotalBytes: manifest.TotalSize,
-		TotalFiles: manifest.FileCount,
-	}
-	emitArchiveProgress(options, progress)
-	for _, name := range names {
-		if err := ctx.Err(); err != nil {
-			return ValidationReport{}, err
+
+	var processedBytes atomic.Int64
+	var processedFiles atomic.Int64
+	var progressMu sync.Mutex
+	emitProgress := func(phase string) {
+		if options.Progress == nil {
+			return
 		}
-		mode := os.FileMode(expected[name].Mode).Perm()
-		if mode == 0 {
-			mode = 0o600
-		}
-		output, err := open(name, mode)
-		if err != nil {
-			return ValidationReport{}, err
-		}
-		var destination io.Writer
-		if output != nil {
-			destination = output
-		}
-		verifyErr := verifyArchiveEntry(ctx, name, filesByName[name], expected[name], destination, func(bytes int64) {
-			progress.ProcessedBytes += bytes
-			emitArchiveProgress(options, progress)
+		progressMu.Lock()
+		emitArchiveProgress(options, OperationProgress{
+			Phase:          phase,
+			ProcessedBytes: processedBytes.Load(),
+			TotalBytes:     manifest.TotalSize,
+			ProcessedFiles: int(processedFiles.Load()),
+			TotalFiles:     manifest.FileCount,
 		})
-		if output != nil {
-			syncErr := output.Sync()
-			closeErr := output.Close()
-			if err := errors.Join(verifyErr, syncErr, closeErr); err != nil {
-				_ = os.Remove(output.Name())
-				if verifyErr != nil {
-					return ValidationReport{}, verifyErr
-				}
-				return ValidationReport{}, err
-			}
-		} else if verifyErr != nil {
-			return ValidationReport{}, verifyErr
-		}
-		progress.ProcessedFiles++
-		emitArchiveProgress(options, progress)
+		progressMu.Unlock()
 	}
-	progress.Phase = "database"
-	emitArchiveProgress(options, progress)
+	emitProgress("files")
+
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var extractedPaths []string
+	if syncRoot != "" && !syncExtractedFilesPerFile {
+		extractedPaths = make([]string, len(names))
+	}
+
+	var nextIdx atomic.Int64
+	var firstErr error
+	var errOnce sync.Once
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errOnce.Do(func() {
+			firstErr = err
+			cancel()
+		})
+	}
+
+	workers := backupWorkerCount(len(names))
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				if err := workCtx.Err(); err != nil {
+					return
+				}
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(names) {
+					return
+				}
+				name := names[idx]
+				entry := expected[name]
+				mode := os.FileMode(entry.Mode).Perm()
+				if mode == 0 {
+					mode = 0o600
+				}
+				output, err := open(name, mode)
+				if err != nil {
+					recordErr(err)
+					return
+				}
+				var destination io.Writer
+				if output != nil {
+					destination = output
+				}
+				verifyErr := verifyArchiveEntry(workCtx, name, filesByName[name], entry, destination, func(bytes int64) {
+					processedBytes.Add(bytes)
+					emitProgress("files")
+				})
+				if output != nil {
+					var syncErr error
+					if verifyErr == nil && (name == databaseArchivePath || syncExtractedFilesPerFile) {
+						syncErr = output.Sync()
+					}
+					closeErr := output.Close()
+					if err := errors.Join(verifyErr, syncErr, closeErr); err != nil {
+						_ = os.Remove(output.Name())
+						if verifyErr != nil {
+							recordErr(verifyErr)
+						} else {
+							recordErr(err)
+						}
+						return
+					}
+					if extractedPaths != nil && name != databaseArchivePath {
+						extractedPaths[idx] = output.Name()
+					}
+				} else if verifyErr != nil {
+					recordErr(verifyErr)
+					return
+				}
+				processedFiles.Add(1)
+				emitProgress("files")
+			}
+		}()
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		return ValidationReport{}, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return ValidationReport{}, err
+	}
+	if syncRoot != "" {
+		if err := syncExtractedTree(ctx, syncRoot, extractedPaths); err != nil {
+			return ValidationReport{}, err
+		}
+	}
+	emitProgress("database")
 	if err := verifySQLite(databasePath); err != nil {
 		return ValidationReport{}, err
 	}
@@ -385,6 +516,75 @@ func verifyArchive(
 		return ValidationReport{}, err
 	}
 	return archiveValidationReport(manifest, options), nil
+}
+
+func syncFilesParallel(ctx context.Context, rootDir string, files []string) error {
+	var paths []string
+	if files != nil {
+		paths = make([]string, 0, len(files))
+		for _, p := range files {
+			if p != "" {
+				paths = append(paths, p)
+			}
+		}
+	} else if rootDir != "" {
+		err := filepath.WalkDir(rootDir, func(current string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if info.Mode().IsRegular() {
+				paths = append(paths, current)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var nextIdx atomic.Int64
+	var firstErr error
+	var errOnce sync.Once
+	workers := backupWorkerCount(len(paths))
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				if workCtx.Err() != nil {
+					return
+				}
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(paths) {
+					return
+				}
+				if err := syncPath(paths[idx]); err != nil {
+					errOnce.Do(func() { firstErr = err; cancel() })
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 func validateArchiveMetadata(
@@ -538,7 +738,7 @@ func verifyArchiveEntry(
 	if destination != nil {
 		output = io.MultiWriter(hash, destination)
 	}
-	written, copyErr := copyWithContext(ctx, output, input, onWrite)
+	written, copyErr := copyWithContextSized(ctx, output, input, expected.Size, onWrite)
 	closeErr := input.Close()
 	if copyErr != nil {
 		return fmt.Errorf("backup: read %q: %w", name, copyErr)
