@@ -70,6 +70,13 @@ type ThumbnailGenerator interface {
 	GenerateThumbnail(ctx context.Context, link *drives.StreamLink, videoID string, duration float64) (string, error)
 }
 
+// stagedThumbnailGenerator allows ThumbnailJob to produce a cover into a temp
+// file before taking persistence.RLock() for the final move and catalog save.
+type stagedThumbnailGenerator interface {
+	GenerateThumbnailTemp(ctx context.Context, link *drives.StreamLink, duration float64) (string, error)
+	MoveThumbnailToLocal(tmpPath, videoID string) (string, error)
+}
+
 // MediaRequest selects what a media job produces. By default the perceptual
 // signature is sampled alongside the teaser segments unless SkipSignature is
 // set (for example when a complete signature was already persisted at ingress).
@@ -294,23 +301,43 @@ func containsOffset(offsets []float64, target float64) bool {
 // first usable frame, or the frame with the most contrast when none is. An
 // unreadable span falls back to the next offset.
 func (g *Generator) GenerateThumbnail(ctx context.Context, link *drives.StreamLink, videoID string, duration float64) (string, error) {
+	chosen, err := g.GenerateThumbnailTemp(ctx, link, duration)
+	if err != nil {
+		return "", err
+	}
+	dst, err := g.MoveThumbnailToLocal(chosen, videoID)
+	if err != nil {
+		_ = os.Remove(chosen)
+		return "", err
+	}
+	return dst, nil
+}
+
+// GenerateThumbnailTemp selects and keeps a temporary cover file in LocalDir
+// so callers can run FFmpeg without holding persistence.RLock(), then commit
+// the file with MoveThumbnailToLocal.
+func (g *Generator) GenerateThumbnailTemp(ctx context.Context, link *drives.StreamLink, duration float64) (string, error) {
 	task := g.forTask()
-	path, err := task.generateThumbnail(ctx, link, videoID, duration)
+	path, err := task.generateThumbnailTemp(ctx, link, duration)
 	if task.fallbackToCPU(ctx, err) {
-		path, err = task.generateThumbnail(ctx, link, videoID, duration)
+		path, err = task.generateThumbnailTemp(ctx, link, duration)
 	}
 	return path, mediaInputError(ctx, err)
 }
 
-func (g *Generator) generateThumbnail(ctx context.Context, link *drives.StreamLink, videoID string, duration float64) (string, error) {
+func (g *Generator) generateThumbnailTemp(ctx context.Context, link *drives.StreamLink, duration float64) (string, error) {
 	dir := filepath.Join(g.cfg.LocalDir, "thumbs")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
 	var candidates []coverCandidate
+	measured := make(map[string]coverQuality, 4)
+	chosen := ""
 	defer func() {
 		for _, candidate := range candidates {
-			_ = os.Remove(candidate.path)
+			if candidate.path != chosen {
+				_ = os.Remove(candidate.path)
+			}
 		}
 	}()
 
@@ -333,22 +360,21 @@ func (g *Generator) generateThumbnail(ctx context.Context, link *drives.StreamLi
 			continue
 		}
 		candidates = append(candidates, coverCandidate{path: path, at: offset})
-		if quality, err := measureCover(path); err == nil && quality.usable() {
-			break
+		if quality, err := measureCover(path); err == nil {
+			measured[path] = quality
+			if quality.usable() {
+				break
+			}
 		}
 	}
-	chosen := pickCover(candidates, duration/2)
+	chosen = pickCoverWithCache(candidates, duration/2, measured)
 	if chosen == "" {
 		if lastErr != nil {
 			return "", lastErr
 		}
 		return "", errors.New("thumbnail generation produced no readable cover")
 	}
-	dst := mediaasset.ThumbnailPath(g.cfg.LocalDir, videoID)
-	if err := replaceFile(chosen, dst); err != nil {
-		return "", err
-	}
-	return dst, nil
+	return chosen, nil
 }
 
 func (g *Generator) generateThumbnailAtOffset(ctx context.Context, link *drives.StreamLink, dst string, offset float64, colorRepair *sourceColorRepair) error {
@@ -618,7 +644,7 @@ func (g *Generator) generateSerialWithRefresh(
 	// videos; fallback segments fill the teaser alone.
 	sampleSignature := !request.SkipSignature && secondsDuration(duration) >= mediasig.MinDuration
 	segmentRead := func(ctx context.Context, candidate teaserSegmentCandidate, link *drives.StreamLink) (segmentFiles, error) {
-		return g.generateSingleSegment(ctx, candidate.index, candidate.start, eachSec, fadeSegments, segmentOutputs{
+		return g.generateSingleSegment(ctx, candidate.index, candidate.start, eachSec, fadeSegments, !fadeSegments, segmentOutputs{
 			thumbnail: request.Thumbnail,
 			signature: sampleSignature && slices.Contains(starts, candidate.start),
 		}, link, &colorRepair)
@@ -736,7 +762,7 @@ segmentLoop:
 		return media, nil
 	}
 
-	if len(segmentPaths) == 1 {
+	if len(segmentPaths) == 1 && !fadeSegments {
 		media.TeaserPath = segmentPaths[0]
 		keep(media.TeaserPath)
 		return media, nil
@@ -870,7 +896,7 @@ type segmentFiles struct {
 // generateSingleSegment encodes one teaser segment and writes the requested
 // extra outputs from the same decoded picture. An extra output that came out
 // empty does not fail the segment.
-func (g *Generator) generateSingleSegment(ctx context.Context, index int, start, eachSec float64, fade bool, outputs segmentOutputs, link *drives.StreamLink, colorRepair *sourceColorRepair) (segmentFiles, error) {
+func (g *Generator) generateSingleSegment(ctx context.Context, index int, start, eachSec float64, fade, faststart bool, outputs segmentOutputs, link *drives.StreamLink, colorRepair *sourceColorRepair) (segmentFiles, error) {
 	ctx, cancel := context.WithTimeout(ctx, teaserSegmentTimeout)
 	defer cancel()
 
@@ -934,10 +960,10 @@ func (g *Generator) generateSingleSegment(ctx context.Context, index int, start,
 	}
 	outputArgs = append(outputArgs, "-an")
 	outputArgs = append(outputArgs, g.encoderOptions()...)
-	outputArgs = append(outputArgs,
-		"-movflags", "+faststart",
-		"-y", files.segment,
-	)
+	if faststart {
+		outputArgs = append(outputArgs, "-movflags", "+faststart")
+	}
+	outputArgs = append(outputArgs, "-y", files.segment)
 	out, err := g.runMediaCommand(ctx, link, ffmpegLink, args, outputArgs, colorRepair)
 	if err != nil {
 		removeFiles()
@@ -1496,11 +1522,32 @@ func (w *ThumbnailJob) Run(ctx context.Context, v *catalog.Video) generation.Ste
 }
 
 func (w *ThumbnailJob) generateThumbnailFromLink(ctx context.Context, v *catalog.Video, link *drives.StreamLink, duration float64) error {
-	persistence.RLock()
-	defer persistence.RUnlock()
-	local, err := w.Gen.GenerateThumbnail(ctx, link, v.ID, duration)
-	if err != nil {
-		return err
+	var local string
+	if staged, ok := w.Gen.(stagedThumbnailGenerator); ok {
+		tmpPath, err := staged.GenerateThumbnailTemp(ctx, link, duration)
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			_ = os.Remove(tmpPath)
+			return err
+		}
+		ctx = context.WithoutCancel(ctx)
+		persistence.RLock()
+		defer persistence.RUnlock()
+		local, err = staged.MoveThumbnailToLocal(tmpPath, v.ID)
+		if err != nil {
+			_ = os.Remove(tmpPath)
+			return err
+		}
+	} else {
+		persistence.RLock()
+		defer persistence.RUnlock()
+		var err error
+		local, err = w.Gen.GenerateThumbnail(ctx, link, v.ID, duration)
+		if err != nil {
+			return err
+		}
 	}
 	if err := w.Catalog.SaveGeneratedThumbnailForSource(ctx, v); err != nil {
 		_ = os.Remove(local)

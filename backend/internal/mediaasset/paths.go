@@ -46,6 +46,18 @@ func ThumbnailFilename(videoID string) string {
 	return safeFilename(videoID, ".jpg")
 }
 
+// ThumbnailFilenameCandidates returns the safe filename and optional legacy
+// filename (empty when identical or ineligible) inside thumbs/ without
+// allocating a slice or joining directory paths.
+func ThumbnailFilenameCandidates(videoID string) (safe, legacy string) {
+	safe = safeFilename(videoID, ".jpg")
+	cand := videoID + ".jpg"
+	if cand != safe && isPlainSafeStem(videoID) && len([]byte(cand)) <= maxLegacyFilenameBytes {
+		legacy = cand
+	}
+	return safe, legacy
+}
+
 func pathCandidates(localDir, videoID, ext, subdir string) []string {
 	safe := safeFilename(videoID, ext)
 	legacy := videoID + ext

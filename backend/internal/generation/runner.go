@@ -28,9 +28,11 @@ import (
 const (
 	defaultPollInterval = time.Minute
 	defaultPace         = 500 * time.Millisecond
-	defaultRetryDelay   = 6 * time.Hour
-	defaultBatchSize    = 32
-	countInterval       = time.Second
+	// NoPace disables the inter-video pacing delay (for local disk sources).
+	NoPace           time.Duration = -1
+	defaultRetryDelay              = 6 * time.Hour
+	defaultBatchSize               = 32
+	countInterval                  = time.Second
 )
 
 // Kind names a generation step.
@@ -114,6 +116,9 @@ type Config struct {
 	// than the limiter's size. Zero or less takes as many as the limiter has,
 	// or one without a limiter. SetParallelism changes it.
 	Parallelism int
+	// FingerprintParallelism is how many videos the fingerprint lane runs at
+	// once without taking a limiter slot. Zero or less defaults to one.
+	FingerprintParallelism int
 	// Cooldown is the drive's provider cooldown, shared with its steps.
 	Cooldown *tasklimit.Cooldown
 	// PreviewsEnabled reports the preview switch. Nil enables previews.
@@ -132,7 +137,8 @@ type Config struct {
 	// PollInterval is how often an idle runner looks for work that became due
 	// without a Wake, such as a deferral that ended.
 	PollInterval time.Duration
-	// Pace follows each video whose steps read the drive.
+	// Pace follows each video whose steps read the drive. Zero uses the
+	// default (500ms); negative (e.g. NoPace) disables pacing.
 	Pace time.Duration
 	// RetryDelay defers a video whose steps ended without settling.
 	RetryDelay time.Duration
@@ -230,7 +236,7 @@ func New(cfg Config) *Runner {
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = defaultPollInterval
 	}
-	if cfg.Pace <= 0 {
+	if cfg.Pace == 0 {
 		cfg.Pace = defaultPace
 	}
 	if cfg.RetryDelay <= 0 {
@@ -341,7 +347,7 @@ func (r *Runner) NotifyCapacityChanged() {
 // capacityLocked is how many videos the lane may run at once.
 func (r *Runner) capacityLocked(l *lane) int {
 	if !l.takesSlot {
-		return 1
+		return max(r.cfg.FingerprintParallelism, 1)
 	}
 	if r.cfg.Limiter == nil {
 		return max(r.parallelism, 1)
@@ -672,7 +678,7 @@ func (r *Runner) runVideo(ctx, jobCtx context.Context, l *lane, j *job) videoOut
 		r.wakeLane(l.next)
 	}
 	r.refreshCounts(ctx, r.previewsEnabled(), false)
-	if !ran {
+	if !ran || r.cfg.Pace <= 0 {
 		return videoDone
 	}
 	// Pace only videos that read the drive.

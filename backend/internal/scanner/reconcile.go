@@ -11,9 +11,79 @@ import (
 	"github.com/nianzhibai/91/backend/internal/applog"
 	"github.com/nianzhibai/91/backend/internal/catalog"
 	"github.com/nianzhibai/91/backend/internal/dedupe"
+	"github.com/nianzhibai/91/backend/internal/tagging"
 	"github.com/nianzhibai/91/backend/internal/videoid"
 	"github.com/nianzhibai/91/backend/internal/videoname"
 )
+
+// reconcileCache holds read-only bulk snapshots loaded once per reconcile pass
+// so unchanged files skip per-row SQLite lookups, no-op tag write transactions,
+// and exact-duplicate probes. Any external catalog version change invalidates
+// the snapshots and transparently falls back to live per-file queries.
+type reconcileCache struct {
+	version          uint64
+	existingByFileID map[string][]*catalog.Video
+	mutatedFileIDs   map[string]struct{}
+	matcher          *tagging.Matcher
+	tagSnap          *catalog.DriveTagSnapshot
+	dupSnap          *catalog.DuplicateHashSnapshot
+}
+
+func (s *Scanner) loadReconcileCache(ctx context.Context) (*reconcileCache, error) {
+	rc := &reconcileCache{
+		mutatedFileIDs: make(map[string]struct{}),
+	}
+	ver := s.Catalog.CatalogVersion()
+
+	if existingRows, err := s.Catalog.ListVideosByDrive(ctx, s.Drive.ID()); err == nil {
+		byFile := make(map[string][]*catalog.Video, len(existingRows))
+		for _, v := range existingRows {
+			byFile[v.FileID] = append(byFile[v.FileID], v)
+		}
+		rc.existingByFileID = byFile
+	} else if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+
+	if matcher, err := s.Catalog.Matcher(ctx); err == nil {
+		rc.matcher = matcher
+	} else if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+
+	if tagSnap, err := s.Catalog.LoadDriveTagSnapshot(ctx, s.Drive.ID()); err == nil {
+		rc.tagSnap = tagSnap
+	} else if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+
+	if dupSnap, err := s.Catalog.LoadDuplicateHashSnapshot(ctx); err == nil {
+		rc.dupSnap = dupSnap
+	} else if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+
+	if s.Catalog.CatalogVersion() == ver {
+		rc.version = ver
+	} else {
+		// Concurrent writes occurred during preload; fall back safely.
+		rc.existingByFileID = nil
+		rc.tagSnap = nil
+		rc.dupSnap = nil
+	}
+	return rc, nil
+}
+
+func (rc *reconcileCache) advanceVersion(before, after uint64) {
+	if rc == nil {
+		return
+	}
+	if rc.version == before && after == before+1 {
+		rc.version = after
+	}
+	rc.tagSnap.AdvanceVersion(before, after)
+	rc.dupSnap.AdvanceVersion(before, after)
+}
 
 func (s *Scanner) reconcile(ctx context.Context, result *Result, progress progressFunc) error {
 	if err := validateScanner(s); err != nil {
@@ -29,11 +99,15 @@ func (s *Scanner) reconcile(ctx context.Context, result *Result, progress progre
 	if err := s.Catalog.MarkInvalidSizeSources(ctx, s.Drive.ID(), result.Snapshot.InvalidSizeFileIDs); err != nil {
 		return err
 	}
+	cache, err := s.loadReconcileCache(ctx)
+	if err != nil {
+		return err
+	}
 	for _, file := range result.Snapshot.Files {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err := s.reconcileFile(ctx, file, result)
+		err := s.reconcileFile(ctx, file, result, cache)
 		progress("reconcile", file.DirName)
 		if err != nil {
 			return err
@@ -42,17 +116,28 @@ func (s *Scanner) reconcile(ctx context.Context, result *Result, progress progre
 	return nil
 }
 
-func (s *Scanner) reconcileFile(ctx context.Context, file File, result *Result) error {
+func (s *Scanner) reconcileFile(ctx context.Context, file File, result *Result, cache *reconcileCache) error {
 	entry := file.Entry
 	// Migrated rows retain their original public IDs. Only the current
 	// provider identity can authorize updating a row from this scan.
-	existing, err := s.Catalog.ListVideosByDriveFileID(ctx, s.Drive.ID(), entry.ID)
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
+	var existing []*catalog.Video
+	var err error
+	usedExistingCache := false
+	if cache != nil && cache.existingByFileID != nil && s.Catalog.CatalogVersion() == cache.version {
+		if _, mutated := cache.mutatedFileIDs[entry.ID]; !mutated {
+			existing = cache.existingByFileID[entry.ID]
+			usedExistingCache = true
 		}
-		result.addIssue(ctx, file, IssueLookup, err)
-		return nil
+	}
+	if !usedExistingCache {
+		existing, err = s.Catalog.ListVideosByDriveFileID(ctx, s.Drive.ID(), entry.ID)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			result.addIssue(ctx, file, IssueLookup, err)
+			return nil
+		}
 	}
 	// Tombstones keep deleted sources from being admitted again. They never
 	// suppress a live row that still owns this file.
@@ -79,18 +164,18 @@ func (s *Scanner) reconcileFile(ctx context.Context, file File, result *Result) 
 		displayTitle = strings.TrimSpace(entry.Name)
 	}
 	if len(existing) == 0 {
-		assignments, _, err := s.matchTags(ctx, file, displayTitle, "", result)
+		assignments, _, err := s.matchTags(ctx, file, displayTitle, "", result, cache)
 		if err != nil {
 			return err
 		}
-		return s.insertNew(ctx, file, id, displayTitle, assignments, result)
+		return s.insertNew(ctx, file, id, displayTitle, assignments, result, cache)
 	}
 	for _, row := range existing {
-		assignments, tagLookupOK, err := s.matchTags(ctx, file, displayTitle, row.Author, result)
+		assignments, tagLookupOK, err := s.matchTags(ctx, file, displayTitle, row.Author, result, cache)
 		if err != nil {
 			return err
 		}
-		if err := s.reconcileExisting(ctx, file, displayTitle, row, assignments, tagLookupOK, result); err != nil {
+		if err := s.reconcileExisting(ctx, file, displayTitle, row, assignments, tagLookupOK, result, cache); err != nil {
 			return err
 		}
 	}
@@ -100,7 +185,10 @@ func (s *Scanner) reconcileFile(ctx context.Context, file File, result *Result) 
 // matchTags runs the catalog tag matcher for one video. A lookup failure is
 // recorded as an issue and reported through ok=false so callers keep existing
 // tags; only context cancellation is returned as an error.
-func (s *Scanner) matchTags(ctx context.Context, file File, title, author string, result *Result) (assignments []catalog.TagAssignment, ok bool, err error) {
+func (s *Scanner) matchTags(ctx context.Context, file File, title, author string, result *Result, cache *reconcileCache) (assignments []catalog.TagAssignment, ok bool, err error) {
+	if cache != nil && cache.matcher != nil && s.Catalog.CatalogVersion() == cache.version {
+		return catalog.MatchTagAssignmentsWithMatcher(cache.matcher, title, file.Entry.Name, author, file.DirName, file.AncestorDirNames...), true, ctx.Err()
+	}
 	assignments, matchErr := s.Catalog.MatchTagAssignments(ctx, title, file.Entry.Name, author, file.DirName, file.AncestorDirNames...)
 	if matchErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -119,6 +207,7 @@ func (s *Scanner) reconcileExisting(
 	assignments []catalog.TagAssignment,
 	tagLookupOK bool,
 	result *Result,
+	cache *reconcileCache,
 ) error {
 	entry := file.Entry
 	patch := catalog.VideoMetaPatch{ExpectedSource: existing, ResumeAfterInvalidSize: existing.SizeUnavailable && entry.Size > 0}
@@ -180,7 +269,9 @@ func (s *Scanner) reconcileExisting(
 		patch.Title = displayTitle
 		patch.TitleSet = true
 	}
-	if metadataPatchSet(patch) {
+	patchSet := metadataPatchSet(patch)
+	if patchSet {
+		beforeVer := s.Catalog.CatalogVersion()
 		if err := s.Catalog.UpdateVideoMeta(ctx, existing.ID, patch); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
@@ -188,14 +279,31 @@ func (s *Scanner) reconcileExisting(
 			result.addIssue(ctx, file, IssueMetadata, err)
 			return nil
 		}
+		if cache != nil {
+			cache.mutatedFileIDs[entry.ID] = struct{}{}
+			cache.advanceVersion(beforeVer, s.Catalog.CatalogVersion())
+		}
 		result.Updated++
 	}
 	if tagLookupOK {
-		if _, err := s.Catalog.ReplaceAutoVideoTags(ctx, existing.ID, assignments); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
+		skipTagWrite := false
+		if cache != nil && cache.tagSnap != nil {
+			if _, mutated := cache.mutatedFileIDs[entry.ID]; !mutated && !patchSet {
+				skipTagWrite = cache.tagSnap.AutoTagsUnchanged(s.Catalog.CatalogVersion(), existing.ID, assignments)
 			}
-			result.addIssue(ctx, file, IssueTags, err)
+		}
+		if !skipTagWrite {
+			beforeVer := s.Catalog.CatalogVersion()
+			changed, err := s.Catalog.ReplaceAutoVideoTags(ctx, existing.ID, assignments)
+			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				result.addIssue(ctx, file, IssueTags, err)
+			} else if changed && cache != nil {
+				cache.mutatedFileIDs[entry.ID] = struct{}{}
+				cache.advanceVersion(beforeVer, s.Catalog.CatalogVersion())
+			}
 		}
 	}
 
@@ -205,6 +313,12 @@ func (s *Scanner) reconcileExisting(
 		ParentID: file.ParentID, DirName: file.DirName,
 		AncestorDirIDs:   append([]string(nil), file.AncestorDirIDs...),
 		AncestorDirNames: append([]string(nil), file.AncestorDirNames...),
+	}
+	if patchSet && cache != nil {
+		cache.dupSnap.MarkKeyDirty(source)
+	}
+	if !patchSet && cache != nil && cache.dupSnap.DefinitelyUnique(s.Catalog.CatalogVersion(), existing) {
+		return ctx.Err()
 	}
 	duplicate, err := s.Catalog.FindScannedVideoDuplicate(ctx, source, result.Snapshot.SeenFileIDs)
 	if err != nil {
@@ -235,6 +349,7 @@ func (s *Scanner) insertNew(
 	displayTitle string,
 	assignments []catalog.TagAssignment,
 	result *Result,
+	cache *reconcileCache,
 ) error {
 	entry := file.Entry
 	if err := ctx.Err(); err != nil {
@@ -261,6 +376,7 @@ func (s *Scanner) insertNew(
 		CreatedAt:        now,
 		UpdatedAt:        now,
 	}
+	beforeVer := s.Catalog.CatalogVersion()
 	inserted, err := s.Catalog.InsertScannedVideo(ctx, video, result.Snapshot.SeenFileIDs)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -273,13 +389,23 @@ func (s *Scanner) insertNew(
 		result.Duplicates++
 		return nil
 	}
+	if cache != nil {
+		cache.mutatedFileIDs[entry.ID] = struct{}{}
+		cache.dupSnap.MarkKeyDirty(video)
+		cache.advanceVersion(beforeVer, s.Catalog.CatalogVersion())
+	}
 	if len(assignments) > 0 {
-		if _, err := s.Catalog.ReplaceAutoVideoTags(ctx, video.ID, assignments); err != nil {
+		beforeTagVer := s.Catalog.CatalogVersion()
+		changed, err := s.Catalog.ReplaceAutoVideoTags(ctx, video.ID, assignments)
+		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
 			result.addIssue(ctx, file, IssueTags, err)
 		} else {
+			if changed && cache != nil {
+				cache.advanceVersion(beforeTagVer, s.Catalog.CatalogVersion())
+			}
 			video.Tags = assignmentLabels(assignments)
 		}
 	}

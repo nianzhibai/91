@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/nianzhibai/91/backend/internal/applog"
 	"github.com/nianzhibai/91/backend/internal/catalog"
@@ -70,14 +71,25 @@ func (a *App) newDriveGenerationRunner(drv drives.Drive, media preview.MediaGene
 	// after a remount has replaced it.
 	gate := a.driveOperationGate(driveID)
 	runtimeGeneration := gate.currentGeneration()
+	// Local disk sources do not face cloud provider rate limits: skip the
+	// 500ms inter-video sleep and allow modest concurrent fingerprinting while
+	// keeping cloud drives serialized and paced.
+	var pace time.Duration
+	fingerprintParallelism := 1
+	if drives.DefaultGenerationParallelism(drv.Kind()) == 0 {
+		pace = generation.NoPace
+		fingerprintParallelism = 4
+	}
 	return generation.New(generation.Config{
-		DriveID:         driveID,
-		Store:           a.cat,
-		Steps:           steps,
-		Limiter:         a.generationLimiter(),
-		Parallelism:     a.driveGenerationParallelism(context.Background(), driveID, drv.Kind()),
-		Cooldown:        cooldown,
-		PreviewsEnabled: a.previewEnabled,
+		DriveID:                driveID,
+		Store:                  a.cat,
+		Steps:                  steps,
+		Limiter:                a.generationLimiter(),
+		Parallelism:            a.driveGenerationParallelism(context.Background(), driveID, drv.Kind()),
+		FingerprintParallelism: fingerprintParallelism,
+		Pace:                   pace,
+		Cooldown:               cooldown,
+		PreviewsEnabled:        a.previewEnabled,
 		Admit: func() func() {
 			release, admitted := gate.tryBeginTaskGeneration(runtimeGeneration)
 			if !admitted {

@@ -3,7 +3,6 @@ package mediaasset
 import (
 	"fmt"
 	"image"
-	"image/color"
 	"image/jpeg"
 	"os"
 	"path/filepath"
@@ -127,26 +126,89 @@ func boxBlur(source *image.RGBA, radius int) *image.RGBA {
 		return source
 	}
 	bounds := source.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
 	target := image.NewRGBA(bounds)
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			var red, green, blue, alpha, samples uint32
-			for sampleY := max(bounds.Min.Y, y-radius); sampleY <= min(bounds.Max.Y-1, y+radius); sampleY++ {
-				for sampleX := max(bounds.Min.X, x-radius); sampleX <= min(bounds.Max.X-1, x+radius); sampleX++ {
-					r, g, b, a := source.RGBAAt(sampleX, sampleY).RGBA()
-					red += r >> 8
-					green += g >> 8
-					blue += b >> 8
-					alpha += a >> 8
-					samples++
+	if w <= 0 || h <= 0 {
+		return target
+	}
+
+	// Two-pass separable sliding-window box blur computing exact un-divided
+	// horizontal sums first and dividing once in the row-major vertical pass.
+	// Output is bit-for-bit identical to the 2D box average in O(W*H) time.
+	horiz := make([]uint32, w*h*4)
+	initXEnd := min(w-1, radius)
+	for y := range h {
+		srcRow := source.Pix[y*source.Stride:]
+		hRow := horiz[y*w*4:]
+		var sr, sg, sb, sa uint32
+		for sx := 0; sx <= initXEnd; sx++ {
+			off := sx * 4
+			sr += uint32(srcRow[off])
+			sg += uint32(srcRow[off+1])
+			sb += uint32(srcRow[off+2])
+			sa += uint32(srcRow[off+3])
+		}
+		hRow[0], hRow[1], hRow[2], hRow[3] = sr, sg, sb, sa
+		for x := 1; x < w; x++ {
+			if addX := x + radius; addX < w {
+				off := addX * 4
+				sr += uint32(srcRow[off])
+				sg += uint32(srcRow[off+1])
+				sb += uint32(srcRow[off+2])
+				sa += uint32(srcRow[off+3])
+			}
+			if remX := x - radius - 1; remX >= 0 {
+				off := remX * 4
+				sr -= uint32(srcRow[off])
+				sg -= uint32(srcRow[off+1])
+				sb -= uint32(srcRow[off+2])
+				sa -= uint32(srcRow[off+3])
+			}
+			dstOff := x * 4
+			hRow[dstOff] = sr
+			hRow[dstOff+1] = sg
+			hRow[dstOff+2] = sb
+			hRow[dstOff+3] = sa
+		}
+	}
+
+	countX := make([]uint32, w)
+	for x := range w {
+		countX[x] = uint32(min(w-1, x+radius) - max(0, x-radius) + 1)
+	}
+	rowLen := w * 4
+	colSum := make([]uint32, rowLen)
+	initYEnd := min(h-1, radius)
+	for sy := 0; sy <= initYEnd; sy++ {
+		hRow := horiz[sy*rowLen : (sy+1)*rowLen]
+		for i, v := range hRow {
+			colSum[i] += v
+		}
+	}
+	for y := range h {
+		if y > 0 {
+			if addY := y + radius; addY < h {
+				hRow := horiz[addY*rowLen : (addY+1)*rowLen]
+				for i, v := range hRow {
+					colSum[i] += v
 				}
 			}
-			target.SetRGBA(x, y, color.RGBA{
-				R: uint8(red / samples),
-				G: uint8(green / samples),
-				B: uint8(blue / samples),
-				A: uint8(alpha / samples),
-			})
+			if remY := y - radius - 1; remY >= 0 {
+				hRow := horiz[remY*rowLen : (remY+1)*rowLen]
+				for i, v := range hRow {
+					colSum[i] -= v
+				}
+			}
+		}
+		countY := uint32(min(h-1, y+radius) - max(0, y-radius) + 1)
+		dstRow := target.Pix[y*target.Stride:]
+		for x := range w {
+			samples := countX[x] * countY
+			off := x * 4
+			dstRow[off] = uint8(colSum[off] / samples)
+			dstRow[off+1] = uint8(colSum[off+1] / samples)
+			dstRow[off+2] = uint8(colSum[off+2] / samples)
+			dstRow[off+3] = uint8(colSum[off+3] / samples)
 		}
 	}
 	return target
