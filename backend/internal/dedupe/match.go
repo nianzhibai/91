@@ -30,8 +30,10 @@ func ExactKeys(c Candidate) []ExactKey {
 	if hash := NormalizeHash(c.ContentHash); hash != "" {
 		keys = append(keys, ExactKey{Reason: ReasonContentHash, Value: hash})
 	}
-	if sampled := NormalizeHash(c.SampledSHA256); IsCurrentFingerprint(sampled) && c.Size > 0 {
-		keys = append(keys, ExactKey{Reason: ReasonSampledSHA256, Value: sampledKey(c.Size, sampled)})
+	if c.Size > 0 {
+		if sampled := NormalizeHash(c.SampledSHA256); strings.HasPrefix(sampled, SampledFingerprintPrefix) {
+			keys = append(keys, ExactKey{Reason: ReasonSampledSHA256, Value: sampledKey(c.Size, sampled)})
+		}
 	}
 	return keys
 }
@@ -72,6 +74,9 @@ func MatchSignature(left, right Candidate) (Match, mediasig.Verdict) {
 		return Match{}, mediasig.VerdictNone
 	}
 	comparison := mediasig.Compare(left.Signature, right.Signature)
+	if comparison.Verdict == mediasig.VerdictNone {
+		return Match{}, mediasig.VerdictNone
+	}
 	return Match{
 		Stage: StageSignature, Reason: ReasonSignature, LeftID: left.ID, RightID: right.ID,
 		Score: comparison.FrameRatio(), Comparisons: comparison.Frames, Signature: &comparison,

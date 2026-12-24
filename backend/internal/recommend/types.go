@@ -27,6 +27,7 @@ type Candidate struct {
 type TagStats struct {
 	TotalVideos int
 	DocFreq     map[string]int
+	normalized  bool
 }
 
 // DirProfile summarizes whether a directory behaves like a thematic folder
