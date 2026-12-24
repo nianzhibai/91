@@ -19,6 +19,7 @@ const (
 	defaultShortsBatchSize   = 5
 	maxShortsBatchSize       = 20
 	shortsFeedLookupChunk    = 32
+	shortsFeedTouchInterval  = 5 * time.Minute
 	shortsLatestSnapshotSize = 100
 	shortsFeedTTL            = 24 * time.Hour
 	maxShortsFeedSessions    = 64
@@ -441,7 +442,7 @@ func (s *Server) storeShortsFeedSnapshot(token string, snapshot *catalog.ShortsF
 }
 
 func (s *Server) rememberShortsFeed(token string, snapshot *catalog.ShortsFeedSnapshot, now time.Time) *shortsFeedEntry {
-	entry := &shortsFeedEntry{ShortsFeedSnapshot: snapshot}
+	entry := &shortsFeedEntry{ShortsFeedSnapshot: snapshot, lastTouch: now}
 	_, stored := s.shortsFeeds.put(
 		token,
 		entry,
@@ -474,7 +475,11 @@ func (s *Server) persistShortsFeedSnapshot(token string, snapshot *catalog.Short
 func (s *Server) loadShortsFeedSnapshot(token string) (*shortsFeedEntry, error) {
 	now := s.shortsNow()
 	if entry, ok := s.shortsFeeds.get(token, now, shortsFeedTTL); ok && entry != nil && entry.ShortsFeedSnapshot != nil {
-		s.touchPersistedShortsFeed(token, now)
+		// Throttle persisted last_access SQLite writes: a 24-hour TTL does not
+		// require a synchronous write lock on every swipe/read.
+		if entry.shouldTouch(now, shortsFeedTouchInterval) {
+			s.touchPersistedShortsFeed(token, now)
+		}
 		return entry, nil
 	}
 
@@ -526,6 +531,15 @@ func (s *Server) touchPersistedShortsFeed(token string, now time.Time) {
 // primary-key rowid IN lookups (zero full-table scan, zero OFFSET). Hidden,
 // deleted, or (when filterUserID > 0) newly seen/disliked entries are skipped
 // in place without shifting any later slot.
+func shortsLookupChunkSize(remaining, attempt int) int {
+	if attempt == 0 {
+		if want := remaining + 3; want < shortsFeedLookupChunk {
+			return max(want, 6)
+		}
+	}
+	return shortsFeedLookupChunk
+}
+
 func (s *Server) loadShortsRowIDBatch(
 	ctx context.Context,
 	rowIDs *catalog.ShortsRowIDSnapshot,
@@ -537,8 +551,8 @@ func (s *Server) loadShortsRowIDBatch(
 	videos := make([]*catalog.Video, 0, count)
 	itemCursors := make([]int, 0, count)
 
-	for cursor < rowIDs.Count && len(videos) < count {
-		end := cursor + shortsFeedLookupChunk
+	for attempt := 0; cursor < rowIDs.Count && len(videos) < count; attempt++ {
+		end := cursor + shortsLookupChunkSize(count-len(videos), attempt)
 		if end > rowIDs.Count {
 			end = rowIDs.Count
 		}
@@ -586,8 +600,8 @@ func (s *Server) loadShortsLikedFeedBatch(
 	itemCursors := make([]int, 0, count)
 	reactions := make(map[string]catalog.VideoReaction, count)
 
-	for cursor < len(videoIDs) && len(videos) < count {
-		end := cursor + shortsFeedLookupChunk
+	for attempt := 0; cursor < len(videoIDs) && len(videos) < count; attempt++ {
+		end := cursor + shortsLookupChunkSize(count-len(videos), attempt)
 		if end > len(videoIDs) {
 			end = len(videoIDs)
 		}
@@ -634,8 +648,8 @@ func (s *Server) loadShortsFeedBatch(
 	videos := make([]*catalog.Video, 0, count)
 	itemCursors := make([]int, 0, count)
 
-	for cursor < len(videoIDs) && len(videos) < count {
-		end := cursor + shortsFeedLookupChunk
+	for attempt := 0; cursor < len(videoIDs) && len(videos) < count; attempt++ {
+		end := cursor + shortsLookupChunkSize(count-len(videos), attempt)
 		if end > len(videoIDs) {
 			end = len(videoIDs)
 		}

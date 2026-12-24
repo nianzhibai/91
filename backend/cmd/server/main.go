@@ -498,8 +498,10 @@ func main() {
 	go app.nightlyRunner.Run(ctx)
 
 	srv := &http.Server{
-		Addr:    cfg.Server.Listen,
-		Handler: r,
+		Addr:              cfg.Server.Listen,
+		Handler:           r,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	listener, err := net.Listen("tcp", cfg.Server.Listen)
 	if err != nil {

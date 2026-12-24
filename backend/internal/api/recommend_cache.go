@@ -32,7 +32,7 @@ type ttlCacheToken struct {
 //     so an incremental update can never double-count data already included in a
 //     concurrent full rebuild.
 type ttlCache[K comparable, V any] struct {
-	mu          sync.Mutex
+	mu          sync.RWMutex
 	globalEpoch uint64
 	nextSeq     uint64
 	keyVersions map[K]uint64
@@ -40,8 +40,8 @@ type ttlCache[K comparable, V any] struct {
 }
 
 func (c *ttlCache[K, V]) get(key K, now time.Time) (value V, entryVersion uint64, token ttlCacheToken, ok bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	token = ttlCacheToken{
 		globalEpoch: c.globalEpoch,
 		keyVersion:  c.keyVersions[key],
@@ -60,8 +60,8 @@ func (c *ttlCache[K, V]) get(key K, now time.Time) (value V, entryVersion uint64
 // advances the entry version and causes updateCAS to invalidate instead of
 // double-counting.
 func (c *ttlCache[K, V]) snapshotVersion(key K, now time.Time) (entryVersion uint64, warm bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	entry, exists := c.entries[key]
 	if !exists || !now.Before(entry.expires) {
 		return 0, false
@@ -88,7 +88,9 @@ func (c *ttlCache[K, V]) setIfVersion(
 	if c.keyVersions == nil {
 		c.keyVersions = make(map[K]uint64)
 	}
-	c.pruneLocked(now, maxEntries)
+	if maxEntries > 0 && len(c.entries) >= maxEntries {
+		c.pruneLocked(now, maxEntries)
+	}
 	c.nextSeq++
 	c.keyVersions[key] = c.nextSeq
 	c.entries[key] = ttlCacheEntry[V]{
@@ -172,6 +174,12 @@ func (c *ttlCache[K, V]) pruneLocked(now time.Time, maxEntries int) {
 	}
 }
 
+type tagStatsFlight struct {
+	done  chan struct{}
+	stats recommend.TagStats
+	err   error
+}
+
 // recommendCache owns recommendation-specific read caches independently from the
 // public /api/tags HTTP response cache.
 type recommendCache struct {
@@ -179,9 +187,40 @@ type recommendCache struct {
 	tagStatsVersion uint64
 	tagStats        recommend.TagStats
 	tagStatsUntil   time.Time
+	tagStatsInflight *tagStatsFlight
+	tagStatsFlightV  uint64
 
 	userProfiles ttlCache[int64, recommend.UserProfile]
 	dirProfiles  ttlCache[string, recommend.DirProfile]
+}
+
+func (c *recommendCache) refreshTagStatsSingleflight(
+	expectedVersion uint64,
+	load func() (recommend.TagStats, error),
+) (recommend.TagStats, error) {
+	c.tagStatsMu.Lock()
+	if c.tagStatsInflight != nil && c.tagStatsFlightV == expectedVersion {
+		flight := c.tagStatsInflight
+		c.tagStatsMu.Unlock()
+		<-flight.done
+		return flight.stats, flight.err
+	}
+	flight := &tagStatsFlight{done: make(chan struct{})}
+	c.tagStatsInflight = flight
+	c.tagStatsFlightV = expectedVersion
+	c.tagStatsMu.Unlock()
+
+	stats, err := load()
+	flight.stats = stats
+	flight.err = err
+	close(flight.done)
+
+	c.tagStatsMu.Lock()
+	if c.tagStatsInflight == flight {
+		c.tagStatsInflight = nil
+	}
+	c.tagStatsMu.Unlock()
+	return stats, err
 }
 
 func (c *recommendCache) getTagStats(now time.Time) (stats recommend.TagStats, version uint64, ok bool) {

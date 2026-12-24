@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nianzhibai/91/backend/internal/atomicfile"
@@ -36,11 +37,24 @@ type Status struct {
 	Installed []Release `json:"installed"`
 }
 
+type cachedSelection struct {
+	valid     bool
+	exists    bool
+	info      os.FileInfo
+	selection Selection
+}
+
 type Manager struct {
 	root       string
 	builtin    string // Site served when no release is selected.
 	bundle     string // Shipped bundle, when the builtin directory is one.
 	apiVersion string
+
+	cacheMu           sync.RWMutex
+	selectionCache    cachedSelection
+	validatedDirs     map[string]string
+	builtinIDChecked  bool
+	builtinManifestID string
 }
 
 // InstallOptions describes the expected archive identity. All supplied
@@ -108,9 +122,37 @@ func writeJSONFile(name string, value any) error {
 	return atomicfile.SyncDirectory(filepath.Dir(name))
 }
 
+func (m *Manager) invalidateSelectionCache() {
+	m.cacheMu.Lock()
+	m.selectionCache = cachedSelection{}
+	m.cacheMu.Unlock()
+}
+
 func (m *Manager) selection() (Selection, error) {
+	selPath := filepath.Join(m.root, "selection.json")
+	info, statErr := os.Stat(selPath)
+	if errors.Is(statErr, os.ErrNotExist) {
+		m.cacheMu.Lock()
+		m.selectionCache = cachedSelection{valid: true, exists: false}
+		m.cacheMu.Unlock()
+		return Selection{}, nil
+	}
+	if statErr != nil {
+		return Selection{}, statErr
+	}
+
+	m.cacheMu.RLock()
+	cached := m.selectionCache
+	m.cacheMu.RUnlock()
+	if cached.valid && cached.exists && cached.info != nil &&
+		os.SameFile(cached.info, info) &&
+		cached.info.Size() == info.Size() &&
+		cached.info.ModTime().Equal(info.ModTime()) {
+		return cached.selection, nil
+	}
+
 	var selection Selection
-	data, err := os.ReadFile(filepath.Join(m.root, "selection.json"))
+	data, err := os.ReadFile(selPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return selection, nil
 	}
@@ -123,6 +165,14 @@ func (m *Manager) selection() (Selection, error) {
 	if selection.Active != "" && !validID(selection.Active) || selection.Previous != nil && *selection.Previous != "" && !validID(*selection.Previous) {
 		return selection, errors.New("invalid frontend selection")
 	}
+	m.cacheMu.Lock()
+	m.selectionCache = cachedSelection{
+		valid:     true,
+		exists:    true,
+		info:      info,
+		selection: selection,
+	}
+	m.cacheMu.Unlock()
 	return selection, nil
 }
 
@@ -170,6 +220,21 @@ func (m *Manager) directory(id string) (string, error) {
 		return "", errors.New("invalid frontend identifier")
 	}
 	directory := filepath.Join(m.root, "releases", id, "site")
+
+	// Installed release directories are immutable once stored; avoid re-reading
+	// frontend.json and index.html on every static asset request.
+	m.cacheMu.RLock()
+	cachedDir, ok := m.validatedDirs[id]
+	m.cacheMu.RUnlock()
+	if ok && cachedDir == directory {
+		if info, err := os.Stat(directory); err == nil && info.IsDir() {
+			return directory, nil
+		}
+		m.cacheMu.Lock()
+		delete(m.validatedDirs, id)
+		m.cacheMu.Unlock()
+	}
+
 	manifest, err := readManifest(directory, m.apiVersion)
 	if err != nil {
 		return "", err
@@ -177,6 +242,12 @@ func (m *Manager) directory(id string) (string, error) {
 	if manifest.ID() != id {
 		return "", errors.New("frontend identity mismatch")
 	}
+	m.cacheMu.Lock()
+	if m.validatedDirs == nil {
+		m.validatedDirs = make(map[string]string)
+	}
+	m.validatedDirs[id] = directory
+	m.cacheMu.Unlock()
 	return directory, nil
 }
 
@@ -198,13 +269,27 @@ func (m *Manager) AssetDirectory(name, version string) (string, error) {
 	if dir, err := m.directory(id); err == nil {
 		return dir, nil
 	}
-	if manifest, err := readManifest(m.builtin, m.apiVersion); err == nil && manifest.ID() == id {
+	m.cacheMu.RLock()
+	checked := m.builtinIDChecked
+	builtinID := m.builtinManifestID
+	m.cacheMu.RUnlock()
+	if !checked {
+		if manifest, err := readManifest(m.builtin, m.apiVersion); err == nil {
+			builtinID = manifest.ID()
+		}
+		m.cacheMu.Lock()
+		m.builtinIDChecked = true
+		m.builtinManifestID = builtinID
+		m.cacheMu.Unlock()
+	}
+	if builtinID == id {
 		return m.builtin, nil
 	}
 	return "", os.ErrNotExist
 }
 
 func (m *Manager) Activate(id string) error {
+	defer m.invalidateSelectionCache()
 	return m.withLock(func() error {
 		if _, err := m.directory(id); err != nil {
 			return err
@@ -225,6 +310,7 @@ func (m *Manager) Activate(id string) error {
 }
 
 func (m *Manager) Rollback() error {
+	defer m.invalidateSelectionCache()
 	return m.withLock(func() error {
 		selection, err := m.selection()
 		if err != nil {
@@ -360,6 +446,7 @@ func (m *Manager) RetainBuiltin() error {
 // releases are not passed here, so a later manual rollback stays in effect
 // across restarts until a newer application release arrives.
 func (m *Manager) advanceBuiltinSelection(added []Release) error {
+	defer m.invalidateSelectionCache()
 	return m.withLock(func() error {
 		selection, err := m.selection()
 		if err != nil || selection.Active == "" {

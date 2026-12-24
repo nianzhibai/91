@@ -227,8 +227,14 @@ func (s *Server) loadHomeRecommendationRange(
 	count int,
 ) ([]*catalog.Video, int, error) {
 	videos := make([]*catalog.Video, 0, count)
-	for cursor < end && len(videos) < count {
-		chunkEnd := cursor + homeRecommendationLookupChunk
+	for attempt := 0; cursor < end && len(videos) < count; attempt++ {
+		chunkSize := homeRecommendationLookupChunk
+		if attempt == 0 {
+			if want := (count - len(videos)) + 2; want < chunkSize {
+				chunkSize = want
+			}
+		}
+		chunkEnd := cursor + chunkSize
 		if chunkEnd > end {
 			chunkEnd = end
 		}

@@ -134,7 +134,7 @@ func (a *AdminServer) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	}
 	flusher.Flush()
 
-	writeSSE := func(rec applog.Record) error {
+	writeSSE := func(rec applog.Record, flush bool) error {
 		payload, marshalErr := json.Marshal(rec)
 		if marshalErr != nil {
 			return marshalErr
@@ -142,7 +142,9 @@ func (a *AdminServer) handleLogStream(w http.ResponseWriter, r *http.Request) {
 		if _, err := fmt.Fprintf(w, "id: %d\nevent: log\ndata: %s\n\n", rec.ID, payload); err != nil {
 			return err
 		}
-		flusher.Flush()
+		if flush {
+			flusher.Flush()
+		}
 		return nil
 	}
 
@@ -153,14 +155,19 @@ func (a *AdminServer) handleLogStream(w http.ResponseWriter, r *http.Request) {
 		catchUpQuery.Limit = logStreamCatchUpMax
 		snap, catchErr := a.Logs.Query(r.Context(), catchUpQuery)
 		if catchErr == nil {
+			wrote := false
 			for _, rec := range snap.Entries {
 				if rec.ID <= lastID {
 					continue
 				}
-				if err := writeSSE(rec); err != nil {
+				if err := writeSSE(rec, false); err != nil {
 					return
 				}
 				lastID = rec.ID
+				wrote = true
+			}
+			if wrote {
+				flusher.Flush()
 			}
 		}
 	}
@@ -179,7 +186,7 @@ func (a *AdminServer) handleLogStream(w http.ResponseWriter, r *http.Request) {
 			if rec.ID <= lastID {
 				continue
 			}
-			if err := writeSSE(rec); err != nil {
+			if err := writeSSE(rec, true); err != nil {
 				return
 			}
 			lastID = rec.ID

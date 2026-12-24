@@ -231,6 +231,11 @@ func (a *AdminServer) handleResetPassword(w http.ResponseWriter, r *http.Request
 }
 
 func currentSessionUserID(ctx context.Context, cat *catalog.Catalog, r *http.Request) int64 {
+	if r != nil {
+		if userID, ok := auth.UserIDFromContext(r.Context()); ok {
+			return userID
+		}
+	}
 	if cat == nil || r == nil {
 		return 0
 	}

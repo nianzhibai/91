@@ -56,6 +56,7 @@ type AdminServer struct {
 	Catalog            *catalog.Catalog
 	driveSnapshotsOnce sync.Once
 	driveSnapshots     *driveview.Service
+	storageCache       driveStorageCache
 	Auth               *auth.Authenticator
 	Backups            *backup.Manager
 	BackupTransfers    *backuptransfer.Manager

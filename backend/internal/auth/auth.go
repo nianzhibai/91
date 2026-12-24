@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -24,14 +25,34 @@ const (
 	sessionRenewBefore = sessionTTL / 2
 	loginFailWindow    = 30 * time.Minute
 	loginFailThreshold = 3
+	authCacheTTL       = 3 * time.Second
+	authCacheMaxItems  = 1024
 )
 
 var ErrLoginIPBanned = errors.New("login ip banned")
 var ErrUserBanned = errors.New("user is banned")
 
+type cachedSessionEntry struct {
+	session     catalog.SessionInfo
+	identityHex string
+	cachedAt    time.Time
+}
+
+type cachedUserEntry struct {
+	role     string
+	banned   bool
+	cachedAt time.Time
+}
+
 type Authenticator struct {
 	Catalog *catalog.Catalog
 	Now     func() time.Time
+
+	cacheMu    sync.RWMutex
+	cacheEpoch uint64
+	sessions   map[string]cachedSessionEntry
+	users      map[int64]cachedUserEntry
+	renewing   map[string]struct{}
 }
 
 type sessionIdentityContextKey struct{}
@@ -118,34 +139,155 @@ func (a *Authenticator) Logout(w http.ResponseWriter, r *http.Request) {
 	clearSessionCookie(w, r)
 }
 
+func (a *Authenticator) loadCachedSession(token string) (cachedSessionEntry, bool) {
+	if a == nil || a.Catalog == nil || token == "" {
+		return cachedSessionEntry{}, false
+	}
+	epoch := a.Catalog.AuthVersion()
+	nowWall := time.Now()
+	a.cacheMu.RLock()
+	if a.cacheEpoch != epoch || a.sessions == nil {
+		a.cacheMu.RUnlock()
+		return cachedSessionEntry{}, false
+	}
+	entry, ok := a.sessions[token]
+	a.cacheMu.RUnlock()
+	if !ok || nowWall.Sub(entry.cachedAt) > authCacheTTL {
+		return cachedSessionEntry{}, false
+	}
+	return entry, true
+}
+
+func (a *Authenticator) storeCachedSession(token string, session catalog.SessionInfo, identityHex string, epoch uint64) {
+	if a == nil || token == "" {
+		return
+	}
+	nowWall := time.Now()
+	a.cacheMu.Lock()
+	if a.cacheEpoch != epoch {
+		a.cacheEpoch = epoch
+		a.sessions = make(map[string]cachedSessionEntry)
+		a.users = make(map[int64]cachedUserEntry)
+	}
+	if a.sessions == nil {
+		a.sessions = make(map[string]cachedSessionEntry)
+	} else if len(a.sessions) >= authCacheMaxItems {
+		clear(a.sessions)
+	}
+	a.sessions[token] = cachedSessionEntry{session: session, identityHex: identityHex, cachedAt: nowWall}
+	a.cacheMu.Unlock()
+}
+
+func (a *Authenticator) loadCachedUser(userID int64) (cachedUserEntry, bool) {
+	if a == nil || a.Catalog == nil || userID <= 0 {
+		return cachedUserEntry{}, false
+	}
+	epoch := a.Catalog.AuthVersion()
+	nowWall := time.Now()
+	a.cacheMu.RLock()
+	if a.cacheEpoch != epoch || a.users == nil {
+		a.cacheMu.RUnlock()
+		return cachedUserEntry{}, false
+	}
+	entry, ok := a.users[userID]
+	a.cacheMu.RUnlock()
+	if !ok || nowWall.Sub(entry.cachedAt) > authCacheTTL {
+		return cachedUserEntry{}, false
+	}
+	return entry, true
+}
+
+func (a *Authenticator) storeCachedUser(userID int64, role string, banned bool, epoch uint64) {
+	if a == nil || userID <= 0 {
+		return
+	}
+	nowWall := time.Now()
+	a.cacheMu.Lock()
+	if a.cacheEpoch != epoch {
+		a.cacheEpoch = epoch
+		a.sessions = make(map[string]cachedSessionEntry)
+		a.users = make(map[int64]cachedUserEntry)
+	}
+	if a.users == nil {
+		a.users = make(map[int64]cachedUserEntry)
+	} else if len(a.users) >= authCacheMaxItems {
+		clear(a.users)
+	}
+	a.users[userID] = cachedUserEntry{role: role, banned: banned, cachedAt: nowWall}
+	a.cacheMu.Unlock()
+}
+
+func tokenIdentityHex(token string) string {
+	digest := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(digest[:])
+}
+
 func (a *Authenticator) ValidateRequest(w http.ResponseWriter, r *http.Request) (bool, int64, error) {
 	c, err := r.Cookie(sessionCookie)
 	if err != nil {
 		return false, 0, nil
 	}
-	return a.validateSession(w, r, c.Value)
+	ok, userID, _, err := a.validateSessionWithIdentity(w, r, c.Value)
+	return ok, userID, err
 }
 
-func (a *Authenticator) validateSession(w http.ResponseWriter, r *http.Request, token string) (bool, int64, error) {
-	session, found, err := a.Catalog.GetSession(r.Context(), token)
-	if err != nil || !found {
-		return false, 0, err
+func (a *Authenticator) validateSessionWithIdentity(w http.ResponseWriter, r *http.Request, token string) (bool, int64, string, error) {
+	var session catalog.SessionInfo
+	var identityHex string
+	if cached, ok := a.loadCachedSession(token); ok {
+		session = cached.session
+		identityHex = cached.identityHex
+	} else {
+		epoch := a.Catalog.AuthVersion()
+		var found bool
+		var err error
+		session, found, err = a.Catalog.GetSession(r.Context(), token)
+		if err != nil || !found {
+			return false, 0, "", err
+		}
+		if session.UserID <= 0 {
+			return false, 0, "", nil
+		}
+		identityHex = tokenIdentityHex(token)
+		if a.Catalog.AuthVersion() == epoch {
+			a.storeCachedSession(token, session, identityHex, epoch)
+		}
 	}
 	if session.UserID <= 0 {
-		return false, 0, nil
+		return false, 0, "", nil
 	}
 	now := a.now()
 	if !now.Before(session.ExpiresAt) {
-		return false, 0, nil
+		return false, 0, "", nil
 	}
 	if session.ExpiresAt.Sub(now) < sessionRenewBefore {
-		expiresAt := now.Add(sessionTTL)
-		if err := a.Catalog.UpdateSessionExpires(r.Context(), token, expiresAt); err != nil {
-			return false, 0, err
+		// Coalesce concurrent renewal bursts for the same token so parallel
+		// thumbnail/API requests do not contend on SQLite's write lock.
+		a.cacheMu.Lock()
+		if a.renewing == nil {
+			a.renewing = make(map[string]struct{})
 		}
-		setSessionCookie(w, r, token, expiresAt)
+		_, inFlight := a.renewing[token]
+		if !inFlight {
+			a.renewing[token] = struct{}{}
+		}
+		a.cacheMu.Unlock()
+		if !inFlight {
+			defer func() {
+				a.cacheMu.Lock()
+				delete(a.renewing, token)
+				a.cacheMu.Unlock()
+			}()
+			expiresAt := now.Add(sessionTTL)
+			if err := a.Catalog.UpdateSessionExpires(r.Context(), token, expiresAt); err != nil {
+				return false, 0, "", err
+			}
+			session.ExpiresAt = expiresAt
+			a.storeCachedSession(token, session, identityHex, a.Catalog.AuthVersion())
+			setSessionCookie(w, r, token, expiresAt)
+		}
 	}
-	return true, session.UserID, nil
+	return true, session.UserID, identityHex, nil
 }
 
 func (a *Authenticator) Required(next http.Handler) http.Handler {
@@ -241,7 +383,12 @@ func (a *Authenticator) AdminRequired(next http.Handler) http.Handler {
 
 func (a *Authenticator) require(next http.Handler, adminOnly bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ok, userID, err := a.ValidateRequest(w, r)
+		cookie, err := r.Cookie(sessionCookie)
+		if err != nil || cookie.Value == "" {
+			httpapi.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		ok, userID, identityHex, err := a.validateSessionWithIdentity(w, r, cookie.Value)
 		if err != nil {
 			writeAuthUnavailable(w, r, "validate session", err)
 			return
@@ -250,22 +397,38 @@ func (a *Authenticator) require(next http.Handler, adminOnly bool) http.Handler 
 			httpapi.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		u, err := a.Catalog.GetUserByID(r.Context(), userID)
-		if errors.Is(err, sql.ErrNoRows) {
-			httpapi.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
+		var role string
+		var banned bool
+		if cachedUser, found := a.loadCachedUser(userID); found {
+			role = cachedUser.role
+			banned = cachedUser.banned
+		} else {
+			epoch := a.Catalog.AuthVersion()
+			u, err := a.Catalog.GetUserByID(r.Context(), userID)
+			if errors.Is(err, sql.ErrNoRows) {
+				httpapi.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if err != nil {
+				writeAuthUnavailable(w, r, "load session user", err)
+				return
+			}
+			role = u.Role
+			banned = u.Banned
+			if a.Catalog.AuthVersion() == epoch {
+				a.storeCachedUser(userID, role, banned, epoch)
+			}
 		}
-		if err != nil {
-			writeAuthUnavailable(w, r, "load session user", err)
-			return
-		}
-		if u.Banned || (adminOnly && u.Role != "admin") {
+		if banned || (adminOnly && role != "admin") {
 			httpapi.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		authedReq := withSessionIdentity(r)
-		authedReq = authedReq.WithContext(WithUserID(authedReq.Context(), userID))
-		next.ServeHTTP(w, authedReq)
+		ctx := r.Context()
+		if identityHex != "" {
+			ctx = context.WithValue(ctx, sessionIdentityContextKey{}, identityHex)
+		}
+		ctx = WithUserID(ctx, userID)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 

@@ -36,8 +36,10 @@ type videoFeedSnapshotKey struct {
 }
 
 type videoFeedSnapshotSeed struct {
-	videoIDs  []string
-	sharedKey *videoFeedSnapshotKey
+	videoIDs       []string
+	sharedKey      *videoFeedSnapshotKey
+	catalogVersion uint64
+	reusedToken    string
 }
 
 type videoFeedResponse struct {
@@ -114,16 +116,21 @@ func (s *Server) handleVideoFeed(w http.ResponseWriter, r *http.Request) {
 	}
 	exhausted := nextCursor >= len(videoIDs)
 	if newFeed && !exhausted {
-		candidateToken, err := newFeedToken()
-		if err != nil {
-			writeErr(w, r, http.StatusInternalServerError, err)
-			return
+		if snapshotSeed.reusedToken != "" {
+			feedToken = snapshotSeed.reusedToken
+		} else {
+			candidateToken, err := newFeedToken()
+			if err != nil {
+				writeErr(w, r, http.StatusInternalServerError, err)
+				return
+			}
+			feedToken, videoIDs = s.storeVideoFeed(
+				candidateToken,
+				videoIDs,
+				snapshotSeed.sharedKey,
+				snapshotSeed.catalogVersion,
+			)
 		}
-		feedToken, videoIDs = s.storeVideoFeed(
-			candidateToken,
-			videoIDs,
-			snapshotSeed.sharedKey,
-		)
 	}
 
 	w.Header().Set("Cache-Control", "no-store")
@@ -146,10 +153,6 @@ func (s *Server) newVideoFeedSnapshot(r *http.Request) (videoFeedSnapshotSeed, e
 			params.Sort = catalog.SortLatest
 			params.PreferReadyThumbnails = true
 		}
-		videoIDs, err := s.Catalog.ListVideoIDs(r.Context(), params, 0)
-		if err != nil {
-			return videoFeedSnapshotSeed{}, err
-		}
 		sortKey := params.Sort
 		if sortKey == "" {
 			sortKey = catalog.SortLatest
@@ -160,7 +163,28 @@ func (s *Server) newVideoFeedSnapshot(r *http.Request) (videoFeedSnapshotSeed, e
 			sort:           sortKey,
 			matchDirectory: params.MatchDirectory && params.Keyword != "",
 		}
-		return videoFeedSnapshotSeed{videoIDs: videoIDs, sharedKey: &sharedKey}, nil
+		catVersion := s.Catalog.CatalogVersion()
+		// Fast O(1) reuse when no catalog write occurred since the shared
+		// deterministic snapshot was built: avoids full-library SQL scans,
+		// multi-MB ID slices, and mutex-held slices.Equal comparisons.
+		if token, cachedIDs, ok := s.videoFeeds.getShared(sharedKey, catVersion, s.videoFeedTime(), videoFeedTTL); ok {
+			return videoFeedSnapshotSeed{
+				videoIDs:       cachedIDs,
+				sharedKey:      &sharedKey,
+				catalogVersion: catVersion,
+				reusedToken:    token,
+			}, nil
+		}
+		videoIDs, err := s.Catalog.ListVideoIDs(r.Context(), params, 0)
+		if err != nil {
+			return videoFeedSnapshotSeed{}, err
+		}
+		if s.Catalog.CatalogVersion() != catVersion {
+			// A mutation occurred mid-query; let putWithVersion fall back to
+			// exact slice equality instead of tagging a mismatched version.
+			catVersion = 0
+		}
+		return videoFeedSnapshotSeed{videoIDs: videoIDs, sharedKey: &sharedKey, catalogVersion: catVersion}, nil
 	case "recommend":
 		readyIDs, pendingIDs, err := s.Catalog.ListVisibleVideoIDsByThumbnailReadiness(r.Context())
 		if err != nil {
@@ -189,14 +213,16 @@ func (s *Server) storeVideoFeed(
 	token string,
 	videoIDs []string,
 	sharedKey *videoFeedSnapshotKey,
+	catalogVersion uint64,
 ) (string, []string) {
-	return s.videoFeeds.put(
+	return s.videoFeeds.putWithVersion(
 		token,
 		videoIDs,
 		s.videoFeedTime(),
 		videoFeedTTL,
 		maxVideoFeedSessions,
 		sharedKey,
+		catalogVersion,
 		slices.Equal[[]string],
 	)
 }
@@ -244,8 +270,11 @@ func (s *Server) loadVisibleVideoFeedBatch(
 }
 
 func videoFeedLookupSize(count int) int {
-	if count > videoFeedLookupChunk {
+	if count >= videoFeedLookupChunk {
 		return count
+	}
+	if count+4 < videoFeedLookupChunk {
+		return count + 4
 	}
 	return videoFeedLookupChunk
 }

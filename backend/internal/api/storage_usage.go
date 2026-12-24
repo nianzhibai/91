@@ -6,13 +6,83 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/nianzhibai/91/backend/internal/catalog"
 	"github.com/nianzhibai/91/backend/internal/storageusage"
 )
 
+const driveStorageCacheTTL = 5 * time.Second
+
+type storageUsageFlight struct {
+	done  chan struct{}
+	usage storageusage.Usage
+	err   error
+}
+
+type driveStorageCache struct {
+	mu         sync.Mutex
+	catalogVer uint64
+	localDir   string
+	expiresAt  time.Time
+	usage      storageusage.Usage
+	inflight   *storageUsageFlight
+	flightVer  uint64
+}
+
 func (a *AdminServer) handleDriveStorage(w http.ResponseWriter, r *http.Request) {
-	usage, err := collectLocalMediaStorage(r.Context(), a.Catalog, a.LocalPreviewDir)
+	if a.Catalog == nil {
+		writeErr(w, r, http.StatusInternalServerError, errors.New("catalog is not configured"))
+		return
+	}
+	ver := a.Catalog.CatalogVersion()
+	localDir := strings.TrimSpace(a.LocalPreviewDir)
+	now := time.Now()
+
+	a.storageCache.mu.Lock()
+	if a.storageCache.localDir == localDir &&
+		a.storageCache.catalogVer == ver &&
+		now.Before(a.storageCache.expiresAt) {
+		usage := a.storageCache.usage
+		a.storageCache.mu.Unlock()
+		writeJSON(w, http.StatusOK, usage)
+		return
+	}
+	if a.storageCache.inflight != nil && a.storageCache.flightVer == ver && a.storageCache.localDir == localDir {
+		flight := a.storageCache.inflight
+		a.storageCache.mu.Unlock()
+		<-flight.done
+		if flight.err != nil {
+			writeErr(w, r, http.StatusInternalServerError, flight.err)
+			return
+		}
+		writeJSON(w, http.StatusOK, flight.usage)
+		return
+	}
+	flight := &storageUsageFlight{done: make(chan struct{})}
+	a.storageCache.inflight = flight
+	a.storageCache.flightVer = ver
+	a.storageCache.localDir = localDir
+	a.storageCache.mu.Unlock()
+
+	usage, err := collectLocalMediaStorage(r.Context(), a.Catalog, localDir)
+	flight.usage = usage
+	flight.err = err
+	close(flight.done)
+
+	a.storageCache.mu.Lock()
+	if a.storageCache.inflight == flight {
+		a.storageCache.inflight = nil
+	}
+	if err == nil && a.Catalog.CatalogVersion() == ver {
+		a.storageCache.catalogVer = ver
+		a.storageCache.localDir = localDir
+		a.storageCache.usage = usage
+		a.storageCache.expiresAt = now.Add(driveStorageCacheTTL)
+	}
+	a.storageCache.mu.Unlock()
+
 	if err != nil {
 		writeErr(w, r, http.StatusInternalServerError, err)
 		return
@@ -51,5 +121,5 @@ func collectLocalMediaStorage(ctx context.Context, cat *catalog.Catalog, localDi
 			PreviewLocal: ref.PreviewLocal,
 		})
 	}
-	return storageusage.Compute(localDir, assetRefs, driveIDs, localDiskStats)
+	return storageusage.ComputeContext(ctx, localDir, assetRefs, driveIDs, localDiskStats)
 }

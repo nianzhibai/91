@@ -272,18 +272,16 @@ func (s *Server) availableVideo(ctx context.Context, id string) (*catalog.Video,
 	if v.DriveID == localUploadDriveID || v.DriveID == catalog.TelegramLocalDriveID {
 		return v, nil
 	}
-	if _, err := s.Catalog.GetDrive(ctx, v.DriveID); err == nil {
-		return v, nil
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
-	}
-	// Preserve the catalog-only development/test mode used by the existing API:
-	// when no drives have been configured at all, metadata remains readable.
-	drives, err := s.Catalog.ListDrives(ctx)
+	_, exists, hasAnyDrives, err := s.lookupDriveKind(ctx, v.DriveID)
 	if err != nil {
 		return nil, err
 	}
-	if len(drives) > 0 {
+	if exists {
+		return v, nil
+	}
+	// Preserve the catalog-only development/test mode used by the existing API:
+	// when no drives have been configured at all, metadata remains readable.
+	if hasAnyDrives {
 		return nil, sql.ErrNoRows
 	}
 	return v, nil
@@ -293,11 +291,7 @@ func (s *Server) videoByPublicID(ctx context.Context, id string) (*catalog.Video
 	if s.Catalog == nil {
 		return nil, sql.ErrNoRows
 	}
-	resolvedID, err := s.Catalog.ResolveVideoID(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	return s.Catalog.GetVideo(ctx, resolvedID)
+	return s.Catalog.GetVideoByPublicID(ctx, id)
 }
 
 func (s *Server) mapSharedVideoDetail(ctx context.Context, v *catalog.Video, shareID string) VideoDetailDTO {
