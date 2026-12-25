@@ -192,10 +192,10 @@ type tagStatsFlight struct {
 // recommendCache owns recommendation-specific read caches independently from the
 // public /api/tags HTTP response cache.
 type recommendCache struct {
-	tagStatsMu      sync.Mutex
-	tagStatsVersion uint64
-	tagStats        recommend.TagStats
-	tagStatsUntil   time.Time
+	tagStatsMu       sync.Mutex
+	tagStatsVersion  uint64
+	tagStats         recommend.TagStats
+	tagStatsUntil    time.Time
 	tagStatsInflight *tagStatsFlight
 	tagStatsFlightV  uint64
 

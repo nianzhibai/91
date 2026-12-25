@@ -29,13 +29,13 @@ import (
 )
 
 const (
-	maxArchiveFiles             = 1_000_000
-	maxArchiveDirectories       = 4096
-	maxManifestBytes      int64 = 64 << 20
-	maxExpandedBytes      int64 = 8 << 40
-	maxCompressionRatio         = uint64(10_000)
-	backupCopyBufSize           = 256 << 10
-	backupSmallCopyBufSize      = 32 << 10
+	maxArchiveFiles              = 1_000_000
+	maxArchiveDirectories        = 4096
+	maxManifestBytes       int64 = 64 << 20
+	maxExpandedBytes       int64 = 8 << 40
+	maxCompressionRatio          = uint64(10_000)
+	backupCopyBufSize            = 256 << 10
+	backupSmallCopyBufSize       = 32 << 10
 )
 
 var (

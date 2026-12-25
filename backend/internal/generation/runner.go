@@ -29,10 +29,10 @@ const (
 	defaultPollInterval = time.Minute
 	defaultPace         = 500 * time.Millisecond
 	// NoPace disables the inter-video pacing delay (for local disk sources).
-	NoPace           time.Duration = -1
-	defaultRetryDelay              = 6 * time.Hour
-	defaultBatchSize               = 32
-	countInterval                  = time.Second
+	NoPace            time.Duration = -1
+	defaultRetryDelay               = 6 * time.Hour
+	defaultBatchSize                = 32
+	countInterval                   = time.Second
 )
 
 // Kind names a generation step.

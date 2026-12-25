@@ -34,7 +34,7 @@ var (
 	telegramBotPath = regexp.MustCompile(`(?i)(/bot)\d+:[a-z0-9_-]+(/|$)`)
 	authHeader      = regexp.MustCompile(`(?im)(\b(?:authorization|proxy-authorization|cookie|set-cookie)\s*:\s*)[^\r\n]+`)
 	authValue       = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[a-z0-9._~+/=-]+`)
-	secretValue = regexp.MustCompile(
+	secretValue     = regexp.MustCompile(
 		`(?i)((?:[a-z0-9_.-]*(?:` + strings.Join(compoundSecretKeys, "|") + `)|(?:^|[^a-z0-9])(?:` + strings.Join(boundedSecretKeys, "|") + `))["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;&}]+)`,
 	)
 )
@@ -116,9 +116,9 @@ type secretNeedleBucket struct {
 }
 
 var (
-	secretFirstByteIdx  [128]uint8
-	secretNeedleGroups  []secretNeedleBucket
-	minSecretNeedleLen  int
+	secretFirstByteIdx [128]uint8
+	secretNeedleGroups []secretNeedleBucket
+	minSecretNeedleLen int
 )
 
 func init() {

@@ -86,8 +86,8 @@ func (a *App) newDriveGenerationRunner(drv drives.Drive, media preview.MediaGene
 		Limiter:         a.generationLimiter(),
 		Parallelism:     a.driveGenerationParallelism(context.Background(), driveID, drv.Kind()),
 		Pace:            pace,
-		Cooldown:               cooldown,
-		PreviewsEnabled:        a.previewEnabled,
+		Cooldown:        cooldown,
+		PreviewsEnabled: a.previewEnabled,
 		Admit: func() func() {
 			release, admitted := gate.tryBeginTaskGeneration(runtimeGeneration)
 			if !admitted {
