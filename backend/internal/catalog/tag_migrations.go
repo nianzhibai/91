@@ -17,7 +17,7 @@ import (
 
 const (
 	catalogSchemaDDLStateKey              = "catalog.schema_ddl_state"
-	catalogSchemaDDLVersion               = 7
+	catalogSchemaDDLVersion               = 8
 	durationBackfillFinishRoundMarker     = "videos.duration_backfill.finish_round.v1"
 	thumbnailStatusReconciledMarker       = "videos.thumbnail_status.url_present_to_ready_migrated"
 	failedThumbReadyPreviewRequeuedMarker = "videos.failed_thumbnail.ready_preview_requeued_v2"
@@ -772,7 +772,6 @@ func (c *Catalog) ensurePerformanceIndexes(ctx context.Context) error {
 		}
 	}
 	for _, stmt := range []string{
-		`CREATE INDEX IF NOT EXISTS idx_videos_visible_id ON videos(id) WHERE COALESCE(hidden, 0) = 0`,
 		`CREATE INDEX IF NOT EXISTS idx_videos_non_public ON videos(id) WHERE is_canonical != 1 OR COALESCE(hidden, 0) != 0`,
 		`CREATE INDEX IF NOT EXISTS idx_videos_signed_duration ON videos(duration_seconds, created_at, id) WHERE COALESCE(hidden, 0) = 0 AND COALESCE(file_id, '') != '' AND COALESCE(previous_sampled_sha256, '') = '' AND content_signature IS NOT NULL`,
 		`CREATE INDEX IF NOT EXISTS idx_videos_stale_media ON videos(COALESCE(media_retries, 0) > 0 DESC, created_at ASC, id ASC) WHERE media_status = 'stale' AND COALESCE(hidden, 0) = 0 AND is_canonical = 1`,
@@ -1232,10 +1231,13 @@ END`,
 	if err := c.ensureCanonicalMarkersOnly(ctx); err != nil {
 		return err
 	}
-	// This legacy index makes SQLite prefer a full visible-row scan followed by
-	// a temporary sort over the canonical expression indexes below.
+	// These legacy/redundant indexes make SQLite prefer table heap lookups and/or
+	// temporary sorts over the canonical covering indexes below
+	// (idx_videos_canonical_id_ready already covers leading (id, ..., drive_id)).
 	if _, err := c.db.ExecContext(ctx, `
+DROP INDEX IF EXISTS idx_videos_visible_id;
 DROP INDEX IF EXISTS idx_videos_visible_pub;
+DROP INDEX IF EXISTS idx_videos_canonical_id;
 DROP INDEX IF EXISTS idx_videos_canonical_hot_ready;
 DROP INDEX IF EXISTS idx_videos_canonical_recent_ready;
 `); err != nil {
@@ -1243,10 +1245,6 @@ DROP INDEX IF EXISTS idx_videos_canonical_recent_ready;
 	}
 
 	for _, idx := range []struct{ name, stmt string }{
-		{
-			"idx_videos_canonical_id",
-			`CREATE INDEX idx_videos_canonical_id ON videos(id, drive_id) WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0`,
-		},
 		{
 			"idx_videos_canonical_cover",
 			`CREATE INDEX idx_videos_canonical_cover ON videos(drive_id, id) WHERE is_canonical = 1 AND COALESCE(hidden, 0) = 0`,

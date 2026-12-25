@@ -15,6 +15,7 @@ const (
 	homeRecommendationLookupChunk = 32
 	homeLatestSnapshotSize        = 96
 	homeLatestSnapshotTTL         = 30 * time.Second
+	readinessSnapshotCacheTTL     = 30 * time.Second
 )
 
 // homeRecommendationSession owns independent random and latest snapshots for
@@ -46,7 +47,7 @@ func (s *Server) nextHomeRecommendationBatch(
 		session.roundCursor,
 		count,
 		func() ([]string, error) {
-			readyIDs, pendingIDs, err := s.Catalog.ListVisibleVideoIDsByThumbnailReadiness(ctx)
+			readyIDs, pendingIDs, err := s.cachedVisibleVideoIDsByThumbnailReadiness(ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -84,6 +85,88 @@ func (s *Server) nextHomeLatestBatch(
 			return freshVideoIDs, nil
 		},
 	)
+}
+
+// cachedVisibleVideoIDsByThumbnailReadiness reuses the deterministic full-library
+// readiness split across recommend feed refreshes while CatalogVersion() is
+// unchanged (bounded by readinessSnapshotCacheTTL), avoiding full-catalog SQL
+// scans on every home-page open. Every caller (including the leader) waits on
+// its own context; the shared load cancels only if the last active waiter
+// departs. Callers receive freshly cloned slices outside the cache mutex so
+// in-place Fisher-Yates shuffles never alias cached memory.
+func (s *Server) cachedVisibleVideoIDsByThumbnailReadiness(ctx context.Context) ([]string, []string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	ver := s.Catalog.CatalogVersion()
+	now := s.homeRecommendationsNow()
+
+	s.readinessCacheMu.Lock()
+	if s.readinessCacheValid && s.readinessCacheVersion == ver && now.Before(s.readinessCacheUntil) {
+		readySrc := s.readinessCacheReady
+		pendingSrc := s.readinessCachePending
+		s.readinessCacheMu.Unlock()
+		return append([]string(nil), readySrc...), append([]string(nil), pendingSrc...), nil
+	}
+	flight := s.readinessCacheInflight
+	if flight == nil || s.readinessCacheFlightV != ver {
+		loadCtx, cancel := context.WithCancel(context.Background())
+		flight = &readinessSnapshotFlight{
+			done:   make(chan struct{}),
+			cancel: cancel,
+		}
+		s.readinessCacheInflight = flight
+		s.readinessCacheFlightV = ver
+		go s.runReadinessSnapshotFlight(loadCtx, flight, ver)
+	}
+	flight.waiters++
+	s.readinessCacheMu.Unlock()
+
+	select {
+	case <-flight.done:
+		s.readinessCacheMu.Lock()
+		flight.waiters--
+		s.readinessCacheMu.Unlock()
+		if flight.err != nil {
+			return nil, nil, flight.err
+		}
+		return append([]string(nil), flight.ready...), append([]string(nil), flight.pending...), nil
+	case <-ctx.Done():
+		s.readinessCacheMu.Lock()
+		flight.waiters--
+		shouldCancel := flight.waiters == 0
+		if shouldCancel && s.readinessCacheInflight == flight {
+			s.readinessCacheInflight = nil
+		}
+		s.readinessCacheMu.Unlock()
+		if shouldCancel {
+			flight.cancel()
+		}
+		return nil, nil, ctx.Err()
+	}
+}
+
+func (s *Server) runReadinessSnapshotFlight(loadCtx context.Context, flight *readinessSnapshotFlight, ver uint64) {
+	defer flight.cancel()
+	readyIDs, pendingIDs, err := s.Catalog.ListVisibleVideoIDsByThumbnailReadiness(loadCtx)
+
+	s.readinessCacheMu.Lock()
+	if s.readinessCacheInflight == flight {
+		s.readinessCacheInflight = nil
+	}
+	if err == nil && s.Catalog.CatalogVersion() == ver {
+		s.readinessCacheValid = true
+		s.readinessCacheVersion = ver
+		s.readinessCacheUntil = s.homeRecommendationsNow().Add(readinessSnapshotCacheTTL)
+		s.readinessCacheReady = readyIDs
+		s.readinessCachePending = pendingIDs
+	}
+	s.readinessCacheMu.Unlock()
+
+	flight.ready = readyIDs
+	flight.pending = pendingIDs
+	flight.err = err
+	close(flight.done)
 }
 
 // cachedHomeLatestVideoIDs shares the public latest window across login

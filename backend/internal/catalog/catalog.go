@@ -313,6 +313,12 @@ func (c *Catalog) UpsertVideo(ctx context.Context, v *Video) error {
 	existed := c.videoExists(ctx, v.ID)
 	storedTags, err := upsertVideoRow(ctx, c.db, v)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			// Autocommit SQLite statements can commit right before the driver's
+			// context watcher reports cancellation; bump conservatively so
+			// CatalogVersion-keyed caches never retain pre-write state.
+			c.catalogVersion.Add(1)
+		}
 		return err
 	}
 	c.catalogVersion.Add(1)
@@ -765,6 +771,9 @@ func (c *Catalog) updateVideoRow(ctx context.Context, id string, source *Video, 
 	where, match := videoRowWhere(id, source)
 	res, err := c.db.ExecContext(ctx, "UPDATE videos SET "+setSQL+" WHERE "+where, append(args, match...)...)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			c.catalogVersion.Add(1)
+		}
 		return err
 	}
 	if count, err := res.RowsAffected(); err == nil && count == 0 {
@@ -2902,17 +2911,24 @@ func (c *Catalog) ListVideos(ctx context.Context, p ListParams) ([]*Video, int, 
 	if p.Page <= 0 {
 		p.Page = 1
 	}
-	driveClause, driveArgs, err := c.activeDriveFilter(ctx, c.db)
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
+
+	driveClause, driveArgs, err := c.activeDriveFilter(ctx, tx)
 	if err != nil {
 		return nil, 0, err
 	}
 	query := buildVideoListQuery(p, driveClause, driveArgs)
 	offset := (p.Page - 1) * p.PageSize
 	if query.searchKeyword != "" {
-		ids, err := c.searchOrderedVideoIDs(ctx, query)
+		ids, err := c.searchOrderedVideoIDs(ctx, tx, query)
 		if err != nil {
 			return nil, 0, err
 		}
+		_ = tx.Rollback()
 		page := ids[min(offset, len(ids)):min(offset+p.PageSize, len(ids))]
 		out, err := c.VisibleVideosByIDs(ctx, page)
 		if err != nil {
@@ -2923,13 +2939,13 @@ func (c *Catalog) ListVideos(ctx context.Context, p ListParams) ([]*Video, int, 
 
 	var total int
 	if !p.SkipTotal {
-		if err := c.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM videos"+query.whereSQL, query.args...).Scan(&total); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM videos"+query.whereSQL, query.args...).Scan(&total); err != nil {
 			return nil, 0, err
 		}
 	}
 
 	queryArgs := append(append([]any(nil), query.args...), p.PageSize, offset)
-	rows, err := c.db.QueryContext(ctx,
+	rows, err := tx.QueryContext(ctx,
 		"SELECT "+allVideoCols+" FROM videos"+query.whereSQL+query.orderBy+" LIMIT ? OFFSET ?",
 		queryArgs...)
 	if err != nil {
@@ -2956,13 +2972,19 @@ func (c *Catalog) ListVideos(ctx context.Context, p ListParams) ([]*Video, int, 
 // page through this immutable ID slice instead of applying OFFSET repeatedly
 // to a live, mutable ordering.
 func (c *Catalog) ListVideoIDs(ctx context.Context, p ListParams, limit int) ([]string, error) {
-	driveClause, driveArgs, err := c.activeDriveFilter(ctx, c.db)
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	driveClause, driveArgs, err := c.activeDriveFilter(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
 	query := buildVideoListQuery(p, driveClause, driveArgs)
 	if query.searchKeyword != "" {
-		ids, err := c.searchOrderedVideoIDs(ctx, query)
+		ids, err := c.searchOrderedVideoIDs(ctx, tx, query)
 		if err != nil {
 			return nil, err
 		}
@@ -2976,7 +2998,7 @@ func (c *Catalog) ListVideoIDs(ctx context.Context, p ListParams, limit int) ([]
 		querySQL += " LIMIT ?"
 		query.args = append(query.args, limit)
 	}
-	rows, err := c.db.QueryContext(ctx, querySQL, query.args...)
+	rows, err := tx.QueryContext(ctx, querySQL, query.args...)
 	if err != nil {
 		return nil, err
 	}
@@ -2999,7 +3021,12 @@ func (c *Catalog) ListVideoIDs(ctx context.Context, p ListParams, limit int) ([]
 // CountVisibleVideos 返回当前对前台可见的视频总数（未隐藏、且通过去重规则）。
 // 用于短视频模式判断"已经轮过一遍"。
 func (c *Catalog) CountVisibleVideos(ctx context.Context) (int, error) {
-	return c.countVisibleVideosQueryer(ctx, c.db)
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	return c.countVisibleVideosQueryer(ctx, tx)
 }
 
 func (c *Catalog) countVisibleVideosQueryer(ctx context.Context, q sqlQueryer) (int, error) {
@@ -3040,16 +3067,22 @@ func (c *Catalog) countVisibleVideosQueryer(ctx context.Context, q sqlQueryer) (
 // eligible for the public feed. The shorts API shuffles this snapshot once per
 // feed session so clients only need to send a small token and cursor afterward.
 func (c *Catalog) ListVisibleVideoIDs(ctx context.Context) ([]string, error) {
-	driveClause, driveArgs, err := c.activeDriveFilter(ctx, c.db)
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	driveClause, driveArgs, err := c.activeDriveFilter(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
 	q := `SELECT videos.id FROM videos WHERE COALESCE(videos.hidden, 0) = 0 AND ` + uniqueVideoWhereSQL
 	if driveClause != "" {
-		q += ` AND ` + driveClause
+		q += ` AND +` + driveClause
 	}
 	q += ` ORDER BY videos.id ASC`
-	rows, err := c.db.QueryContext(ctx, q, driveArgs...)
+	rows, err := tx.QueryContext(ctx, q, driveArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -3073,7 +3106,13 @@ func (c *Catalog) ListVisibleVideoIDs(ctx context.Context) ([]string, error) {
 // public video, split so callers can randomize ready and pending thumbnails
 // independently while still preferring ready thumbnails within a full round.
 func (c *Catalog) ListVisibleVideoIDsByThumbnailReadiness(ctx context.Context) (readyIDs, pendingIDs []string, err error) {
-	driveClause, driveArgs, err := c.activeDriveFilter(ctx, c.db)
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+
+	driveClause, driveArgs, err := c.activeDriveFilter(ctx, tx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -3083,10 +3122,10 @@ func (c *Catalog) ListVisibleVideoIDsByThumbnailReadiness(ctx context.Context) (
 		  WHERE COALESCE(videos.hidden, 0) = 0
 		    AND ` + uniqueVideoWhereSQL
 	if driveClause != "" {
-		q += ` AND ` + driveClause
+		q += ` AND +` + driveClause
 	}
 	q += ` ORDER BY videos.id ASC`
-	rows, err := c.db.QueryContext(ctx, q, driveArgs...)
+	rows, err := tx.QueryContext(ctx, q, driveArgs...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -3117,7 +3156,13 @@ func (c *Catalog) ListVisibleVideoIDsLatest(ctx context.Context, limit int) ([]s
 	if limit <= 0 {
 		return nil, nil
 	}
-	driveClause, driveArgs, err := c.activeDriveFilter(ctx, c.db)
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	driveClause, driveArgs, err := c.activeDriveFilter(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
@@ -3133,7 +3178,7 @@ func (c *Catalog) ListVisibleVideoIDsLatest(ctx context.Context, limit int) ([]s
 		           videos.id ASC
 		  LIMIT ?`
 	args := append(driveArgs, limit)
-	rows, err := c.db.QueryContext(ctx, q, args...)
+	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -3279,7 +3324,13 @@ func (c *Catalog) randomVideosExcluding(ctx context.Context, excludeIDs []string
 	for _, id := range cleaned {
 		excludeSet[id] = struct{}{}
 	}
-	driveClause, driveArgs, err := c.activeDriveFilter(ctx, c.db)
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	driveClause, driveArgs, err := c.activeDriveFilter(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
@@ -3304,7 +3355,7 @@ func (c *Catalog) randomVideosExcluding(ctx context.Context, excludeIDs []string
 	}
 
 	var minRowID, maxRowID sql.NullInt64
-	if err := c.db.QueryRowContext(ctx, `SELECT MIN(rowid), MAX(rowid) FROM videos`).Scan(&minRowID, &maxRowID); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT MIN(rowid), MAX(rowid) FROM videos`).Scan(&minRowID, &maxRowID); err != nil {
 		return nil, err
 	}
 	if !minRowID.Valid || !maxRowID.Valid || maxRowID.Int64 < minRowID.Int64 {
@@ -3326,7 +3377,7 @@ func (c *Catalog) randomVideosExcluding(ctx context.Context, excludeIDs []string
 			args := make([]any, 0, len(driveArgs)+2)
 			args = append(args, driveArgs...)
 			args = append(args, pivot, take)
-			rows, err := c.db.QueryContext(ctx,
+			rows, err := tx.QueryContext(ctx,
 				`SELECT `+allVideoCols+` FROM videos WHERE `+rowidWhere+` AND `+cond+` ORDER BY videos.rowid ASC LIMIT ?`,
 				args...,
 			)
@@ -3394,7 +3445,7 @@ func (c *Catalog) randomVideosExcluding(ctx context.Context, excludeIDs []string
 	}
 	args = append(args, limit)
 
-	rows, err := c.db.QueryContext(ctx,
+	rows, err := tx.QueryContext(ctx,
 		`SELECT `+allVideoCols+` FROM videos `+whereSQL+`
 		 ORDER BY RANDOM() LIMIT ?`,
 		args...,
@@ -4599,6 +4650,27 @@ func hasOnlyActiveDrives(ctx context.Context, q sqlQueryer, activeIDs []string) 
 	if len(activeIDs) == 0 {
 		return true, nil
 	}
+	// Combine all gap probes into a single short-circuiting SQLite roundtrip for
+	// normal drive counts (keeping expression depth well below SQLite's limit).
+	if len(activeIDs) <= 64 {
+		var sb strings.Builder
+		sb.Grow(64 + len(activeIDs)*72)
+		args := make([]any, 0, len(activeIDs)*2)
+		sb.WriteString(`SELECT EXISTS(SELECT 1 FROM videos WHERE drive_id < ? LIMIT 1)`)
+		args = append(args, activeIDs[0])
+		for i := 0; i+1 < len(activeIDs); i++ {
+			sb.WriteString(` OR EXISTS(SELECT 1 FROM videos WHERE drive_id > ? AND drive_id < ? LIMIT 1)`)
+			args = append(args, activeIDs[i], activeIDs[i+1])
+		}
+		sb.WriteString(` OR EXISTS(SELECT 1 FROM videos WHERE drive_id > ? LIMIT 1)`)
+		args = append(args, activeIDs[len(activeIDs)-1])
+
+		var hasOrphan int
+		if err := q.QueryRowContext(ctx, sb.String(), args...).Scan(&hasOrphan); err != nil {
+			return false, err
+		}
+		return hasOrphan == 0, nil
+	}
 	var found int
 	// Check gap before first active drive_id.
 	err := q.QueryRowContext(ctx, `SELECT 1 FROM videos WHERE drive_id < ? LIMIT 1`, activeIDs[0]).Scan(&found)
@@ -4629,14 +4701,25 @@ func hasOnlyActiveDrives(ctx context.Context, q sqlQueryer, activeIDs []string) 
 	return true, nil
 }
 
-// activeDriveFilter resolves the small drives table once per query so hot
-// public queries use `videos.drive_id IN (...)` directly inside covering
-// indexes (or omit the filter entirely when drives is empty), eliminating
-// per-row correlated drives probes and random table heap fetches.
+// activeDriveFilter resolves the small drives table once per query. When every
+// row in videos belongs to an active drive (or drives is empty), it omits the
+// filter completely so SQLite chooses canonical covering indexes without an IN
+// list; otherwise it returns `videos.drive_id IN (...)` avoiding per-row
+// correlated EXISTS (SELECT 1 FROM drives) probes.
 func (c *Catalog) activeDriveFilter(ctx context.Context, q sqlQueryer) (string, []any, error) {
 	activeIDs, err := c.activeDriveIDList(ctx, q)
 	if err != nil {
 		return "", nil, err
+	}
+	if len(activeIDs) == 0 {
+		return "", nil, nil
+	}
+	onlyActive, err := hasOnlyActiveDrives(ctx, q, activeIDs)
+	if err != nil {
+		return "", nil, err
+	}
+	if onlyActive {
+		return "", nil, nil
 	}
 	clause, args := buildActiveDriveClause(activeIDs)
 	return clause, args, nil

@@ -260,10 +260,16 @@ func TestDriveVisibilityStatsAndFileIDs(t *testing.T) {
 	}
 	execSQL(t, cat, `UPDATE videos SET is_canonical = 0 WHERE id = 'dup'`)
 
-	// Orphan drive videos are hidden when drives exist.
+	// Orphan drive videos are hidden when drives exist across list and readiness queries.
 	items, total, err := cat.ListVideos(ctx, ListParams{Page: 1, PageSize: 10, Sort: "latest"})
 	if err != nil || total != 1 || len(items) != 1 || items[0].ID != "canonical" {
 		t.Fatalf("visible items = %v total=%d err=%v, want canonical only", items, total, err)
+	}
+	if ready, pending, err := cat.ListVisibleVideoIDsByThumbnailReadiness(ctx); err != nil || len(ready) != 0 || !slices.Equal(pending, []string{"canonical"}) {
+		t.Fatalf("readiness with orphan = ready=%v pending=%v err=%v, want pending=[canonical]", ready, pending, err)
+	}
+	if visIDs, err := cat.ListVisibleVideoIDs(ctx); err != nil || !slices.Equal(visIDs, []string{"canonical"}) {
+		t.Fatalf("visible IDs with orphan = %v err=%v, want [canonical]", visIDs, err)
 	}
 
 	// Teaser/thumbnail stats scope to canonical rows; fingerprint stats include non-canonical.

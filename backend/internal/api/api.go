@@ -93,6 +93,15 @@ type Server struct {
 	homeLatestSnapshot         []string
 	homeLatestSnapshotUntil    time.Time
 
+	readinessCacheMu       sync.Mutex
+	readinessCacheValid    bool
+	readinessCacheVersion  uint64
+	readinessCacheUntil    time.Time
+	readinessCacheReady    []string
+	readinessCachePending  []string
+	readinessCacheInflight *readinessSnapshotFlight
+	readinessCacheFlightV  uint64
+
 	// shareNow is injectable so one-time share expiry behavior can be tested
 	// without sleeping. Production leaves it nil and uses time.Now.
 	shareNow func() time.Time
@@ -157,6 +166,15 @@ type tagListFlight struct {
 	done chan struct{}
 	out  []TagDTO
 	err  error
+}
+
+type readinessSnapshotFlight struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	ready   []string
+	pending []string
+	err     error
 }
 
 const driveMetaCacheTTL = 5 * time.Second

@@ -90,8 +90,8 @@ type searchDirNode struct {
 // order. Classification and directory grouping run in Go over the SQL-filtered
 // candidates so neither natural ordering nor match analysis has to be encoded
 // in SQL.
-func (c *Catalog) searchOrderedVideoIDs(ctx context.Context, query videoListQuery) ([]string, error) {
-	rows, err := c.db.QueryContext(ctx, `
+func (c *Catalog) searchOrderedVideoIDs(ctx context.Context, q sqlQueryer, query videoListQuery) ([]string, error) {
+	rows, err := q.QueryContext(ctx, `
 SELECT videos.id, videos.title, COALESCE(videos.author, ''), COALESCE(videos.file_name, ''), videos.drive_id, COALESCE(videos.parent_id, ''),
        videos.dir_path, COALESCE(videos.likes, 0), COALESCE(videos.last_liked_at, 0), videos.published_at, videos.created_at
   FROM videos`+query.whereSQL, query.args...)

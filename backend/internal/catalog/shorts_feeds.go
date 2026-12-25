@@ -181,7 +181,13 @@ func (c *Catalog) CreateShortsRecommendSnapshot(ctx context.Context) (*ShortsFee
 }
 
 func (c *Catalog) createAllVisibleRowIDSnapshot(ctx context.Context, mode string) (*ShortsFeedSnapshot, error) {
-	driveClause, driveArgs, err := c.activeDriveFilter(ctx, c.db)
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	driveClause, driveArgs, err := c.activeDriveFilter(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
@@ -189,7 +195,7 @@ func (c *Catalog) createAllVisibleRowIDSnapshot(ctx context.Context, mode string
 	if driveClause != "" {
 		q += ` AND ` + driveClause
 	}
-	rows, err := c.db.QueryContext(ctx, q, driveArgs...)
+	rows, err := tx.QueryContext(ctx, q, driveArgs...)
 	if err != nil {
 		return nil, err
 	}

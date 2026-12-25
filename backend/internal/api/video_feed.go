@@ -186,7 +186,7 @@ func (s *Server) newVideoFeedSnapshot(r *http.Request) (videoFeedSnapshotSeed, e
 		}
 		return videoFeedSnapshotSeed{videoIDs: videoIDs, sharedKey: &sharedKey, catalogVersion: catVersion}, nil
 	case "recommend":
-		readyIDs, pendingIDs, err := s.Catalog.ListVisibleVideoIDsByThumbnailReadiness(r.Context())
+		readyIDs, pendingIDs, err := s.cachedVisibleVideoIDsByThumbnailReadiness(r.Context())
 		if err != nil {
 			return videoFeedSnapshotSeed{}, err
 		}

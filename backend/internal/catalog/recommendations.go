@@ -342,21 +342,10 @@ func (c *Catalog) hasNonSelfDedup(ctx context.Context) (bool, error) {
 // to an active drive, otherwise a covering-index-friendly +videos.drive_id IN (...)
 // filter avoiding per-row correlated EXISTS (SELECT 1 FROM drives) probes.
 func (c *Catalog) recommendationDriveClause(ctx context.Context) (string, []any, error) {
-	driveIDs, err := c.activeDriveIDList(ctx, c.db)
-	if err != nil {
+	clause, args, err := c.activeDriveFilter(ctx, c.db)
+	if err != nil || clause == "" {
 		return "", nil, err
 	}
-	if len(driveIDs) == 0 {
-		return "", nil, nil
-	}
-	onlyActive, err := hasOnlyActiveDrives(ctx, c.db, driveIDs)
-	if err != nil {
-		return "", nil, err
-	}
-	if onlyActive {
-		return "", nil, nil
-	}
-	clause, args := buildActiveDriveClause(driveIDs)
 	return "+" + clause, args, nil
 }
 

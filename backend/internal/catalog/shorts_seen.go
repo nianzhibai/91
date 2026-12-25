@@ -225,8 +225,8 @@ SELECT (SELECT COUNT(*) FROM user_video_reactions AS r
 	}
 
 	driveClause, driveArgs := buildActiveDriveClause(activeIDs)
-	// Prefix drive_id with '+' so CROSS JOIN probes covering idx_videos_canonical_id(id, drive_id)
-	// directly for each user reaction/seen row rather than scanning all drive videos.
+	// Prefix drive_id with '+' so CROSS JOIN probes videos by id directly
+	// for each user reaction/seen row rather than scanning all drive videos.
 	visJoinWhere := `COALESCE(videos.hidden, 0) = 0 AND ` + uniqueVideoWhereSQL
 	if driveClause != "" {
 		visJoinWhere += ` AND +` + driveClause
@@ -249,7 +249,7 @@ SELECT COUNT(*)
 	}
 
 	// Count seen videos that are visible and not disliked by driving from
-	// user_video_seen(user_id, video_id) into covering idx_videos_canonical_id(id, drive_id).
+	// user_video_seen(user_id, video_id) into videos by id.
 	seenArgs := make([]any, 0, 2+len(driveArgs))
 	seenArgs = append(seenArgs, userID)
 	seenArgs = append(seenArgs, driveArgs...)
@@ -497,8 +497,13 @@ func (c *Catalog) CreateShortsUnseenSnapshot(
 		return ShortsUnseenSnapshotResult{Snapshot: snap}, nil
 	}
 
-	// Fast read-only path: concurrent WAL read without taking the IMMEDIATE write lock.
-	unseenRowIDs, err := c.queryUnseenShortsRowIDs(ctx, c.db, userID, excludeVideoID)
+	// Fast read-only path: single deferred WAL snapshot without taking the IMMEDIATE write lock.
+	readTx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return ShortsUnseenSnapshotResult{}, err
+	}
+	unseenRowIDs, err := c.queryUnseenShortsRowIDs(ctx, readTx, userID, excludeVideoID)
+	_ = readTx.Rollback()
 	if err != nil {
 		return ShortsUnseenSnapshotResult{}, err
 	}
