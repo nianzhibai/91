@@ -3,7 +3,7 @@ package recommend
 import (
 	"math"
 	"math/rand/v2"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 )
@@ -91,15 +91,22 @@ func (p UserProfile) HasPositiveSignals() bool {
 // tag slots on the interests that actually drive scoring instead of broad
 // tags that accumulate weight simply by appearing on most watched videos.
 func (p UserProfile) TopTags(limit int, stats TagStats) []string {
-	if len(p.TagWeights) == 0 {
+	if limit <= 0 || len(p.TagWeights) == 0 {
 		return nil
 	}
 	stats = NormalizeTagStats(stats)
-	weighted := make(map[string]float64, len(p.TagWeights))
+	pairs := make([]weightedKey, 0, len(p.TagWeights))
 	for tag, weight := range p.TagWeights {
-		weighted[tag] = weight * TagIDF(tag, stats)
+		if weight <= 0 || strings.TrimSpace(tag) == "" {
+			continue
+		}
+		w := weight * TagIDF(tag, stats)
+		if w <= 0 {
+			continue
+		}
+		pairs = append(pairs, weightedKey{key: tag, weight: w})
 	}
-	return topWeightedKeys(weighted, limit)
+	return selectTopWeightedKeys(pairs, limit)
 }
 
 // TopAuthors returns up to limit highest-weight normalized authors in descending order.
@@ -145,8 +152,15 @@ func (p *UserProfile) addPositiveCandidate(cand Candidate, weight float64) {
 	if p.DirWeights == nil {
 		p.DirWeights = make(map[string]float64)
 	}
-	for tag := range normalizedUniqueTags(cand.Tags) {
-		p.TagWeights[tag] += weight
+	if len(cand.Tags) <= 8 {
+		var buf [8]string
+		for _, tag := range appendUniqueNormalizedTags(buf[:0], cand.Tags) {
+			p.TagWeights[tag] += weight
+		}
+	} else {
+		for tag := range normalizedUniqueTags(cand.Tags) {
+			p.TagWeights[tag] += weight
+		}
 	}
 	if authorKey := normalizeKey(cand.Author); authorKey != "" {
 		p.AuthorWeights[authorKey] += weight
@@ -336,11 +350,13 @@ func PickShortsBatch(req ShortsBatchRequest, rng *rand.Rand) []ScoredCandidate {
 		return pickColdStartExplore(req.Explore, hardExclude, req.SoftCooldown, req.Limit)
 	}
 
+	scorer := newShortsScorer(req.Profile, req.After, stats)
+
 	// Primary pass respects soft cooldown (e.g. post-cycle-reset boundary tail);
 	// if the catalog is small and cooldown drains everything, a fallback pass
 	// relaxes SoftCooldown while still respecting hardExclude (session served +
 	// disliked + after).
-	picked, pinnedSeriesPrefix := assembleShortsBatch(req, stats, hardExclude, req.SoftCooldown, rng)
+	picked, pinnedSeriesPrefix := assembleShortsBatch(req, &scorer, hardExclude, req.SoftCooldown, rng)
 	if len(picked) < req.Limit && len(req.SoftCooldown) > 0 {
 		used := make(map[string]struct{}, len(hardExclude)+len(picked))
 		for id := range hardExclude {
@@ -351,7 +367,7 @@ func PickShortsBatch(req ShortsBatchRequest, rng *rand.Rand) []ScoredCandidate {
 		}
 		fallbackReq := req
 		fallbackReq.Limit = req.Limit - len(picked)
-		extra, extraPinned := assembleShortsBatch(fallbackReq, stats, used, nil, rng)
+		extra, extraPinned := assembleShortsBatch(fallbackReq, &scorer, used, nil, rng)
 		if len(picked) == 0 {
 			pinnedSeriesPrefix = extraPinned
 		}
@@ -406,9 +422,58 @@ func pickColdStartExplore(
 	return out
 }
 
+type shortsScorer struct {
+	tagIDF        map[string]float64
+	authorWeights map[string]float64
+	dirWeights    map[dirKey]float64
+	rawDirWeights map[string]float64
+	useDirKeyMap  bool
+	hasAfter      bool
+	afterCtx      anchorContext
+}
+
+func newShortsScorer(profile UserProfile, after *Candidate, stats TagStats) shortsScorer {
+	s := shortsScorer{
+		authorWeights: profile.AuthorWeights,
+		rawDirWeights: profile.DirWeights,
+	}
+	if len(profile.TagWeights) > 0 {
+		s.tagIDF = make(map[string]float64, len(profile.TagWeights))
+		for tag, w := range profile.TagWeights {
+			if w > 0 {
+				s.tagIDF[tag] = w * TagIDF(tag, stats)
+			}
+		}
+	}
+	if len(profile.DirWeights) > 0 {
+		dkMap := make(map[dirKey]float64, len(profile.DirWeights))
+		allSimple := true
+		for k, w := range profile.DirWeights {
+			if w <= 0 {
+				continue
+			}
+			driveID, parentID, ok := strings.Cut(k, "\x00")
+			if !ok || driveID == "" || parentID == "" || strings.IndexByte(parentID, 0) >= 0 {
+				allSimple = false
+				break
+			}
+			dkMap[dirKey{driveID: driveID, parentID: parentID}] = w
+		}
+		if allSimple {
+			s.dirWeights = dkMap
+			s.useDirKeyMap = true
+		}
+	}
+	if after != nil {
+		s.hasAfter = true
+		s.afterCtx = newAnchorContext(*after, stats)
+	}
+	return s
+}
+
 func assembleShortsBatch(
 	req ShortsBatchRequest,
-	stats TagStats,
+	scorer *shortsScorer,
 	hardExclude map[string]struct{},
 	recent map[string]struct{},
 	rng *rand.Rand,
@@ -435,7 +500,7 @@ func assembleShortsBatch(
 	maxSameDir := max(1, (req.Limit*2)/5)
 	maxPerAuthor := max(2, req.Limit/2)
 	authorCounts := make(map[string]int, req.Limit)
-	dirCounts := make(map[string]int, req.Limit)
+	dirCounts := make(map[dirKey]int, req.Limit)
 	picked := make([]ScoredCandidate, 0, req.Limit)
 	pinnedSeriesPrefix := 0
 
@@ -480,7 +545,7 @@ func assembleShortsBatch(
 			if isBlocked(cand.ID) {
 				continue
 			}
-			scored := scoreShortsCandidate(req.Profile, req.After, cand, stats, req.Now, rng)
+			scored := scorer.score(cand, req.Now, rng)
 			used[cand.ID] = struct{}{}
 			recordDiversity(cand, authorCounts, dirCounts)
 			picked = append(picked, scored)
@@ -501,7 +566,7 @@ func assembleShortsBatch(
 			continue
 		}
 		candSeen[cand.ID] = struct{}{}
-		scoredCandidates = append(scoredCandidates, scoreShortsCandidate(req.Profile, req.After, cand, stats, req.Now, rng))
+		scoredCandidates = append(scoredCandidates, scorer.score(cand, req.Now, rng))
 	}
 	sortScoredDesc(scoredCandidates)
 
@@ -516,7 +581,7 @@ func assembleShortsBatch(
 			continue
 		}
 		exploreSeen[cand.ID] = struct{}{}
-		scored := scoreShortsCandidate(req.Profile, req.After, cand, stats, req.Now, rng)
+		scored := scorer.score(cand, req.Now, rng)
 		scored.IsExplore = true
 		exploreScored = append(exploreScored, scored)
 	}
@@ -544,32 +609,50 @@ func assembleShortsBatch(
 	return picked, pinnedSeriesPrefix
 }
 
-func scoreShortsCandidate(
-	profile UserProfile,
-	after *Candidate,
+func (s *shortsScorer) score(
 	cand Candidate,
-	stats TagStats,
 	now time.Time,
 	rng *rand.Rand,
 ) ScoredCandidate {
 	var tagSum float64
-	for tag := range normalizedUniqueTags(cand.Tags) {
-		if w := profile.TagWeights[tag]; w > 0 {
-			tagSum += w * TagIDF(tag, stats)
+	if len(s.tagIDF) > 0 && len(cand.Tags) > 0 {
+		if len(cand.Tags) <= 8 {
+			var buf [8]string
+			for _, tag := range appendUniqueNormalizedTags(buf[:0], cand.Tags) {
+				if v := s.tagIDF[tag]; v > 0 {
+					tagSum += v
+				}
+			}
+		} else {
+			for tag := range normalizedUniqueTags(cand.Tags) {
+				if v := s.tagIDF[tag]; v > 0 {
+					tagSum += v
+				}
+			}
 		}
 	}
 	tagAff := 1.0 - math.Exp(-tagSum/6.0)
 
 	authorAff := 0.0
-	if authorKey := normalizeKey(cand.Author); authorKey != "" {
-		if w := profile.AuthorWeights[authorKey]; w > 0 {
-			authorAff = 1.0 - math.Exp(-w/5.0)
+	if len(s.authorWeights) > 0 {
+		if authorKey := normalizeKey(cand.Author); authorKey != "" {
+			if w := s.authorWeights[authorKey]; w > 0 {
+				authorAff = 1.0 - math.Exp(-w/5.0)
+			}
 		}
 	}
 
 	dirAff := 0.0
-	if dirKey := directoryKey(cand); dirKey != "" {
-		if w := profile.DirWeights[dirKey]; w > 0 {
+	if len(s.rawDirWeights) > 0 {
+		var w float64
+		if s.useDirKeyMap {
+			if dk := makeDirKey(cand); dk.valid() {
+				w = s.dirWeights[dk]
+			}
+		} else if dk := directoryKey(cand); dk != "" {
+			w = s.rawDirWeights[dk]
+		}
+		if w > 0 {
 			dirAff = 1.0 - math.Exp(-w/4.0)
 		}
 	}
@@ -578,8 +661,8 @@ func scoreShortsCandidate(
 	freshness := FreshnessScore(cand.PublishedAt, now)
 
 	afterBonus := 0.0
-	if after != nil {
-		afterRel, _, _, _, _ := ContentRelevance(*after, cand, stats)
+	if s.hasAfter {
+		afterRel, _, _, _, _ := s.afterCtx.contentRelevance(cand)
 		afterBonus = shortsWeightAfterRel * afterRel
 	}
 
@@ -619,26 +702,43 @@ func profileTimeDecay(eventTime, now time.Time) float64 {
 	return math.Exp(-math.Ln2 * ageDays / shortsEventHalfLifeDays)
 }
 
+type weightedKey struct {
+	key    string
+	weight float64
+}
+
 func topWeightedKeys(weights map[string]float64, limit int) []string {
 	if limit <= 0 || len(weights) == 0 {
 		return nil
 	}
-	type pair struct {
-		key    string
-		weight float64
-	}
-	pairs := make([]pair, 0, len(weights))
+	pairs := make([]weightedKey, 0, len(weights))
 	for k, w := range weights {
-		if strings.TrimSpace(k) == "" || w <= 0 {
+		if w <= 0 || strings.TrimSpace(k) == "" {
 			continue
 		}
-		pairs = append(pairs, pair{key: k, weight: w})
+		pairs = append(pairs, weightedKey{key: k, weight: w})
 	}
-	sort.Slice(pairs, func(i, j int) bool {
-		if pairs[i].weight != pairs[j].weight {
-			return pairs[i].weight > pairs[j].weight
+	return selectTopWeightedKeys(pairs, limit)
+}
+
+func selectTopWeightedKeys(pairs []weightedKey, limit int) []string {
+	if len(pairs) == 0 || limit <= 0 {
+		return nil
+	}
+	slices.SortFunc(pairs, func(a, b weightedKey) int {
+		if a.weight != b.weight {
+			if a.weight > b.weight {
+				return -1
+			}
+			return 1
 		}
-		return pairs[i].key < pairs[j].key
+		if a.key < b.key {
+			return -1
+		}
+		if a.key > b.key {
+			return 1
+		}
+		return 0
 	})
 	if len(pairs) > limit {
 		pairs = pairs[:limit]

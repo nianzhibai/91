@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +29,7 @@ import (
 	"github.com/nianzhibai/91/backend/internal/drives/localupload"
 	"github.com/nianzhibai/91/backend/internal/httpapi"
 	"github.com/nianzhibai/91/backend/internal/localpath"
+	"github.com/nianzhibai/91/backend/internal/natural"
 	"github.com/nianzhibai/91/backend/internal/persistence"
 	"github.com/nianzhibai/91/backend/internal/proxy"
 	"github.com/nianzhibai/91/backend/internal/subtitles"
@@ -60,10 +62,22 @@ type Server struct {
 	// （扫盘不再入库）。未注入时回退为旧的 hidden 标记。
 	OnHideVideo func(ctx context.Context, videoID string) error
 
-	tagCacheMu      sync.Mutex
-	tagCacheUntil   time.Time
-	tagCache        []TagDTO
-	tagCacheVersion uint64
+	tagCacheMu       sync.Mutex
+	tagCacheUntil    time.Time
+	tagCache         []TagDTO
+	tagCacheVersion  uint64
+	tagCacheInflight *tagListFlight
+	tagCacheFlightV  uint64
+
+	driveMetaMu      sync.RWMutex
+	driveMetaVersion uint64
+	driveMetaAt      time.Time
+	driveMetaKinds   map[string]string // driveID -> kind
+	driveMetaLoaded  bool
+
+	collectionCacheMu      sync.RWMutex
+	collectionCacheVersion uint64
+	collectionCache        map[collectionCacheKey]*cachedDirectoryCollection
 
 	shortsFeeds    feedSessionStore[struct{}, *shortsFeedEntry]
 	shortsFeedNow  func() time.Time
@@ -78,6 +92,15 @@ type Server struct {
 	homeLatestSnapshotMu       sync.Mutex
 	homeLatestSnapshot         []string
 	homeLatestSnapshotUntil    time.Time
+
+	readinessCacheMu       sync.Mutex
+	readinessCacheValid    bool
+	readinessCacheVersion  uint64
+	readinessCacheUntil    time.Time
+	readinessCacheReady    []string
+	readinessCachePending  []string
+	readinessCacheInflight *readinessSnapshotFlight
+	readinessCacheFlightV  uint64
 
 	// shareNow is injectable so one-time share expiry behavior can be tested
 	// without sleeping. Production leaves it nil and uses time.Now.
@@ -137,6 +160,61 @@ type subtitleCacheEntry struct {
 	subs    []subtitles.Subtitle
 	expires time.Time
 	created time.Time
+}
+
+type tagListFlight struct {
+	done chan struct{}
+	out  []TagDTO
+	err  error
+}
+
+type readinessSnapshotFlight struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	ready   []string
+	pending []string
+	err     error
+}
+
+const driveMetaCacheTTL = 5 * time.Second
+
+// lookupDriveKind returns (kind, exists, hasAnyDrives, err) using a short-TTL
+// catalog-versioned snapshot so hot read paths (detail, playback, HLS, shorts)
+// avoid querying drives and JSON-unmarshaling credentials on every request.
+func (s *Server) lookupDriveKind(ctx context.Context, driveID string) (kind string, exists bool, hasAnyDrives bool, err error) {
+	if s.Catalog == nil {
+		return "", false, false, nil
+	}
+	ver := s.Catalog.CatalogVersion()
+	now := time.Now()
+	s.driveMetaMu.RLock()
+	if s.driveMetaLoaded && s.driveMetaVersion == ver && now.Sub(s.driveMetaAt) < driveMetaCacheTTL {
+		kind, exists = s.driveMetaKinds[driveID]
+		hasAnyDrives = len(s.driveMetaKinds) > 0
+		s.driveMetaMu.RUnlock()
+		return kind, exists, hasAnyDrives, nil
+	}
+	s.driveMetaMu.RUnlock()
+
+	drives, err := s.Catalog.ListDrives(ctx)
+	if err != nil {
+		return "", false, false, err
+	}
+	kinds := make(map[string]string, len(drives))
+	for _, d := range drives {
+		kinds[d.ID] = d.Kind
+	}
+	if s.Catalog.CatalogVersion() == ver {
+		s.driveMetaMu.Lock()
+		s.driveMetaVersion = ver
+		s.driveMetaAt = now
+		s.driveMetaKinds = kinds
+		s.driveMetaLoaded = true
+		s.driveMetaMu.Unlock()
+	}
+	kind, exists = kinds[driveID]
+	return kind, exists, len(kinds) > 0, nil
 }
 
 const (
@@ -604,9 +682,28 @@ func (s *Server) videoCollection(ctx context.Context, current *catalog.Video) (*
 	if len(items) < 2 {
 		return nil, items, nil
 	}
-	sort.SliceStable(items, func(i, j int) bool {
-		return catalog.NaturalVideoOrderLess(items[i], items[j])
+	type keyedItem struct {
+		video *catalog.Video
+		key   natural.Key
+	}
+	keyed := make([]keyedItem, len(items))
+	for i, item := range items {
+		if item != nil {
+			keyed[i] = keyedItem{
+				video: item,
+				key:   natural.NewKey(item.FileName, item.Title, item.ID, item.CreatedAt),
+			}
+		}
+	}
+	sort.SliceStable(keyed, func(i, j int) bool {
+		if keyed[i].video == nil || keyed[j].video == nil {
+			return keyed[i].video != nil
+		}
+		return keyed[i].key.Compare(keyed[j].key) < 0
 	})
+	for i := range keyed {
+		items[i] = keyed[i].video
+	}
 	currentIndex := 0
 	for index, item := range items {
 		if item != nil && item.ID == current.ID {
@@ -636,93 +733,188 @@ func (s *Server) videoCollection(ctx context.Context, current *catalog.Video) (*
 	}, items, nil
 }
 
+type collectionCacheKey struct {
+	driveID  string
+	parentID string
+}
+
+type cachedDirectoryCollection struct {
+	total            int
+	indexByID        map[string]int // videoID -> 1-based natural position
+	firstNonEmptyDir string
+}
+
+const maxCollectionCacheEntries = 256
+
+func (s *Server) lookupDirectoryCollection(
+	ctx context.Context,
+	driveID, parentID string,
+) (*cachedDirectoryCollection, error) {
+	ver := s.Catalog.CatalogVersion()
+	key := collectionCacheKey{driveID: driveID, parentID: parentID}
+
+	s.collectionCacheMu.RLock()
+	if s.collectionCacheVersion == ver && s.collectionCache != nil {
+		if entry, ok := s.collectionCache[key]; ok {
+			s.collectionCacheMu.RUnlock()
+			return entry, nil
+		}
+	}
+	s.collectionCacheMu.RUnlock()
+
+	items, err := s.Catalog.ListVisibleVideoCollectionOrderByDirectory(ctx, driveID, parentID)
+	if err != nil {
+		return nil, err
+	}
+	var entry *cachedDirectoryCollection
+	if len(items) >= 2 {
+		type keyedItem struct {
+			id      string
+			dirName string
+			key     natural.Key
+		}
+		keyed := make([]keyedItem, len(items))
+		for i, item := range items {
+			keyed[i] = keyedItem{
+				id:      item.ID,
+				dirName: item.DirName,
+				key:     natural.NewKey(item.FileName, item.Title, item.ID, item.CreatedAt),
+			}
+		}
+		slices.SortFunc(keyed, func(a, b keyedItem) int {
+			return a.key.Compare(b.key)
+		})
+		indexByID := make(map[string]int, len(keyed))
+		firstDir := ""
+		for i, item := range keyed {
+			indexByID[item.id] = i + 1
+			if firstDir == "" {
+				if dirName := strings.TrimSpace(item.dirName); dirName != "" {
+					firstDir = dirName
+				}
+			}
+		}
+		entry = &cachedDirectoryCollection{
+			total:            len(keyed),
+			indexByID:        indexByID,
+			firstNonEmptyDir: firstDir,
+		}
+	}
+
+	// Only cache when CatalogVersion did not change while querying.
+	if s.Catalog.CatalogVersion() == ver {
+		s.collectionCacheMu.Lock()
+		if s.collectionCacheVersion != ver || s.collectionCache == nil {
+			s.collectionCache = make(map[collectionCacheKey]*cachedDirectoryCollection, 16)
+			s.collectionCacheVersion = ver
+		} else if len(s.collectionCache) >= maxCollectionCacheEntries {
+			clear(s.collectionCache)
+		}
+		s.collectionCache[key] = entry
+		s.collectionCacheMu.Unlock()
+	}
+	return entry, nil
+}
+
 // videoCollectionSummary keeps collection ordering work outside the video
 // detail request and hydrates only the fields needed for the summary.
 func (s *Server) videoCollectionSummary(ctx context.Context, current *catalog.Video) (*VideoCollectionSummary, error) {
 	if current == nil || strings.TrimSpace(current.ParentID) == "" {
 		return nil, nil
 	}
-	items, err := s.Catalog.ListVisibleVideoCollectionOrderByDirectory(
-		ctx,
-		current.DriveID,
-		current.ParentID,
-	)
-	if err != nil {
+	entry, err := s.lookupDirectoryCollection(ctx, current.DriveID, current.ParentID)
+	if err != nil || entry == nil {
 		return nil, err
 	}
-	if len(items) < 2 {
-		return nil, nil
-	}
-	sort.Slice(items, func(i, j int) bool {
-		return catalog.NaturalVideoOrderFieldsLess(
-			items[i].FileName,
-			items[i].Title,
-			items[i].ID,
-			items[i].CreatedAt,
-			items[j].FileName,
-			items[j].Title,
-			items[j].ID,
-			items[j].CreatedAt,
-		)
-	})
-	currentIndex := 0
-	for index, item := range items {
-		if item.ID == current.ID {
-			currentIndex = index + 1
-			break
-		}
-	}
-	if currentIndex == 0 {
+	currentIndex, ok := entry.indexByID[current.ID]
+	if !ok {
 		return nil, nil
 	}
 	name := strings.TrimSpace(current.DirName)
 	if name == "" {
-		for _, item := range items {
-			if strings.TrimSpace(item.DirName) != "" {
-				name = strings.TrimSpace(item.DirName)
-				break
-			}
-		}
+		name = entry.firstNonEmptyDir
 	}
 	if name == "" {
 		name = "同目录视频"
 	}
 	return &VideoCollectionSummary{
 		Name:         name,
-		Total:        len(items),
+		Total:        entry.total,
 		CurrentIndex: currentIndex,
 	}, nil
 }
 
 func (s *Server) handleTags(w http.ResponseWriter, r *http.Request) {
+	if err := r.Context().Err(); err != nil {
+		return
+	}
 	now := time.Now()
 	s.tagCacheMu.Lock()
 	cacheVersion := s.tagCacheVersion
 	if s.tagCache != nil && now.Before(s.tagCacheUntil) {
-		out := append([]TagDTO(nil), s.tagCache...)
+		out := make([]TagDTO, len(s.tagCache))
+		copy(out, s.tagCache)
 		s.tagCacheMu.Unlock()
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, out)
 		return
 	}
-	s.tagCacheMu.Unlock()
-
-	stats, err := s.Catalog.ListTags(r.Context())
-	if err != nil {
-		writeErr(w, r, http.StatusInternalServerError, err)
+	if s.tagCacheInflight != nil && s.tagCacheFlightV == cacheVersion {
+		flight := s.tagCacheInflight
+		s.tagCacheMu.Unlock()
+		select {
+		case <-flight.done:
+		case <-r.Context().Done():
+			return
+		}
+		if flight.err != nil {
+			writeErr(w, r, http.StatusInternalServerError, flight.err)
+			return
+		}
+		out := make([]TagDTO, len(flight.out))
+		copy(out, flight.out)
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, out)
 		return
 	}
-	out := make([]TagDTO, 0, len(stats))
-	for _, stat := range stats {
-		out = append(out, TagDTO{ID: stat.Label, Label: stat.Label, Count: stat.Count})
+	flight := &tagListFlight{done: make(chan struct{})}
+	s.tagCacheInflight = flight
+	s.tagCacheFlightV = cacheVersion
+	s.tagCacheMu.Unlock()
+
+	loadCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+	stats, err := s.Catalog.ListTags(loadCtx)
+	cancel()
+	var out []TagDTO
+	if err == nil {
+		out = make([]TagDTO, 0, len(stats))
+		for _, stat := range stats {
+			out = append(out, TagDTO{ID: stat.Label, Label: stat.Label, Count: stat.Count})
+		}
 	}
+	flight.out = out
+	flight.err = err
+	close(flight.done)
+
 	s.tagCacheMu.Lock()
-	if cacheVersion == s.tagCacheVersion {
-		s.tagCache = append([]TagDTO(nil), out...)
+	if s.tagCacheInflight == flight {
+		s.tagCacheInflight = nil
+	}
+	if err == nil && cacheVersion == s.tagCacheVersion {
+		cached := make([]TagDTO, len(out))
+		copy(cached, out)
+		s.tagCache = cached
 		s.tagCacheUntil = now.Add(30 * time.Second)
 	}
 	s.tagCacheMu.Unlock()
 
+	if r.Context().Err() != nil {
+		return
+	}
+	if err != nil {
+		writeErr(w, r, http.StatusInternalServerError, err)
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, out)
 }
@@ -1600,8 +1792,8 @@ func (s *Server) videoSourceLabel(ctx context.Context, v *catalog.Video) string 
 	if v.DriveID == localUploadDriveID || v.DriveID == catalog.TelegramLocalDriveID {
 		return driveKindLabel(localUploadDriveID)
 	}
-	if d, err := s.Catalog.GetDrive(ctx, v.DriveID); err == nil {
-		return driveKindLabel(d.Kind)
+	if kind, exists, _, err := s.lookupDriveKind(ctx, v.DriveID); err == nil && exists {
+		return driveKindLabel(kind)
 	}
 	return ""
 }

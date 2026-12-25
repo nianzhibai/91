@@ -16,37 +16,54 @@ func Rewrite(playlist string, resolve func(string) (string, error)) (string, err
 	if !strings.HasPrefix(strings.TrimSpace(playlist), "#EXTM3U") {
 		return "", errors.New("invalid HLS playlist")
 	}
-	lines := strings.Split(playlist, "\n")
-	for i, line := range lines {
-		text := strings.TrimSpace(line)
-		if text == "" {
-			continue
+	var out strings.Builder
+	out.Grow(len(playlist) + 256)
+	rem := playlist
+	for {
+		idx := strings.IndexByte(rem, '\n')
+		var line string
+		hasNL := idx >= 0
+		if hasNL {
+			line = rem[:idx]
+			rem = rem[idx+1:]
+		} else {
+			line = rem
 		}
-		if !strings.HasPrefix(text, "#") {
+		text := strings.TrimSpace(line)
+		switch {
+		case text == "":
+			out.WriteString(line)
+		case !strings.HasPrefix(text, "#"):
 			local, err := resolve(text)
 			if err != nil {
 				return "", err
 			}
-			lines[i] = local
-			continue
-		}
-		if !strings.HasPrefix(text, "#EXT") {
-			continue
-		}
-		var rewriteErr error
-		lines[i] = uriAttribute.ReplaceAllStringFunc(line, func(attribute string) string {
-			parts := uriAttribute.FindStringSubmatch(attribute)
-			local, err := resolve(parts[2])
-			if err != nil {
-				rewriteErr = err
-				return attribute
+			out.WriteString(local)
+		case !strings.HasPrefix(text, "#EXT") || !strings.Contains(line, `URI="`):
+			out.WriteString(line)
+		default:
+			matches := uriAttribute.FindAllStringSubmatchIndex(line, -1)
+			if len(matches) == 0 {
+				out.WriteString(line)
+			} else {
+				pos := 0
+				for _, m := range matches {
+					local, err := resolve(line[m[4]:m[5]])
+					if err != nil {
+						return "", err
+					}
+					out.WriteString(line[pos:m[4]])
+					out.WriteString(local)
+					pos = m[5]
+				}
+				out.WriteString(line[pos:])
 			}
-			start := strings.IndexByte(attribute, '"') + 1
-			return attribute[:start] + local + `"`
-		})
-		if rewriteErr != nil {
-			return "", rewriteErr
+		}
+		if hasNL {
+			out.WriteByte('\n')
+		} else {
+			break
 		}
 	}
-	return strings.Join(lines, "\n"), nil
+	return out.String(), nil
 }

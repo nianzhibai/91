@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -34,7 +35,7 @@ var (
 	authHeader      = regexp.MustCompile(`(?im)(\b(?:authorization|proxy-authorization|cookie|set-cookie)\s*:\s*)[^\r\n]+`)
 	authValue       = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[a-z0-9._~+/=-]+`)
 	secretValue     = regexp.MustCompile(
-		`(?i)((?:[a-z0-9_.-]*(?:` + strings.Join(compoundSecretKeys, "|") + `)|(?:^|[^a-z0-9])(?:` + strings.Join(boundedSecretKeys, "|") + `))["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&}]+)`,
+		`(?i)((?:[a-z0-9_.-]*(?:` + strings.Join(compoundSecretKeys, "|") + `)|(?:^|[^a-z0-9])(?:` + strings.Join(boundedSecretKeys, "|") + `))["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;&}]+)`,
 	)
 )
 
@@ -108,7 +109,132 @@ func Redact(text string) string {
 	return secretValue.ReplaceAllString(text, "${1}"+redacted)
 }
 
+type secretNeedleBucket struct {
+	minLen     int
+	secondMask [2]uint64 // bitmask over lowercased ASCII second bytes (0..127)
+	needles    []string
+}
+
+var (
+	secretFirstByteIdx [128]uint8
+	secretNeedleGroups []secretNeedleBucket
+	minSecretNeedleLen int
+)
+
+func init() {
+	lower := make([]string, 0, len(fastPathSecretNeedles))
+	for _, needle := range fastPathSecretNeedles {
+		if len(needle) >= 2 {
+			lower = append(lower, strings.ToLower(needle))
+		}
+	}
+	// Drop needles that already contain another shorter needle as a substring
+	// (e.g. "signature" is always matched by "sign").
+	compact := make([]string, 0, len(lower))
+	for i, candidate := range lower {
+		redundant := false
+		for j, other := range lower {
+			if i != j && len(other) < len(candidate) && strings.Contains(candidate, other) {
+				redundant = true
+				break
+			}
+		}
+		if !redundant {
+			compact = append(compact, candidate)
+		}
+	}
+	// Index 0 is unused so secretFirstByteIdx[b] == 0 means no needle starts with b.
+	secretNeedleGroups = make([]secretNeedleBucket, 1)
+	for _, needle := range compact {
+		if minSecretNeedleLen == 0 || len(needle) < minSecretNeedleLen {
+			minSecretNeedleLen = len(needle)
+		}
+		b0, b1 := needle[0], needle[1]
+		idx := secretFirstByteIdx[b0]
+		if idx == 0 {
+			idx = uint8(len(secretNeedleGroups))
+			secretNeedleGroups = append(secretNeedleGroups, secretNeedleBucket{})
+			secretFirstByteIdx[b0] = idx
+			if b0 >= 'a' && b0 <= 'z' {
+				secretFirstByteIdx[b0-('a'-'A')] = idx
+			}
+		}
+		bucket := &secretNeedleGroups[idx]
+		if bucket.minLen == 0 || len(needle) < bucket.minLen {
+			bucket.minLen = len(needle)
+		}
+		if b1 < 128 {
+			bucket.secondMask[b1>>6] |= 1 << (b1 & 63)
+		}
+		bucket.needles = append(bucket.needles, needle)
+	}
+}
+
 func mayContainLogSecret(text string) bool {
+	if len(text) < minSecretNeedleLen {
+		return false
+	}
+	// Fast zero-allocation ASCII-case-insensitive scan. Only fall back to full
+	// Unicode simple-fold lowering if a non-ASCII rune actually folds to ASCII
+	// (such as U+212A Kelvin sign 'K' or U+017F long s 'ſ').
+	for i := 0; i < len(text); {
+		b := text[i]
+		if b >= utf8.RuneSelf {
+			r, size := utf8.DecodeRuneInString(text[i:])
+			if foldsToASCII(r) {
+				return mayContainLogSecretUnicode(text)
+			}
+			i += size
+			continue
+		}
+		if idx := secretFirstByteIdx[b]; idx != 0 {
+			bucket := &secretNeedleGroups[idx]
+			if len(text)-i >= bucket.minLen {
+				b2 := text[i+1]
+				if b2 >= 'A' && b2 <= 'Z' {
+					b2 += 'a' - 'A'
+				}
+				if b2 < 128 && (bucket.secondMask[b2>>6]&(1<<(b2&63))) != 0 {
+					rem := text[i:]
+					for _, needle := range bucket.needles {
+						if hasPrefixFoldASCII(rem, needle) {
+							return true
+						}
+					}
+				}
+			}
+		}
+		i++
+	}
+	return false
+}
+
+func hasPrefixFoldASCII(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := 1; i < len(lowerPrefix); i++ {
+		b := s[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if b != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func foldsToASCII(r rune) bool {
+	for folded := unicode.SimpleFold(r); folded != r; folded = unicode.SimpleFold(folded) {
+		if folded <= unicode.MaxASCII {
+			return true
+		}
+	}
+	return false
+}
+
+func mayContainLogSecretUnicode(text string) bool {
 	// Match regexp's ASCII-key case folding without scanning ordinary text with regexps.
 	lower := strings.Map(func(r rune) rune {
 		if r > unicode.MaxASCII {

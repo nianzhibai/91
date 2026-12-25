@@ -97,19 +97,45 @@ var (
 	}()
 	// previewIndexSQL covers the media work only previews make due.
 	previewIndexSQL = `COALESCE(hidden, 0) = 0 AND ` + uniqueVideoWhereSQL + ` AND ` + teaserWorkSQL
+
+	// Tier-specific asset indexes let ListDueAssets stream LIMIT rows directly
+	// in (created_at ASC, id ASC) index order without materializing and sorting
+	// every pending row in the drive.
+	dueMediaNoPrevIndexSQL = func() string {
+		fp, media, _, _ := generationStepSQL(false)
+		return `COALESCE(hidden, 0) = 0 AND NOT ` + fp + ` AND ` + media
+	}()
+	dueMediaPrevIndexSQL = func() string {
+		fp, media, _, _ := generationStepSQL(true)
+		return `COALESCE(hidden, 0) = 0 AND NOT ` + fp + ` AND ` + media
+	}()
+	dueThumbIndexSQL = func() string {
+		fp, _, thumb, _ := generationStepSQL(false)
+		return `COALESCE(hidden, 0) = 0 AND NOT ` + fp + ` AND ` + thumb
+	}()
+	dueDurIndexSQL = func() string {
+		fp, _, _, dur := generationStepSQL(false)
+		return `COALESCE(hidden, 0) = 0 AND NOT ` + fp + ` AND ` + dur
+	}()
 )
 
-var generationWorkIndexes = []struct{ name, predicate string }{
-	{"idx_videos_due_fingerprints", fingerprintIndexSQL},
-	{"idx_videos_due_generation", generationIndexSQL},
-	{"idx_videos_due_previews", previewIndexSQL},
+const mediaThumbPriorityExpr = `CASE WHEN COALESCE(thumbnail_url, '') = '' AND COALESCE(thumbnail_status, 'pending') NOT IN ('failed', 'skipped') THEN 0 ELSE 1 END`
+
+var generationWorkIndexes = []struct{ name, cols, predicate string }{
+	{"idx_videos_due_fingerprints", "drive_id, generation_after, created_at, id", fingerprintIndexSQL},
+	{"idx_videos_due_generation", "drive_id, generation_after, created_at, id", generationIndexSQL},
+	{"idx_videos_due_previews", "drive_id, generation_after, created_at, id", previewIndexSQL},
+	{"idx_videos_due_media_noprev", "drive_id, generation_after, " + mediaThumbPriorityExpr + ", created_at, id", dueMediaNoPrevIndexSQL},
+	{"idx_videos_due_media_prev", "drive_id, generation_after, " + mediaThumbPriorityExpr + ", created_at, id", dueMediaPrevIndexSQL},
+	{"idx_videos_due_thumb", "drive_id, generation_after, created_at, id", dueThumbIndexSQL},
+	{"idx_videos_due_dur", "drive_id, generation_after, created_at, id", dueDurIndexSQL},
 }
 
 // ensureGenerationWorkIndexes creates the partial indexes of the due queries,
 // replacing any whose predicate changed.
 func (c *Catalog) ensureGenerationWorkIndexes(ctx context.Context) error {
 	for _, idx := range generationWorkIndexes {
-		statement := `CREATE INDEX ` + idx.name + ` ON videos(drive_id, generation_after, created_at, id) WHERE ` + idx.predicate
+		statement := `CREATE INDEX ` + idx.name + ` ON videos(` + idx.cols + `) WHERE ` + idx.predicate
 		var existing string
 		err := c.db.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'index' AND name = ?`, idx.name).Scan(&existing)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -191,49 +217,148 @@ func dueCountsQuery(previewsEnabled bool) dueQuery {
 // ListDueFingerprints returns up to limit videos of the drive whose
 // fingerprint is due, oldest first. Videos deferred past now are left out.
 func (c *Catalog) ListDueFingerprints(ctx context.Context, driveID string, now time.Time, limit int) ([]string, error) {
-	return c.listDue(ctx, dueFingerprintsQuery(), driveID, now, limit)
+	return c.listDueTier(ctx, fingerprintIndexSQL, "", "", driveID, now.UnixMilli(), max(limit, 1), nil)
 }
 
 // ListDueAssets returns up to limit videos of the drive whose asset steps are
-// due, as GenerationSteps.AssetsDue defines them: media jobs first, then
-// covers and durations, oldest videos first. Videos deferred past now are
-// left out.
+// due, as GenerationSteps.AssetsDue defines them: media jobs first (prioritizing
+// rows that also need a thumbnail), then covers and durations, oldest videos
+// first. Videos deferred past now are left out.
 func (c *Catalog) ListDueAssets(ctx context.Context, driveID string, previewsEnabled bool, now time.Time, limit int) ([]string, error) {
-	return c.listDue(ctx, dueAssetsQuery(previewsEnabled), driveID, now, limit)
+	limit = max(limit, 1)
+	nowMS := now.UnixMilli()
+
+	mediaIdxPred := dueMediaNoPrevIndexSQL
+	if previewsEnabled {
+		mediaIdxPred = dueMediaPrevIndexSQL
+	}
+	_, mediaPred, thumbPred, _ := generationStepSQL(previewsEnabled)
+
+	ids, err := c.listDueTier(ctx, mediaIdxPred, "", mediaThumbPriorityExpr+" ASC, ", driveID, nowMS, limit, nil)
+	if err != nil || len(ids) >= limit {
+		return ids, err
+	}
+	seen := make(map[string]struct{}, limit)
+	for _, id := range ids {
+		seen[id] = struct{}{}
+	}
+	// Tier 2: thumbnail due (excluding media-due already returned).
+	more, err := c.listDueTier(ctx, dueThumbIndexSQL, "NOT "+mediaPred, "", driveID, nowMS, limit-len(ids), seen)
+	if err != nil {
+		return nil, err
+	}
+	ids = append(ids, more...)
+	if len(ids) >= limit {
+		return ids, nil
+	}
+	for _, id := range more {
+		seen[id] = struct{}{}
+	}
+	// Tier 3: duration-only due (excluding media and thumbnail tiers).
+	more, err = c.listDueTier(ctx, dueDurIndexSQL, "NOT "+mediaPred+" AND NOT "+thumbPred, "", driveID, nowMS, limit-len(ids), seen)
+	if err != nil {
+		return nil, err
+	}
+	return append(ids, more...), nil
 }
 
-func (c *Catalog) listDue(ctx context.Context, query dueQuery, driveID string, now time.Time, limit int) ([]string, error) {
-	rows, err := c.db.QueryContext(ctx, query.sql, query.args(driveID, now, max(limit, 1))...)
+// listDueTier reads up to limit IDs matching indexPred (and optional extraPred)
+// ordered by extraOrderBy + created_at ASC, id ASC. When no non-zero
+// deferred-but-due rows exist (the common case), fixing drive_id = ? AND
+// generation_after = 0 lets SQLite stream directly in index order with zero
+// sorting.
+func (c *Catalog) listDueTier(
+	ctx context.Context,
+	indexPred string,
+	extraPred string,
+	extraOrderBy string,
+	driveID string,
+	nowMS int64,
+	limit int,
+	exclude map[string]struct{},
+) ([]string, error) {
+	extraSQL := ""
+	if extraPred != "" {
+		extraSQL = " AND " + extraPred
+	}
+	// Fast O(1) probe on the same partial index to see if any non-zero deferred
+	// row (including legacy negative timestamps) is now due.
+	var hasDeferred int
+	if err := c.db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM videos WHERE drive_id = ? AND generation_after != 0 AND generation_after <= ? AND `+indexPred+extraSQL+` LIMIT 1)`,
+		driveID, nowMS,
+	).Scan(&hasDeferred); err != nil {
+		return nil, err
+	}
+
+	orderBy := ` ORDER BY ` + extraOrderBy + `created_at ASC, id ASC LIMIT ?`
+	var rows *sql.Rows
+	var err error
+	fetchLimit := limit + len(exclude)
+	if hasDeferred == 0 {
+		rows, err = c.db.QueryContext(ctx,
+			`SELECT id FROM videos WHERE drive_id = ? AND generation_after = 0 AND `+indexPred+extraSQL+orderBy,
+			driveID, fetchLimit,
+		)
+	} else {
+		rows, err = c.db.QueryContext(ctx,
+			`SELECT id FROM videos WHERE drive_id = ? AND generation_after <= ? AND `+indexPred+extraSQL+orderBy,
+			driveID, nowMS, fetchLimit,
+		)
+	}
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var ids []string
+	ids := make([]string, 0, limit)
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
+		if _, skip := exclude[id]; skip {
+			continue
+		}
 		ids = append(ids, id)
+		if len(ids) >= limit {
+			break
+		}
 	}
 	return ids, rows.Err()
 }
 
-// GenerationWork loads the video with the steps it needs now. A deferral does
-// not hide steps here: the runner already took the video.
+// GenerationWork loads the video with the steps it needs now in a single query.
+// A deferral does not hide steps here: the runner already took the video.
 func (c *Catalog) GenerationWork(ctx context.Context, id string, previewsEnabled bool) (*Video, GenerationSteps, error) {
-	video, err := c.GetVideo(ctx, id)
+	fingerprint, media, thumbnail, duration := generationStepSQL(previewsEnabled)
+	row := c.db.QueryRowContext(ctx,
+		`SELECT `+allVideoCols+`, `+fingerprint+`, `+media+`, `+thumbnail+`, `+duration+` FROM videos WHERE id = ?`,
+		id,
+	)
+	var steps GenerationSteps
+	video, err := scanVideo(suffixRowScanner{
+		inner: row,
+		extra: []any{&steps.Fingerprint, &steps.Media, &steps.Thumbnail, &steps.Duration},
+	})
 	if err != nil {
 		return nil, GenerationSteps{}, err
 	}
-	var steps GenerationSteps
 	if video.Hidden {
-		return video, steps, nil
+		return video, GenerationSteps{}, nil
 	}
-	fingerprint, media, thumbnail, duration := generationStepSQL(previewsEnabled)
-	err = c.db.QueryRowContext(ctx, `SELECT `+fingerprint+`, `+media+`, `+thumbnail+`, `+duration+`
-		 FROM videos WHERE id = ?`, id).Scan(&steps.Fingerprint, &steps.Media, &steps.Thumbnail, &steps.Duration)
-	return video, steps, err
+	return video, steps, nil
+}
+
+type suffixRowScanner struct {
+	inner rowScanner
+	extra []any
+}
+
+func (s suffixRowScanner) Scan(dest ...any) error {
+	args := make([]any, 0, len(dest)+len(s.extra))
+	args = append(args, dest...)
+	args = append(args, s.extra...)
+	return s.inner.Scan(args...)
 }
 
 // CountDueGeneration counts the drive's videos by due step, leaving out

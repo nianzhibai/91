@@ -108,3 +108,16 @@ func uniqueStrings(values []string) []string {
 	}
 	return out
 }
+
+func uniqueExactStrings(values []string) []string {
+	out := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		if _, dup := seen[value]; dup {
+			continue
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	return out
+}

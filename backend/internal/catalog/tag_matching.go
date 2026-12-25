@@ -153,6 +153,9 @@ INSERT INTO settings (key, value, updated_at) VALUES (?, '1', ?)
 ON CONFLICT(key) DO UPDATE SET
   value = CAST(CAST(settings.value AS INTEGER) + 1 AS TEXT),
   updated_at = excluded.updated_at`, settingTagRulesVersion, time.Now().UnixMilli())
+	if err == nil {
+		c.catalogVersion.Add(1)
+	}
 	return err
 }
 
@@ -278,6 +281,13 @@ func (c *Catalog) MatchTagAssignments(ctx context.Context, title, fileName, auth
 	return matchTagAssignmentsWithMatcher(matcher, title, fileName, author, dirName, ancestorDirNames...), nil
 }
 
+// MatchTagAssignmentsWithMatcher matches video metadata against a prebuilt
+// matcher so bulk callers such as scan reconciliation avoid repeated settings
+// version queries.
+func MatchTagAssignmentsWithMatcher(matcher *tagging.Matcher, title, fileName, author, dirName string, ancestorDirNames ...string) []TagAssignment {
+	return matchTagAssignmentsWithMatcher(matcher, title, fileName, author, dirName, ancestorDirNames...)
+}
+
 func matchTagAssignmentsWithMatcher(matcher *tagging.Matcher, title, fileName, author, dirName string, ancestorDirNames ...string) []TagAssignment {
 	matches := matcher.Match(matchFields(title, fileName, author, dirName, ancestorDirNames...)...)
 	out := make([]TagAssignment, 0, len(matches))
@@ -348,6 +358,9 @@ func (c *Catalog) EnsureCrawlerTagForVideo(ctx context.Context, videoID, label s
 		if err := c.syncVideoTagsJSON(ctx, videoID, c.hasManualTags(ctx, videoID)); err != nil {
 			return changed, err
 		}
+	}
+	if changed {
+		c.catalogVersion.Add(1)
 	}
 	return changed, nil
 }

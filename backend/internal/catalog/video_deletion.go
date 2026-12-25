@@ -332,6 +332,7 @@ func (c *Catalog) DeleteVideoGroup(ctx context.Context, id string, options Video
 		if err := tx.Commit(); err != nil {
 			return err
 		}
+		c.catalogVersion.Add(1)
 		c.driveEvents.Notify("", false, driveevents.MediaChanged)
 		return nil
 	}
@@ -467,6 +468,7 @@ func (c *Catalog) finishDeletionFile(ctx context.Context, f *deletionFile, token
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	c.catalogVersion.Add(1)
 	c.driveEvents.Notify("", false, driveevents.MediaChanged)
 	return nil
 }

@@ -8,7 +8,6 @@
 package mediasig
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -63,11 +62,24 @@ func (s *Signature) SampledWindows() int {
 	if s == nil {
 		return 0
 	}
-	windows := make(map[int]struct{})
+	var mask uint64
+	var extra map[int]struct{}
 	for _, frame := range s.Frames {
-		windows[frame.Window] = struct{}{}
+		if uint(frame.Window) < 64 {
+			mask |= 1 << uint(frame.Window)
+		} else {
+			if extra == nil {
+				extra = make(map[int]struct{})
+			}
+			extra[frame.Window] = struct{}{}
+		}
 	}
-	return len(windows)
+	n := len(extra)
+	for mask != 0 {
+		mask &= mask - 1
+		n++
+	}
+	return n
 }
 
 // SignatureFormat is the first byte of every encoded signature. It versions
@@ -100,43 +112,69 @@ func (s *Signature) MarshalBinary() ([]byte, error) {
 	return out, nil
 }
 
+var errVarintOverflow = errors.New("binary: varint overflows a 64-bit integer")
+
+func uvarintDecodeErr(n, remLen int) error {
+	if n < 0 {
+		return errVarintOverflow
+	}
+	if remLen == 0 {
+		return io.EOF
+	}
+	return io.ErrUnexpectedEOF
+}
+
 // UnmarshalBinary decodes a signature written by MarshalBinary. Data of
 // another format version is an error.
 func (s *Signature) UnmarshalBinary(data []byte) error {
 	if len(data) == 0 || data[0] != SignatureFormat {
 		return errors.New("mediasig: unsupported signature format")
 	}
-	r := bytes.NewReader(data[1:])
-	durationMS, err := binary.ReadUvarint(r)
-	if err != nil {
-		return fmt.Errorf("mediasig: decode duration: %w", err)
+	rem := data[1:]
+	durationMS, n := binary.Uvarint(rem)
+	if n <= 0 {
+		return fmt.Errorf("mediasig: decode duration: %w", uvarintDecodeErr(n, len(rem)))
 	}
-	count, err := binary.ReadUvarint(r)
-	if err != nil || count > uint64(r.Len()) {
+	rem = rem[n:]
+	count, n := binary.Uvarint(rem)
+	if n <= 0 {
 		return errors.New("mediasig: decode frame count")
 	}
-	decoded := Signature{Duration: time.Duration(durationMS) * time.Millisecond, Frames: make([]Frame, 0, count)}
+	rem = rem[n:]
+	if count > uint64(len(rem)) {
+		return errors.New("mediasig: decode frame count")
+	}
+	initCap := count
+	if maxFrames := uint64(len(rem) / 11); initCap > maxFrames {
+		initCap = maxFrames
+	}
+	decoded := Signature{
+		Duration: time.Duration(durationMS) * time.Millisecond,
+		Frames:   make([]Frame, 0, initCap),
+	}
 	for i := uint64(0); i < count; i++ {
-		atMS, err := binary.ReadUvarint(r)
-		if err != nil {
-			return fmt.Errorf("mediasig: decode frame %d: %w", i, err)
+		atMS, n := binary.Uvarint(rem)
+		if n <= 0 {
+			return fmt.Errorf("mediasig: decode frame %d: %w", i, uvarintDecodeErr(n, len(rem)))
 		}
-		window, err := binary.ReadUvarint(r)
-		if err != nil {
-			return fmt.Errorf("mediasig: decode frame %d: %w", i, err)
+		rem = rem[n:]
+		window, n := binary.Uvarint(rem)
+		if n <= 0 {
+			return fmt.Errorf("mediasig: decode frame %d: %w", i, uvarintDecodeErr(n, len(rem)))
 		}
-		var fixed [9]byte
-		if _, err := io.ReadFull(r, fixed[:]); err != nil {
-			return fmt.Errorf("mediasig: decode frame %d: %w", i, err)
+		rem = rem[n:]
+		if len(rem) < 9 {
+			return fmt.Errorf("mediasig: decode frame %d: %w", i, io.ErrUnexpectedEOF)
 		}
 		decoded.Frames = append(decoded.Frames, Frame{
 			At:          time.Duration(atMS) * time.Millisecond,
 			Window:      int(window),
-			Informative: fixed[0] == 1,
-			Hash:        binary.LittleEndian.Uint64(fixed[1:]),
+			Informative: rem[0] == 1,
+			Hash:        binary.LittleEndian.Uint64(rem[1:9]),
 		})
+		rem = rem[9:]
 	}
-	if r.Len() != 0 {
+	if len(rem) != 0 {
 		return errors.New("mediasig: trailing signature bytes")
 	}
 	*s = decoded

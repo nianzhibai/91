@@ -115,12 +115,16 @@ func (p *Proxy) resolvePlayback(ctx context.Context, driveID, fileID, userAgent 
 								until = link.Expires
 							}
 						}
-						for k, c := range p.playbackCache {
-							if now.After(c.until) {
-								delete(p.playbackCache, k)
+						_, exists := p.playbackCache[key]
+						if (!exists && len(p.playbackCache) >= linkCacheMaxEntries) || now.Sub(p.playbackCacheLastPrune) >= cachePruneInterval {
+							for k, c := range p.playbackCache {
+								if now.After(c.until) {
+									delete(p.playbackCache, k)
+								}
 							}
+							p.playbackCacheLastPrune = now
 						}
-						if len(p.playbackCache) >= linkCacheMaxEntries {
+						if !exists && len(p.playbackCache) >= linkCacheMaxEntries {
 							for k := range p.playbackCache {
 								delete(p.playbackCache, k)
 								break

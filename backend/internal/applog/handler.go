@@ -1,6 +1,7 @@
 package applog
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,14 @@ import (
 	"sync"
 	"time"
 )
+
+const maxPooledConsoleBuf = 64 << 10
+
+var consoleBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 512))
+	},
+}
 
 // RuntimeConfig configures the unified slog pipeline (console + optional SQLite store).
 type RuntimeConfig struct {
@@ -283,21 +292,26 @@ func (h *Handler) WithGroup(name string) slog.Handler {
 func (h *Handler) emit(rec Record) {
 	rec = normalizeRecord(rec)
 	if h.store != nil {
-		rec.ID = h.store.Submit(rec)
+		rec.ID = h.store.submitNormalized(rec)
 	}
 	if h.console != nil {
-		var line []byte
+		buf := consoleBufPool.Get().(*bytes.Buffer)
+		buf.Reset()
+		ok := false
 		if h.consoleFormat == ConsoleFormatJSON {
-			if encoded, err := json.Marshal(rec); err == nil {
-				line = append(encoded, '\n')
-			}
+			ok = json.NewEncoder(buf).Encode(rec) == nil
 		} else {
-			line = []byte(FormatText(rec) + "\n")
+			writeFormatText(buf, rec)
+			buf.WriteByte('\n')
+			ok = true
 		}
-		if len(line) > 0 {
+		if ok && buf.Len() > 0 {
 			h.consoleMu.Lock()
-			_, _ = h.console.Write(line)
+			_, _ = h.console.Write(buf.Bytes())
 			h.consoleMu.Unlock()
+		}
+		if buf.Cap() <= maxPooledConsoleBuf {
+			consoleBufPool.Put(buf)
 		}
 	}
 }

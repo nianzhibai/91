@@ -100,7 +100,8 @@ func (s *Server) recallRelatedTier(
 
 	// 1) Tag recall: drop overly broad tags when narrower tags exist so a
 	// ubiquitous tag cannot force full-corpus scans, query rarest tags first
-	// when > relatedRareTagCount remain, then query the filtered tag set.
+	// when > relatedRareTagCount remain, then query only the remaining tags
+	// (avoiding a redundant scan of the rarest tags).
 	if len(anchor.Tags) > 0 {
 		orderedTags := filterBroadRecallTags(sortTagsByRarity(anchor.Tags, tagStats), tagStats)
 		if len(orderedTags) > relatedRareTagCount {
@@ -118,6 +119,7 @@ func (s *Server) recallRelatedTier(
 				return nil, nil, nil, err
 			}
 			appendCandidateItems(rareItems)
+			orderedTags = orderedTags[relatedRareTagCount:]
 		}
 		if len(orderedTags) > 0 {
 			tagItems, err := s.Catalog.RecallRecommendationsByTags(
@@ -221,7 +223,9 @@ func (s *Server) cachedRecommendationTagStats(ctx context.Context) (recommend.Ta
 	if cached, version, ok := s.recommendCache.getTagStats(now); ok {
 		return cached, nil
 	} else {
-		return s.refreshRecommendationTagStats(ctx, version, now)
+		return s.recommendCache.refreshTagStatsSingleflight(ctx, version, func(loadCtx context.Context) (recommend.TagStats, error) {
+			return s.refreshRecommendationTagStats(loadCtx, version, now)
+		})
 	}
 }
 

@@ -5,10 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/nianzhibai/91/backend/internal/applog"
 	"github.com/nianzhibai/91/backend/internal/tagging"
 )
+
+const staleTagJSONRepairedMarker = "tags.stale_json_repaired"
 
 const retiredGeneratedTagIDsSQL = `
 SELECT t.id
@@ -27,6 +30,29 @@ SELECT t.id
 // provenance tags, and leaves engine assignments that point at preserved tags
 // for the subsequent existing-tag retag pass to refresh.
 func (c *Catalog) removeAutomaticTaggingArtifacts(ctx context.Context) error {
+	// Fast read-only pre-check: on an already-clean catalog this avoids
+	// opening a BEGIN IMMEDIATE write transaction and scanning videos.
+	var hasWork int
+	if err := c.db.QueryRowContext(ctx, `
+SELECT EXISTS (
+         SELECT 1 FROM video_tags
+          WHERE lower(trim(COALESCE(source, ''))) IN ('series', 'propagated', 'llm')
+            AND lower(trim(COALESCE(source, ''))) != 'llm'
+       )
+    OR EXISTS (`+retiredGeneratedTagIDsSQL+`)
+    OR EXISTS (
+         SELECT 1 FROM settings
+          WHERE key IN ('tags.auto_generate_enabled', 'tags.retag.v2_done', 'tags.maintenance.last_run_ms')
+       )
+    OR NOT EXISTS (
+         SELECT 1 FROM settings WHERE key = ? AND value = '1'
+       )`, staleTagJSONRepairedMarker).Scan(&hasWork); err != nil {
+		return err
+	}
+	if hasWork == 0 {
+		return nil
+	}
+
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -36,9 +62,11 @@ func (c *Catalog) removeAutomaticTaggingArtifacts(ctx context.Context) error {
 	affectedRows, err := tx.QueryContext(ctx, `
 SELECT DISTINCT vt.video_id
   FROM video_tags vt
-  LEFT JOIN tags t ON t.id = vt.tag_id
  WHERE lower(trim(COALESCE(vt.source, ''))) IN ('series', 'propagated')
-    OR vt.tag_id IN (`+retiredGeneratedTagIDsSQL+`)`)
+UNION
+SELECT DISTINCT vt.video_id
+  FROM video_tags vt
+ WHERE vt.tag_id IN (`+retiredGeneratedTagIDsSQL+`)`)
 	if err != nil {
 		return err
 	}
@@ -87,35 +115,13 @@ DELETE FROM video_tags
 	}
 	removedTags, _ := res.RowsAffected()
 
-	staleRows, err := tx.QueryContext(ctx, `
-SELECT id
-  FROM videos
- WHERE COALESCE(tags_manual, 0) = 0
-   AND COALESCE(tags, '') NOT IN ('', '[]', 'null')
-   AND NOT EXISTS (
-     SELECT 1
-       FROM video_tags vt
-      WHERE vt.video_id = videos.id
-   )`)
-	if err != nil {
-		return err
+	var repaired string
+	repairedErr := tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, staleTagJSONRepairedMarker).Scan(&repaired)
+	if repairedErr != nil && !errors.Is(repairedErr, sql.ErrNoRows) {
+		return repairedErr
 	}
-	for staleRows.Next() {
-		var videoID string
-		if err := staleRows.Scan(&videoID); err != nil {
-			staleRows.Close()
-			return err
-		}
-		videoIDs = append(videoIDs, videoID)
-	}
-	if err := staleRows.Err(); err != nil {
-		staleRows.Close()
-		return err
-	}
-	if err := staleRows.Close(); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `
+	if repaired != "1" {
+		if _, err := tx.ExecContext(ctx, `
 UPDATE videos
    SET tags = '[]'
  WHERE COALESCE(tags_manual, 0) = 0
@@ -125,10 +131,17 @@ UPDATE videos
        FROM video_tags vt
       WHERE vt.video_id = videos.id
    )`); err != nil {
-		return err
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO settings (key, value, updated_at) VALUES (?, '1', ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+			staleTagJSONRepairedMarker, time.Now().UnixMilli()); err != nil {
+			return err
+		}
 	}
 
-	for _, videoID := range uniqueStrings(videoIDs) {
+	for _, videoID := range uniqueExactStrings(videoIDs) {
 		manual := hasManualTagsTx(ctx, tx, videoID)
 		if err := syncVideoTagsJSONTx(ctx, tx, videoID, manual); err != nil {
 			return err

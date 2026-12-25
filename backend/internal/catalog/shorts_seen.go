@@ -157,44 +157,127 @@ ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at`,
 // GetShortsSeenStats reports how many eligible (visible, non-disliked) videos
 // userID has seen in the current cycle and how many remain unseen.
 func (c *Catalog) GetShortsSeenStats(ctx context.Context, userID int64) (ShortsSeenStats, error) {
-	if userID <= 0 {
-		var eligible int
-		if err := c.db.QueryRowContext(ctx, `
-SELECT COUNT(*)
-  FROM videos
- WHERE COALESCE(videos.hidden, 0) = 0
-   AND `+activeDriveWhereSQL+`
-   AND `+uniqueVideoWhereSQL).Scan(&eligible); err != nil {
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return ShortsSeenStats{}, err
+	}
+	defer tx.Rollback()
+
+	activeIDs, err := c.activeDriveIDList(ctx, tx)
+	if err != nil {
+		return ShortsSeenStats{}, err
+	}
+	allActive, err := hasOnlyActiveDrives(ctx, tx, activeIDs)
+	if err != nil {
+		return ShortsSeenStats{}, err
+	}
+
+	var totalVisible, nonPublic int
+	if allActive {
+		var totalRows int
+		if err := tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM videos), (SELECT COUNT(*) FROM videos WHERE is_canonical != 1 OR COALESCE(hidden, 0) != 0)`).Scan(&totalRows, &nonPublic); err != nil {
 			return ShortsSeenStats{}, err
 		}
+		if totalRows > nonPublic {
+			totalVisible = totalRows - nonPublic
+		}
+	} else {
+		totalVisible, err = c.countVisibleVideosQueryer(ctx, tx)
+		if err != nil {
+			return ShortsSeenStats{}, err
+		}
+	}
+	if userID <= 0 || totalVisible == 0 {
 		return ShortsSeenStats{
 			Seen:      0,
-			Eligible:  eligible,
-			Remaining: eligible,
+			Eligible:  totalVisible,
+			Remaining: totalVisible,
 		}, nil
 	}
 
-	var eligible, seen int
-	if err := c.db.QueryRowContext(ctx, `
-SELECT COUNT(*),
-       COALESCE(SUM(CASE WHEN EXISTS (
-           SELECT 1
-             FROM user_video_seen AS s
-            WHERE s.user_id = ?
-              AND s.video_id = videos.id
-       ) THEN 1 ELSE 0 END), 0)
-  FROM videos
- WHERE COALESCE(videos.hidden, 0) = 0
-   AND `+activeDriveWhereSQL+`
-   AND `+uniqueVideoWhereSQL+`
+	// Fast exact path when every row in videos is visible, canonical, and on an
+	// active drive: no per-seen-row join to videos is needed (deletions clean up
+	// user_video_seen via trigger).
+	if allActive && nonPublic == 0 {
+		var dislikedVisible, totalSeen, dislikedAndSeen int
+		if err := tx.QueryRowContext(ctx, `
+SELECT (SELECT COUNT(*) FROM user_video_reactions AS r
+         WHERE r.user_id = ? AND r.reaction = 'dislike' AND r.reaction != 'none'
+           AND EXISTS (SELECT 1 FROM videos WHERE videos.id = r.video_id)),
+       (SELECT COUNT(*) FROM user_video_seen WHERE user_id = ?),
+       (SELECT COUNT(*) FROM user_video_reactions AS r
+         WHERE r.user_id = ? AND r.reaction = 'dislike' AND r.reaction != 'none'
+           AND EXISTS (SELECT 1 FROM user_video_seen AS s WHERE s.user_id = ? AND s.video_id = r.video_id))`,
+			userID, userID, userID, userID,
+		).Scan(&dislikedVisible, &totalSeen, &dislikedAndSeen); err != nil {
+			return ShortsSeenStats{}, err
+		}
+		eligible := max(0, totalVisible-dislikedVisible)
+		seen := max(0, totalSeen-dislikedAndSeen)
+		if seen > eligible {
+			seen = eligible
+		}
+		return ShortsSeenStats{
+			Seen:      seen,
+			Eligible:  eligible,
+			Remaining: max(0, eligible-seen),
+		}, nil
+	}
+
+	driveClause, driveArgs := buildActiveDriveClause(activeIDs)
+	// Prefix drive_id with '+' so CROSS JOIN probes videos by id directly
+	// for each user reaction/seen row rather than scanning all drive videos.
+	visJoinWhere := `COALESCE(videos.hidden, 0) = 0 AND ` + uniqueVideoWhereSQL
+	if driveClause != "" {
+		visJoinWhere += ` AND +` + driveClause
+	}
+
+	// Count visible disliked videos via user's reaction index (typically tiny).
+	dislikeArgs := make([]any, 0, 1+len(driveArgs))
+	dislikeArgs = append(dislikeArgs, userID)
+	dislikeArgs = append(dislikeArgs, driveArgs...)
+	var dislikedVisible int
+	if err := tx.QueryRowContext(ctx, `
+SELECT COUNT(*)
+  FROM user_video_reactions AS r
+  CROSS JOIN videos ON videos.id = r.video_id
+ WHERE r.user_id = ?
+   AND r.reaction = 'dislike'
+   AND r.reaction != 'none'
+   AND `+visJoinWhere, dislikeArgs...).Scan(&dislikedVisible); err != nil {
+		return ShortsSeenStats{}, err
+	}
+
+	// Count seen videos that are visible and not disliked by driving from
+	// user_video_seen(user_id, video_id) into videos by id.
+	seenArgs := make([]any, 0, 2+len(driveArgs))
+	seenArgs = append(seenArgs, userID)
+	seenArgs = append(seenArgs, driveArgs...)
+	seenQuery := `
+SELECT COUNT(*)
+  FROM user_video_seen AS s
+  CROSS JOIN videos ON videos.id = s.video_id
+ WHERE s.user_id = ?
+   AND ` + visJoinWhere
+	if dislikedVisible > 0 {
+		seenQuery += `
    AND NOT EXISTS (
        SELECT 1
          FROM user_video_reactions AS r
         WHERE r.user_id = ?
-          AND r.video_id = videos.id
+          AND r.video_id = s.video_id
           AND r.reaction = 'dislike'
-   )`, userID, userID).Scan(&eligible, &seen); err != nil {
+   )`
+		seenArgs = append(seenArgs, userID)
+	}
+	var seen int
+	if err := tx.QueryRowContext(ctx, seenQuery, seenArgs...).Scan(&seen); err != nil {
 		return ShortsSeenStats{}, err
+	}
+
+	eligible := totalVisible - dislikedVisible
+	if eligible < 0 {
+		eligible = 0
 	}
 	remaining := eligible - seen
 	if remaining < 0 {
@@ -320,20 +403,30 @@ SELECT video_id
 
 type sqlQueryer interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-func queryUnseenShortsRowIDs(
+func (c *Catalog) queryUnseenShortsRowIDs(
 	ctx context.Context,
 	q sqlQueryer,
 	userID int64,
 	excludeVideoID string,
 ) ([]int64, error) {
+	driveClause, driveArgs, err := c.activeDriveFilter(ctx, q)
+	if err != nil {
+		return nil, err
+	}
 	query := `
 SELECT videos.rowid
   FROM videos
  WHERE COALESCE(videos.hidden, 0) = 0
-   AND ` + activeDriveWhereSQL + `
-   AND ` + uniqueVideoWhereSQL + `
+   AND ` + uniqueVideoWhereSQL
+	args := make([]any, 0, len(driveArgs)+3)
+	if driveClause != "" {
+		query += ` AND ` + driveClause
+		args = append(args, driveArgs...)
+	}
+	query += `
    AND NOT EXISTS (
        SELECT 1
          FROM user_video_seen AS s
@@ -347,12 +440,11 @@ SELECT videos.rowid
           AND r.video_id = videos.id
           AND r.reaction = 'dislike'
    )`
-	args := []any{userID, userID}
+	args = append(args, userID, userID)
 	if excludeVideoID != "" {
 		query += ` AND videos.id != ?`
 		args = append(args, excludeVideoID)
 	}
-	query += ` ORDER BY videos.rowid ASC`
 
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -405,8 +497,13 @@ func (c *Catalog) CreateShortsUnseenSnapshot(
 		return ShortsUnseenSnapshotResult{Snapshot: snap}, nil
 	}
 
-	// Fast read-only path: concurrent WAL read without taking the IMMEDIATE write lock.
-	unseenRowIDs, err := queryUnseenShortsRowIDs(ctx, c.db, userID, excludeVideoID)
+	// Fast read-only path: single deferred WAL snapshot without taking the IMMEDIATE write lock.
+	readTx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return ShortsUnseenSnapshotResult{}, err
+	}
+	unseenRowIDs, err := c.queryUnseenShortsRowIDs(ctx, readTx, userID, excludeVideoID)
+	_ = readTx.Rollback()
 	if err != nil {
 		return ShortsUnseenSnapshotResult{}, err
 	}
@@ -433,7 +530,7 @@ func (c *Catalog) CreateShortsUnseenSnapshot(
 	}
 	defer tx.Rollback()
 
-	unseenRowIDs, err = queryUnseenShortsRowIDs(ctx, tx, userID, excludeVideoID)
+	unseenRowIDs, err = c.queryUnseenShortsRowIDs(ctx, tx, userID, excludeVideoID)
 	if err != nil {
 		return ShortsUnseenSnapshotResult{}, err
 	}
@@ -455,20 +552,30 @@ func (c *Catalog) CreateShortsUnseenSnapshot(
 	}
 
 	// Distinguish an empty/all-disliked catalog from a completed full-library cycle.
-	eligibleRows, err := tx.QueryContext(ctx, `
+	eligDriveClause, eligDriveArgs, err := c.activeDriveFilter(ctx, tx)
+	if err != nil {
+		return ShortsUnseenSnapshotResult{}, err
+	}
+	eligQuery := `
 SELECT videos.rowid, videos.id
   FROM videos
  WHERE COALESCE(videos.hidden, 0) = 0
-   AND `+activeDriveWhereSQL+`
-   AND `+uniqueVideoWhereSQL+`
+   AND ` + uniqueVideoWhereSQL
+	eligArgs := make([]any, 0, len(eligDriveArgs)+1)
+	if eligDriveClause != "" {
+		eligQuery += ` AND ` + eligDriveClause
+		eligArgs = append(eligArgs, eligDriveArgs...)
+	}
+	eligQuery += `
    AND NOT EXISTS (
        SELECT 1
          FROM user_video_reactions AS r
         WHERE r.user_id = ?
           AND r.video_id = videos.id
           AND r.reaction = 'dislike'
-   )
- ORDER BY videos.rowid ASC`, userID)
+   )`
+	eligArgs = append(eligArgs, userID)
+	eligibleRows, err := tx.QueryContext(ctx, eligQuery, eligArgs...)
 	if err != nil {
 		return ShortsUnseenSnapshotResult{}, err
 	}

@@ -242,6 +242,165 @@ func TestStoreRetentionMaxSizeBudgetAndClear(t *testing.T) {
 	if bMeta, err := budgetStore.Meta(ctx); err != nil || bMeta.TotalCount >= 600 {
 		t.Fatalf("expected pruning to remove oldest rows, meta=%+v err=%v", bMeta, err)
 	}
+
+	// Verify FTS5 delete tombstones are compacted before dropping live logs:
+	// expire a wave of unique-trigram records so logs_fts_data grows well past
+	// the empty-schema + SHM baseline, then enforce a budget below the bloated
+	// size that would wipe the remaining fresh rows if tombstones stayed.
+	ftsDir := t.TempDir()
+	ftsStore := openTestStore(t, ftsDir, 16<<20, 7)
+	expiredAt := now.Add(-10 * 24 * time.Hour)
+	for i := 0; i < 1500; i++ {
+		u := uint64(i)
+		ftsStore.Submit(Record{
+			Timestamp: expiredAt,
+			Level:     LevelInfo,
+			Component: ComponentScan,
+			RequestID: fmt.Sprintf("req-%08x-%08x", u*7919, u*104729),
+			Message:   fmt.Sprintf("expired-trigram-%06d-%08x-%08x-%08x-%08x", i, u*31337, u*65537, u*2654435761, u*2246822519),
+		})
+	}
+	const freshCount = 20
+	for i := 0; i < freshCount; i++ {
+		ftsStore.Submit(Record{
+			Timestamp: now,
+			Level:     LevelInfo,
+			Component: ComponentMedia,
+			Message:   fmt.Sprintf("fresh-keep-%02d unique-token", i),
+		})
+	}
+	if err := ftsStore.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Delete expired rows directly inside SQLite first (without optimize) so
+	// logs_fts_data retains its trigram delete tombstones, then tighten the
+	// size budget directly (without SetLimits' hidden prune) and call Prune().
+	if _, err := ftsStore.writeDB.Exec(`DELETE FROM logs WHERE ts_ns < ?`, now.Add(-24*time.Hour).UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	ftsStore.invalidateMetaCache()
+	_, _ = ftsStore.writeDB.Exec(`PRAGMA incremental_vacuum`)
+	_, _ = ftsStore.writeDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	bloatedBytes := ftsStore.storageBytes()
+	budget := bloatedBytes / 2
+	ftsStore.limitsMu.Lock()
+	ftsStore.maxTotalSizeBytes = budget
+	ftsStore.limitsMu.Unlock()
+	if err := ftsStore.Prune(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ftsMeta, err := ftsStore.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ftsMeta.TotalCount != freshCount {
+		t.Fatalf("live rows after FTS compaction prune = %d, want %d (bloated=%d budget=%d after=%d)",
+			ftsMeta.TotalCount, freshCount, bloatedBytes, budget, ftsMeta.StorageBytes)
+	}
+	if ftsMeta.StorageBytes > budget {
+		t.Fatalf("expected FTS compaction to reclaim disk bytes below budget=%d: before=%d after=%d", budget, bloatedBytes, ftsMeta.StorageBytes)
+	}
+	if snap, err := ftsStore.Query(ctx, Query{Search: "unique-token", Limit: 50}); err != nil || len(snap.Entries) != freshCount {
+		t.Fatalf("FTS5 search after compaction = %d entries, err=%v; want %d", len(snap.Entries), err, freshCount)
+	}
+
+	// Verify a slow concurrent reader pinning the WAL neither stalls Prune()
+	// nor causes live logs to be deleted due to uncheckpointed WAL bytes.
+	pinStore := openTestStore(t, t.TempDir(), 16<<20, 7)
+	const pinFresh = 400
+	for i := 0; i < pinFresh; i++ {
+		u := uint64(i)
+		pinStore.Submit(Record{
+			Timestamp: now,
+			Level:     LevelInfo,
+			Component: ComponentScan,
+			Message:   fmt.Sprintf("pinned-fresh-%04d-%08x-%08x", i, u*2654435761, u*2246822519),
+		})
+	}
+	pinStore.Submit(Record{Timestamp: expiredAt, Level: LevelInfo, Component: ComponentScan, Message: "pinned-expired"})
+	if err := pinStore.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Pin WAL with an active read transaction on readDB, then write enough WAL
+	// frames so storageBytes() exceeds a comfortable live-data budget.
+	readTx, err := pinStore.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pinCount int64
+	if err := readTx.QueryRow(`SELECT COUNT(*) FROM logs`).Scan(&pinCount); err != nil {
+		_ = readTx.Rollback()
+		t.Fatal(err)
+	}
+	liveBudget := pinStore.storageBytes() + 64*1024
+	for i := 0; i < 400; i++ {
+		u := uint64(i + 10000)
+		pinStore.Submit(Record{
+			Timestamp: now,
+			Level:     LevelInfo,
+			Component: ComponentMedia,
+			Message:   fmt.Sprintf("wal-pinned-wave-%04d-%08x-%08x", i, u*2654435761, u*2246822519),
+		})
+	}
+	if err := pinStore.Flush(ctx); err != nil {
+		_ = readTx.Rollback()
+		t.Fatal(err)
+	}
+	pinStore.limitsMu.Lock()
+	pinStore.maxTotalSizeBytes = liveBudget
+	pinStore.limitsMu.Unlock()
+	pruneStart := time.Now()
+	if err := pinStore.Prune(ctx); err != nil {
+		_ = readTx.Rollback()
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(pruneStart); elapsed > 2*time.Second {
+		_ = readTx.Rollback()
+		t.Fatalf("Prune() stalled %v while WAL was pinned by reader", elapsed)
+	}
+	_ = readTx.Rollback()
+	if pinMeta, err := pinStore.Meta(ctx); err != nil || pinMeta.TotalCount != pinFresh+400 {
+		t.Fatalf("fresh rows deleted while WAL was pinned: got %d, want %d (err=%v)", pinMeta.TotalCount, pinFresh+400, err)
+	}
+
+	// Verify SQLITE_FULL during FTS optimize still falls back to size-budget
+	// row deletion instead of wedging pruning indefinitely.
+	fullStore := openTestStore(t, t.TempDir(), 16<<20, 0)
+	for i := 0; i < 500; i++ {
+		u := uint64(i)
+		fullStore.Submit(Record{
+			Timestamp: now,
+			Level:     LevelInfo,
+			Component: ComponentScan,
+			Message:   fmt.Sprintf("full-disk-%04d-%08x-%08x-%s", i, u*2654435761, u*2246822519, strings.Repeat("x", 120)),
+		})
+	}
+	if err := fullStore.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fullStore.writeDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	var curPages int64
+	if err := fullStore.writeDB.QueryRow(`PRAGMA page_count`).Scan(&curPages); err != nil {
+		t.Fatal(err)
+	}
+	// Cap max_page_count with small headroom so FTS optimize (which merges all
+	// segments) hits SQLITE_FULL while deleting oldest rows + incremental_vacuum
+	// still succeeds and recovers the size budget.
+	if _, err := fullStore.writeDB.Exec(fmt.Sprintf(`PRAGMA max_page_count = %d`, curPages+16)); err != nil {
+		t.Fatal(err)
+	}
+	fullBudget := fullStore.storageBytes() - 16*1024
+	fullStore.limitsMu.Lock()
+	fullStore.maxTotalSizeBytes = fullBudget
+	fullStore.limitsMu.Unlock()
+	if err := fullStore.Prune(ctx); err != nil {
+		t.Fatalf("Prune() failed instead of falling back under tight max_page_count: %v", err)
+	}
+	if fullMeta, err := fullStore.Meta(ctx); err != nil || fullMeta.TotalCount >= 500 || fullMeta.StorageBytes > fullBudget || fullMeta.WriteHealth.FailedWrites == 0 {
+		t.Fatalf("expected fallback budget recovery + recorded optimize warning under SQLITE_FULL: meta=%+v budget=%d err=%v", fullMeta, fullBudget, err)
+	}
 }
 
 func TestStoreSubscribeAndExport(t *testing.T) {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/nianzhibai/91/backend/internal/localpath"
@@ -72,7 +74,77 @@ func ComputeContext(ctx context.Context, localDir string, refs []VideoAssetRef, 
 		out.Drives[id] = DriveUsage{}
 	}
 
-	seen := make(map[string]bool)
+	if len(refs) == 0 || len(allowed) == 0 {
+		return out, nil
+	}
+
+	cleanLocalDir := filepath.Clean(localDir)
+	absLocalDir, err := filepath.Abs(cleanLocalDir)
+	if err != nil {
+		absLocalDir = cleanLocalDir
+	}
+	cleanThumbsDir := filepath.Join(cleanLocalDir, "thumbs")
+	absThumbsDir := filepath.Join(absLocalDir, "thumbs")
+	cleanShortsBGDir := filepath.Join(cleanLocalDir, "thumbs-shorts-bg")
+	absShortsBGDir := filepath.Join(absLocalDir, "thumbs-shorts-bg")
+
+	thumbsIdx, err := scanFlatDir(ctx, absThumbsDir)
+	if err != nil {
+		return Usage{}, err
+	}
+	shortsBGIdx, err := scanFlatDir(ctx, absShortsBGDir)
+	if err != nil {
+		return Usage{}, err
+	}
+	localIdx, err := scanFlatDir(ctx, absLocalDir)
+	if err != nil {
+		return Usage{}, err
+	}
+
+	lookupSize := func(filePath string) (int64, bool, error) {
+		dir, base := filepath.Dir(filePath), filepath.Base(filePath)
+		switch {
+		case (dir == absThumbsDir || dir == cleanThumbsDir) && thumbsIdx.scanned:
+			return thumbsIdx.lookup(base)
+		case (dir == absShortsBGDir || dir == cleanShortsBGDir) && shortsBGIdx.scanned:
+			return shortsBGIdx.lookup(base)
+		case (dir == absLocalDir || dir == cleanLocalDir) && localIdx.scanned:
+			return localIdx.lookup(base)
+		default:
+			return regularFileSize(filePath)
+		}
+	}
+
+	type seenAssetKey struct {
+		driveID string
+		bucket  uint8
+		name    string
+	}
+	const (
+		bucketThumb    uint8 = 1
+		bucketShortsBG uint8 = 2
+		bucketLocal    uint8 = 3
+		bucketFallback uint8 = 4
+	)
+	var seen map[seenAssetKey]struct{}
+	recordUnique := func(driveID string, bucket uint8, name string, size int64) int64 {
+		if seen == nil {
+			seen = make(map[seenAssetKey]struct{}, min(len(refs), 1024))
+		}
+		key := seenAssetKey{driveID: driveID, bucket: bucket, name: foldDirEntryKey(name)}
+		if _, dup := seen[key]; dup {
+			return 0
+		}
+		seen[key] = struct{}{}
+		return size
+	}
+
+	fastThumbs := thumbsIdx.scanned && shortsBGIdx.scanned
+	hasThumbs := thumbsIdx.hasEntries()
+	hasShortsBG := shortsBGIdx.hasEntries()
+	anyThumbFiles := hasThumbs || hasShortsBG
+	hasLocalFiles := localIdx.hasEntries()
+
 	for _, ref := range refs {
 		if err := ctx.Err(); err != nil {
 			return Usage{}, err
@@ -80,33 +152,73 @@ func ComputeContext(ctx context.Context, localDir string, refs []VideoAssetRef, 
 		if ref.ID == "" || ref.DriveID == "" || !allowed[ref.DriveID] {
 			continue
 		}
-		driveUsage := out.Drives[ref.DriveID]
-		for _, thumbPath := range mediaasset.ThumbnailAssetPathCandidates(localDir, ref.ID) {
-			if size, exists, err := regularFileSize(thumbPath); err != nil {
-				return Usage{}, err
-			} else if exists {
-				key := ref.DriveID + "\x00thumb\x00" + thumbPath
-				if !seen[key] {
-					driveUsage.ThumbnailBytes += size
-					seen[key] = true
+		var thumbAdded, teaserAdded int64
+
+		if fastThumbs {
+			if anyThumbFiles {
+				safeThumb, legacyThumb := mediaasset.ThumbnailFilenameCandidates(ref.ID)
+				if hasThumbs {
+					if size, exists, err := thumbsIdx.lookup(safeThumb); err != nil {
+						return Usage{}, err
+					} else if exists {
+						thumbAdded += recordUnique(ref.DriveID, bucketThumb, safeThumb, size)
+					}
+					if legacyThumb != "" {
+						if size, exists, err := thumbsIdx.lookup(legacyThumb); err != nil {
+							return Usage{}, err
+						} else if exists {
+							thumbAdded += recordUnique(ref.DriveID, bucketThumb, legacyThumb, size)
+						}
+					}
+				}
+				if hasShortsBG {
+					if size, exists, err := shortsBGIdx.lookup(safeThumb); err != nil {
+						return Usage{}, err
+					} else if exists {
+						thumbAdded += recordUnique(ref.DriveID, bucketShortsBG, safeThumb, size)
+					}
+				}
+			}
+		} else {
+			for _, thumbPath := range mediaasset.ThumbnailAssetPathCandidates(localDir, ref.ID) {
+				if size, exists, err := lookupSize(thumbPath); err != nil {
+					return Usage{}, err
+				} else if exists {
+					thumbAdded += recordUnique(ref.DriveID, bucketFallback, thumbPath, size)
 				}
 			}
 		}
 
-		if previewPath, ok := localpath.Managed(localDir, ref.PreviewLocal); ok {
-			if size, exists, err := regularFileSize(previewPath); err != nil {
-				return Usage{}, err
-			} else if exists {
-				key := ref.DriveID + "\x00teaser\x00" + previewPath
-				if !seen[key] {
-					driveUsage.TeaserBytes += size
-					seen[key] = true
+		preview := strings.TrimSpace(ref.PreviewLocal)
+		if preview != "" {
+			if localIdx.scanned && preview != "." && preview != ".." && !strings.ContainsAny(preview, `/\`) {
+				if hasLocalFiles {
+					if size, exists, err := localIdx.lookup(preview); err != nil {
+						return Usage{}, err
+					} else if exists {
+						teaserAdded += recordUnique(ref.DriveID, bucketLocal, preview, size)
+					}
+				}
+			} else if previewPath, ok := localpath.Managed(absLocalDir, preview); ok {
+				if size, exists, err := lookupSize(previewPath); err != nil {
+					return Usage{}, err
+				} else if exists {
+					bucket, name := bucketFallback, previewPath
+					if filepath.Dir(previewPath) == absLocalDir {
+						bucket, name = bucketLocal, filepath.Base(previewPath)
+					}
+					teaserAdded += recordUnique(ref.DriveID, bucket, name, size)
 				}
 			}
 		}
 
-		driveUsage.TotalBytes = driveUsage.ThumbnailBytes + driveUsage.TeaserBytes
-		out.Drives[ref.DriveID] = driveUsage
+		if thumbAdded != 0 || teaserAdded != 0 {
+			driveUsage := out.Drives[ref.DriveID]
+			driveUsage.ThumbnailBytes += thumbAdded
+			driveUsage.TeaserBytes += teaserAdded
+			driveUsage.TotalBytes = driveUsage.ThumbnailBytes + driveUsage.TeaserBytes
+			out.Drives[ref.DriveID] = driveUsage
+		}
 	}
 
 	for _, driveUsage := range out.Drives {
@@ -115,6 +227,91 @@ func ComputeContext(ctx context.Context, localDir string, refs []VideoAssetRef, 
 	}
 	out.TotalBytes = out.ThumbnailBytes + out.TeaserBytes
 	return out, nil
+}
+
+type dirFileIndex struct {
+	scanned bool
+	files   map[string]int64
+	errs    map[string]error
+}
+
+func foldDirEntryKey(name string) string {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(name)
+	}
+	return name
+}
+
+func (idx dirFileIndex) hasEntries() bool {
+	return len(idx.files) > 0 || len(idx.errs) > 0
+}
+
+func (idx dirFileIndex) lookup(name string) (int64, bool, error) {
+	key := foldDirEntryKey(name)
+	if idx.errs != nil {
+		if err, ok := idx.errs[key]; ok {
+			return 0, false, err
+		}
+	}
+	size, ok := idx.files[key]
+	return size, ok, nil
+}
+
+func scanFlatDir(ctx context.Context, dir string) (dirFileIndex, error) {
+	if err := ctx.Err(); err != nil {
+		return dirFileIndex{}, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return dirFileIndex{scanned: true}, nil
+		}
+		// Fall back to per-file os.Stat if the directory cannot be listed.
+		return dirFileIndex{scanned: false}, nil
+	}
+	files := make(map[string]int64, len(entries))
+	var errs map[string]error
+	recordErr := func(key string, err error) {
+		if errs == nil {
+			errs = make(map[string]error)
+		}
+		errs[key] = err
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return dirFileIndex{}, err
+		}
+		typ := entry.Type()
+		if typ.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		key := foldDirEntryKey(name)
+		if typ&os.ModeSymlink != 0 {
+			info, statErr := os.Stat(filepath.Join(dir, name))
+			if statErr != nil {
+				if !os.IsNotExist(statErr) {
+					recordErr(key, statErr)
+				}
+				continue
+			}
+			if info.Mode().IsRegular() {
+				files[key] = info.Size()
+			}
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			if !os.IsNotExist(infoErr) {
+				recordErr(key, infoErr)
+			}
+			continue
+		}
+		if info.Mode().IsRegular() {
+			files[key] = info.Size()
+		}
+	}
+	return dirFileIndex{scanned: true, files: files, errs: errs}, nil
 }
 
 func regularFileSize(path string) (int64, bool, error) {

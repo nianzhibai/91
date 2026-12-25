@@ -176,7 +176,7 @@ func (h *Hardware) probeCandidates(ctx context.Context, candidates []*hardwareBa
 		link := &drives.StreamLink{URL: source}
 		err := gen.generateThumbnailAtOffset(probeCtx, link, filepath.Join(dir, "cover.jpg"), 0, &sourceColorRepair{})
 		if err == nil {
-			_, err = gen.generateSingleSegment(probeCtx, 0, 0, 0.4, true, segmentOutputs{thumbnail: true, signature: true}, link, &sourceColorRepair{})
+			_, err = gen.generateSingleSegment(probeCtx, 0, 0, 0.4, true, false, segmentOutputs{thumbnail: true, signature: true}, link, &sourceColorRepair{})
 		}
 		cancel()
 		if err == nil {

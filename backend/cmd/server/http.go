@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/andybalholm/brotli"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/nianzhibai/91/backend/internal/applog"
 	"github.com/nianzhibai/91/backend/internal/frontend"
+	"github.com/nianzhibai/91/backend/internal/httpapi"
 	"github.com/nianzhibai/91/backend/internal/requestmeta"
 )
 
@@ -35,6 +37,24 @@ const (
 const (
 	responseCompressionThreshold = 1024
 	responseBrotliQuality        = 4
+	responseBrotliLGWin          = 18 // 256 KiB window vs 4.26 MiB default: ~16x smaller per-encoder ring buffer
+)
+
+var (
+	brotliWriterPool = sync.Pool{
+		New: func() any {
+			return brotli.NewWriterOptions(io.Discard, brotli.WriterOptions{
+				Quality: responseBrotliQuality,
+				LGWin:   responseBrotliLGWin,
+			})
+		},
+	}
+	gzipWriterPool = sync.Pool{
+		New: func() any {
+			w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+			return w
+		},
+	}
 )
 
 var dynamicCompressibleContentTypes = map[string]struct{}{
@@ -200,7 +220,7 @@ func responseCompressionMiddleware(next http.Handler) http.Handler {
 
 		writer := &thresholdCompressionWriter{
 			ResponseWriter: w,
-			encoding:       negotiateResponseEncoding(r.Header.Values("Accept-Encoding")),
+			acceptEncoding: r.Header.Values("Accept-Encoding"),
 			status:         http.StatusOK,
 		}
 		next.ServeHTTP(writer, r)
@@ -214,13 +234,15 @@ func isMediaRoute(requestPath string) bool {
 
 type thresholdCompressionWriter struct {
 	http.ResponseWriter
-	buffer      bytes.Buffer
-	encoding    string
-	status      int
-	wroteHeader bool
-	committed   bool
-	target      io.Writer
-	closer      io.Closer
+	buffer         bytes.Buffer
+	acceptEncoding []string
+	encoding       string
+	status         int
+	wroteHeader    bool
+	committed      bool
+	target         io.Writer
+	brotliWriter   *brotli.Writer
+	gzipWriter     *gzip.Writer
 }
 
 func (w *thresholdCompressionWriter) Unwrap() http.ResponseWriter {
@@ -244,6 +266,15 @@ func (w *thresholdCompressionWriter) Write(payload []byte) (int, error) {
 	}
 	if !w.responseCanBeCompressed() {
 		if err := w.commit(false); err != nil {
+			return 0, err
+		}
+		return w.target.Write(payload)
+	}
+	// Fast path for single-write JSON/text payloads above threshold: commit
+	// directly and write payload straight to the compressor without copying
+	// into w.buffer first.
+	if w.buffer.Len() == 0 && len(payload) >= responseCompressionThreshold {
+		if err := w.commit(true); err != nil {
 			return 0, err
 		}
 		return w.target.Write(payload)
@@ -278,8 +309,19 @@ func (w *thresholdCompressionWriter) finish() error {
 			return err
 		}
 	}
-	if w.closer != nil {
-		return w.closer.Close()
+	if w.brotliWriter != nil {
+		err := w.brotliWriter.Close()
+		w.brotliWriter.Reset(io.Discard)
+		brotliWriterPool.Put(w.brotliWriter)
+		w.brotliWriter = nil
+		return err
+	}
+	if w.gzipWriter != nil {
+		err := w.gzipWriter.Close()
+		w.gzipWriter.Reset(io.Discard)
+		gzipWriterPool.Put(w.gzipWriter)
+		w.gzipWriter = nil
+		return err
 	}
 	return nil
 }
@@ -293,19 +335,19 @@ func (w *thresholdCompressionWriter) commit(compress bool) error {
 
 	if compress && w.responseCanBeCompressed() {
 		addHeaderToken(w.Header(), "Vary", "Accept-Encoding")
+		w.encoding = negotiateResponseEncoding(w.acceptEncoding)
 		switch w.encoding {
 		case "br":
-			encoder := brotli.NewWriterLevel(w.ResponseWriter, responseBrotliQuality)
+			encoder := brotliWriterPool.Get().(*brotli.Writer)
+			encoder.Reset(w.ResponseWriter)
 			w.target = encoder
-			w.closer = encoder
+			w.brotliWriter = encoder
 			w.Header().Set("Content-Encoding", "br")
 		case "gzip":
-			encoder, err := gzip.NewWriterLevel(w.ResponseWriter, gzip.BestSpeed)
-			if err != nil {
-				return err
-			}
+			encoder := gzipWriterPool.Get().(*gzip.Writer)
+			encoder.Reset(w.ResponseWriter)
 			w.target = encoder
-			w.closer = encoder
+			w.gzipWriter = encoder
 			w.Header().Set("Content-Encoding", "gzip")
 		}
 		if w.encoding != "" {
@@ -317,7 +359,8 @@ func (w *thresholdCompressionWriter) commit(compress bool) error {
 	if w.buffer.Len() == 0 {
 		return nil
 	}
-	_, err := io.Copy(w.target, &w.buffer)
+	_, err := w.target.Write(w.buffer.Bytes())
+	w.buffer.Reset()
 	return err
 }
 
@@ -337,52 +380,7 @@ func (w *thresholdCompressionWriter) responseCanBeCompressed() bool {
 }
 
 func negotiateResponseEncoding(values []string) string {
-	qualities := make(map[string]float64)
-	specified := make(map[string]bool)
-	for _, value := range values {
-		for _, item := range strings.Split(value, ",") {
-			parts := strings.Split(item, ";")
-			name := strings.ToLower(strings.TrimSpace(parts[0]))
-			if name == "" {
-				continue
-			}
-			quality := 1.0
-			for _, parameter := range parts[1:] {
-				key, raw, found := strings.Cut(strings.TrimSpace(parameter), "=")
-				if !found || !strings.EqualFold(strings.TrimSpace(key), "q") {
-					continue
-				}
-				parsed, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-				if err != nil || parsed < 0 || parsed > 1 {
-					quality = 0
-				} else {
-					quality = parsed
-				}
-			}
-			if !specified[name] || quality > qualities[name] {
-				qualities[name] = quality
-				specified[name] = true
-			}
-		}
-	}
-	qualityFor := func(name string) float64 {
-		if specified[name] {
-			return qualities[name]
-		}
-		if specified["*"] {
-			return qualities["*"]
-		}
-		return 0
-	}
-	brotliQuality := qualityFor("br")
-	gzipQuality := qualityFor("gzip")
-	if brotliQuality <= 0 && gzipQuality <= 0 {
-		return ""
-	}
-	if brotliQuality >= gzipQuality {
-		return "br"
-	}
-	return "gzip"
+	return httpapi.NegotiateEncoding(values)
 }
 
 func addHeaderToken(header http.Header, name, token string) {
@@ -538,6 +536,47 @@ func frontendHandler(dir string) http.HandlerFunc {
 	}
 }
 
+type frontendETagEntry struct {
+	info os.FileInfo
+	etag string
+}
+
+var (
+	frontendETagMu    sync.RWMutex
+	frontendETagCache = make(map[string]frontendETagEntry)
+)
+
+func cachedFrontendWeakETag(file *os.File, info os.FileInfo) (string, error) {
+	key := file.Name()
+
+	frontendETagMu.RLock()
+	entry, ok := frontendETagCache[key]
+	frontendETagMu.RUnlock()
+	if ok && entry.info != nil &&
+		os.SameFile(entry.info, info) &&
+		entry.info.Size() == info.Size() &&
+		entry.info.ModTime().Equal(info.ModTime()) {
+		return entry.etag, nil
+	}
+
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return "", err
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	etag := fmt.Sprintf(`W/"%x"`, hash.Sum(nil))
+
+	frontendETagMu.Lock()
+	if len(frontendETagCache) >= 512 {
+		clear(frontendETagCache)
+	}
+	frontendETagCache[key] = frontendETagEntry{info: info, etag: etag}
+	frontendETagMu.Unlock()
+	return etag, nil
+}
+
 func serveFrontendContent(w http.ResponseWriter, r *http.Request, requestPath string, file *os.File, info os.FileInfo) {
 	modified := info.ModTime()
 	if strings.HasPrefix(requestPath, "/assets/") {
@@ -546,18 +585,14 @@ func serveFrontendContent(w http.ResponseWriter, r *http.Request, requestPath st
 	} else {
 		// Stable URLs can switch to older files on rollback. Only content, not
 		// modification time, identifies the representation currently selected.
-		hash := sha256.New()
-		if _, err := io.Copy(hash, file); err != nil {
-			http.Error(w, "read frontend asset", http.StatusInternalServerError)
-			return
-		}
-		if _, err := file.Seek(0, io.SeekStart); err != nil {
+		etag, err := cachedFrontendWeakETag(file, info)
+		if err != nil {
 			http.Error(w, "read frontend asset", http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Cache-Control", frontendUnversionedAssetCacheControl)
 		// Compression can change the wire bytes without changing the content.
-		w.Header().Set("ETag", fmt.Sprintf(`W/"%x"`, hash.Sum(nil)))
+		w.Header().Set("ETag", etag)
 		// A zero time also ignores If-Modified-Since from previously cached pages.
 		modified = time.Time{}
 	}

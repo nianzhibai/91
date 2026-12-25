@@ -404,12 +404,16 @@ func moveOrCopyRestoreSource(source, destination, kind string) error {
 		if err != nil {
 			return err
 		}
-		if err := linkOrCopy(source, destination, info.Mode().Perm()); err != nil {
+		if err := linkOrCopyFile(source, destination, info.Mode().Perm(), true); err != nil {
 			return err
 		}
 		return os.Remove(source)
 	}
 	if err := copyDirectory(source, destination); err != nil {
+		return err
+	}
+	if err := syncExtractedTree(context.Background(), destination, nil); err != nil {
+		_ = os.RemoveAll(destination)
 		return err
 	}
 	return os.RemoveAll(source)
@@ -457,7 +461,7 @@ func copyDirectory(source, destination string) error {
 		if !info.Mode().IsRegular() {
 			return errors.New("backup: non-regular file appeared in restore staging")
 		}
-		return linkOrCopy(current, target, info.Mode().Perm())
+		return linkOrCopyFile(current, target, info.Mode().Perm(), syncExtractedFilesPerFile)
 	})
 	if err != nil {
 		return err

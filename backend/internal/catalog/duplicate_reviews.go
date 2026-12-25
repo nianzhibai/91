@@ -178,16 +178,57 @@ SELECT left_video_id, right_video_id, evidence, first_seen_at FROM duplicate_rev
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
+	if len(pending) == 0 {
+		return list, nil
+	}
+	// Batch-load all referenced videos in 1 IN query instead of 2*N GetVideo calls.
+	videoIDs := make([]string, 0, len(pending)*2)
+	seenIDs := make(map[string]struct{}, len(pending)*2)
+	for _, row := range pending {
+		if _, ok := seenIDs[row.left]; !ok {
+			seenIDs[row.left] = struct{}{}
+			videoIDs = append(videoIDs, row.left)
+		}
+		if _, ok := seenIDs[row.right]; !ok {
+			seenIDs[row.right] = struct{}{}
+			videoIDs = append(videoIDs, row.right)
+		}
+	}
+	args := make([]any, len(videoIDs))
+	for i, id := range videoIDs {
+		args[i] = id
+	}
+	vRows, err := c.db.QueryContext(ctx, `SELECT `+allVideoCols+` FROM videos WHERE id IN (`+placeholders(len(videoIDs))+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	videosByID := make(map[string]*Video, len(videoIDs))
+	for vRows.Next() {
+		v, err := scanVideo(vRows)
+		if err != nil {
+			vRows.Close()
+			return nil, err
+		}
+		videosByID[v.ID] = v
+	}
+	if err := vRows.Err(); err != nil {
+		vRows.Close()
+		return nil, err
+	}
+	_ = vRows.Close()
+
 	for _, row := range pending {
 		review := &DuplicateReview{FirstSeenAt: time.UnixMilli(row.firstSeen)}
 		if err := json.Unmarshal([]byte(row.evidence), &review.Evidence); err != nil {
 			return nil, fmt.Errorf("catalog: decode review evidence %s/%s: %w", row.left, row.right, err)
 		}
-		if review.Left, err = c.GetVideo(ctx, row.left); err != nil {
-			return nil, err
+		review.Left = videosByID[row.left]
+		if review.Left == nil {
+			return nil, sql.ErrNoRows
 		}
-		if review.Right, err = c.GetVideo(ctx, row.right); err != nil {
-			return nil, err
+		review.Right = videosByID[row.right]
+		if review.Right == nil {
+			return nil, sql.ErrNoRows
 		}
 		list.Items = append(list.Items, review)
 	}

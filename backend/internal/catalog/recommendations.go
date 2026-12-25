@@ -94,7 +94,9 @@ func scanRecommendationItem(scanner rowScanner) (*RecommendationItem, error) {
 	); err != nil {
 		return nil, err
 	}
-	_ = json.Unmarshal([]byte(badgesJSON), &v.Badges)
+	if badgesJSON != "" && badgesJSON != "[]" {
+		_ = json.Unmarshal([]byte(badgesJSON), &v.Badges)
+	}
 	if v.Badges == nil {
 		v.Badges = []string{}
 	}
@@ -106,7 +108,11 @@ func scanRecommendationItem(scanner rowScanner) (*RecommendationItem, error) {
 	}
 	v.PublishedAt = time.UnixMilli(publishedAt)
 	item.Summary = &v
-	_ = json.Unmarshal([]byte(tagsJSON), &item.Tags)
+	if tagsJSON != "" && tagsJSON != "[]" {
+		_ = json.Unmarshal([]byte(tagsJSON), &item.Tags)
+	} else {
+		item.Tags = []string{}
+	}
 	if createdAt > 0 {
 		item.CreatedAt = time.UnixMilli(createdAt)
 	}
@@ -231,15 +237,24 @@ func (c *Catalog) RecallRecommendationsByTags(
 		return count, rows.Err()
 	}
 
+	nonSelfDedup, err := c.hasNonSelfDedup(ctx)
+	if err != nil {
+		return nil, err
+	}
+	driveClause, driveArgs, err := c.recommendationDriveClause(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	if len(exactTagIDs) > 0 {
-		querySQL, args := tagRecallExactByIDsSQL(exactTagIDs, readyOnly, filter)
+		querySQL, args := tagRecallExactByIDsSQL(exactTagIDs, readyOnly, nonSelfDedup, driveClause, driveArgs, filter)
 		if _, err := consumeRows(querySQL, args...); err != nil {
 			return nil, err
 		}
 	}
 
 	for _, tagID := range broadTagIDs {
-		if err := c.scanBroadTagWindows(ctx, tagID, readyOnly, recentLimit, sampleLimit, rng, filter, consumeRows); err != nil {
+		if err := c.scanBroadTagWindows(ctx, tagID, readyOnly, nonSelfDedup, driveClause, driveArgs, recentLimit, sampleLimit, rng, filter, consumeRows); err != nil {
 			return nil, err
 		}
 	}
@@ -314,10 +329,33 @@ func (c *Catalog) tagExceedsExactScanLimit(ctx context.Context, tagID int64, lim
 
 const broadTagRowIDBoundsSQL = `SELECT (SELECT MIN(rowid) FROM video_tags WHERE tag_id = ?), (SELECT MAX(rowid) FROM video_tags WHERE tag_id = ?)`
 
+func (c *Catalog) hasNonSelfDedup(ctx context.Context) (bool, error) {
+	var has int
+	if err := c.db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM video_dedup_representatives WHERE representative_id != video_id)`).Scan(&has); err != nil {
+		return false, err
+	}
+	return has != 0, nil
+}
+
+// recommendationDriveClause returns an empty clause when every video belongs
+// to an active drive, otherwise a covering-index-friendly +videos.drive_id IN (...)
+// filter avoiding per-row correlated EXISTS (SELECT 1 FROM drives) probes.
+func (c *Catalog) recommendationDriveClause(ctx context.Context) (string, []any, error) {
+	clause, args, err := c.activeDriveFilter(ctx, c.db)
+	if err != nil || clause == "" {
+		return "", nil, err
+	}
+	return "+" + clause, args, nil
+}
+
 func (c *Catalog) scanBroadTagWindows(
 	ctx context.Context,
 	tagID int64,
 	readyOnly bool,
+	nonSelfDedup bool,
+	driveClause string,
+	driveArgs []any,
 	recentLimit int,
 	sampleLimit int,
 	rng *rand.Rand,
@@ -334,7 +372,7 @@ func (c *Catalog) scanBroadTagWindows(
 
 	// 1) Tail window over idx_video_tags_tag captures recently tagged/inserted items.
 	tailLimit := max(recentLimit*4, 96)
-	tailSQL, tailFilterArgs := broadTagRecallTailSQL(readyOnly, filter)
+	tailSQL, tailFilterArgs := broadTagRecallTailSQL(readyOnly, nonSelfDedup, driveClause, driveArgs, filter)
 	tailArgs := append([]any{tagID}, tailFilterArgs...)
 	tailArgs = append(tailArgs, tailLimit)
 	tailGot, err := consume(tailSQL, tailArgs...)
@@ -351,8 +389,8 @@ func (c *Catalog) scanBroadTagWindows(
 	// 2) Random rowid pivot windows reach older back-catalog entries in O(1) per window.
 	span := maxRowID.Int64 - minRowID.Int64 + 1
 	perWindow := max(sampleLimit*2, 48)
-	windowSQL, windowFilterArgs := broadTagRecallWindowSQL(readyOnly, false, filter)
-	wrapSQL, wrapFilterArgs := broadTagRecallWindowSQL(readyOnly, true, filter)
+	windowSQL, windowFilterArgs := broadTagRecallWindowSQL(readyOnly, nonSelfDedup, driveClause, driveArgs, false, filter)
+	wrapSQL, wrapFilterArgs := broadTagRecallWindowSQL(readyOnly, nonSelfDedup, driveClause, driveArgs, true, filter)
 	for w := 0; w < tagRecallBroadWindows; w++ {
 		var offset int64
 		if rng != nil {
@@ -378,27 +416,44 @@ func (c *Catalog) scanBroadTagWindows(
 	return nil
 }
 
-func tagRecallVisibleWhere(readyOnly bool, filter RecallUserFilter) (string, []any) {
+func tagRecallVisibleWhere(readyOnly bool, driveClause string, driveArgs []any, filter RecallUserFilter) (string, []any) {
 	where := []string{
+		"videos.is_canonical = 1",
 		"COALESCE(videos.hidden, 0) = 0",
-		activeDriveWhereSQL,
-		uniqueVideoWhereSQL,
 	}
+	var args []any
 	if readyOnly {
-		where = append(where, "COALESCE(videos.thumbnail_url, '') != ''")
+		// Match idx_videos_canonical_id_ready's expression column directly so
+		// tag recall stays a covering index-only join without table heap reads.
+		where = append(where, "CASE WHEN COALESCE(videos.thumbnail_url, '') != '' THEN 1 ELSE 0 END = 1")
 	}
-	where, args := appendRecallUserFilter(where, nil, filter, false)
+	if driveClause != "" {
+		where = append(where, driveClause)
+		args = append(args, driveArgs...)
+	}
+	where, args = appendRecallUserFilter(where, args, filter, false)
 	return strings.Join(where, " AND "), args
 }
 
-func tagRecallExactByIDsSQL(tagIDs []int64, readyOnly bool, filter RecallUserFilter) (string, []any) {
+func tagRecallExactByIDsSQL(tagIDs []int64, readyOnly, nonSelfDedup bool, driveClause string, driveArgs []any, filter RecallUserFilter) (string, []any) {
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(tagIDs)), ",")
 	args := make([]any, len(tagIDs))
 	for i, id := range tagIDs {
 		args[i] = id
 	}
-	visibleWhere, filterArgs := tagRecallVisibleWhere(readyOnly, filter)
+	visibleWhere, filterArgs := tagRecallVisibleWhere(readyOnly, driveClause, driveArgs, filter)
 	args = append(args, filterArgs...)
+	if !nonSelfDedup {
+		// Every canonical video represents only itself: probe the covering
+		// idx_videos_canonical_id_ready directly from idx_video_tags_tag_video
+		// with zero videos heap lookups.
+		return `
+SELECT videos.id, videos.published_at
+  FROM video_tags vt
+  CROSS JOIN videos ON videos.id = vt.video_id
+ WHERE vt.tag_id IN (` + placeholders + `)
+   AND ` + visibleWhere, args
+	}
 	querySQL := `
 SELECT videos.id, videos.published_at
   FROM video_tags vt
@@ -412,8 +467,18 @@ SELECT videos.id, videos.published_at
 	return querySQL, args
 }
 
-func broadTagRecallTailSQL(readyOnly bool, filter RecallUserFilter) (string, []any) {
-	visibleWhere, filterArgs := tagRecallVisibleWhere(readyOnly, filter)
+func broadTagRecallTailSQL(readyOnly, nonSelfDedup bool, driveClause string, driveArgs []any, filter RecallUserFilter) (string, []any) {
+	visibleWhere, filterArgs := tagRecallVisibleWhere(readyOnly, driveClause, driveArgs, filter)
+	if !nonSelfDedup {
+		return `
+SELECT videos.id, videos.published_at
+  FROM video_tags vt
+  CROSS JOIN videos ON videos.id = vt.video_id
+ WHERE vt.tag_id = ?
+   AND ` + visibleWhere + `
+ ORDER BY vt.rowid DESC
+ LIMIT ?`, filterArgs
+	}
 	return `
 SELECT videos.id, videos.published_at
   FROM video_tags vt
@@ -428,12 +493,23 @@ SELECT videos.id, videos.published_at
  LIMIT ?`, filterArgs
 }
 
-func broadTagRecallWindowSQL(readyOnly bool, wrap bool, filter RecallUserFilter) (string, []any) {
+func broadTagRecallWindowSQL(readyOnly, nonSelfDedup bool, driveClause string, driveArgs []any, wrap bool, filter RecallUserFilter) (string, []any) {
 	op := ">="
 	if wrap {
 		op = "<"
 	}
-	visibleWhere, filterArgs := tagRecallVisibleWhere(readyOnly, filter)
+	visibleWhere, filterArgs := tagRecallVisibleWhere(readyOnly, driveClause, driveArgs, filter)
+	if !nonSelfDedup {
+		return `
+SELECT videos.id, videos.published_at
+  FROM video_tags vt
+  CROSS JOIN videos ON videos.id = vt.video_id
+ WHERE vt.tag_id = ?
+   AND vt.rowid ` + op + ` ?
+   AND ` + visibleWhere + `
+ ORDER BY vt.rowid ASC
+ LIMIT ?`, filterArgs
+	}
 	return `
 SELECT videos.id, videos.published_at
   FROM video_tags vt
@@ -559,7 +635,11 @@ func (c *Catalog) RecallRecommendationsByAuthor(
 		return nil, nil
 	}
 	excludeSet := makeExcludeSet(excludeIDs)
-	baseWhere, baseArgs := authorRecallFilter(author, readyOnly)
+	driveClause, driveArgs, err := c.recommendationDriveClause(ctx)
+	if err != nil {
+		return nil, err
+	}
+	baseWhere, baseArgs := authorRecallFilter(author, readyOnly, driveClause, driveArgs)
 	baseWhere, baseArgs = appendRecallUserFilter(baseWhere, baseArgs, filter, false)
 	whereSQL := strings.Join(baseWhere, " AND ")
 
@@ -623,6 +703,13 @@ func (c *Catalog) RecallRecommendationsBySiblingDirectory(
 	parentDirPrefix = strings.Trim(strings.TrimSpace(parentDirPrefix), "/")
 	excludeDirPath = strings.Trim(strings.TrimSpace(excludeDirPath), "/")
 	if driveID == "" || parentDirPrefix == "" || limit <= 0 {
+		return nil, nil
+	}
+	active, err := c.isActiveDrive(ctx, driveID)
+	if err != nil {
+		return nil, err
+	}
+	if !active {
 		return nil, nil
 	}
 
@@ -747,7 +834,7 @@ func siblingDirectoryExactFilter(
 	parentID string,
 	readyOnly bool,
 ) ([]string, []any) {
-	where := recommendationBaseFilter(readyOnly)
+	where := recommendationBaseFilterFast(readyOnly, "")
 	where = append(where,
 		"videos.drive_id = ?",
 		"videos.dir_path != ''",
@@ -765,13 +852,16 @@ func siblingDirectoryExactFilter(
 // term repeats idx_videos_canonical_author's partial-index predicate: SQLite
 // only uses a partial index when the query states its WHERE terms, and cannot
 // infer them from author = ?.
-func authorRecallFilter(author string, readyOnly bool) ([]string, []any) {
-	where := recommendationBaseFilter(readyOnly)
+func authorRecallFilter(author string, readyOnly bool, driveClause string, driveArgs []any) ([]string, []any) {
+	where := recommendationBaseFilterFast(readyOnly, driveClause)
 	where = append(where,
 		"COALESCE(videos.author, '') != ''",
 		"videos.author COLLATE NOCASE = ?",
 	)
-	return where, []any{author}
+	args := make([]any, 0, len(driveArgs)+1)
+	args = append(args, driveArgs...)
+	args = append(args, author)
+	return where, args
 }
 
 // latestRecommendationItemsSQL selects the newest recommendation items
@@ -795,8 +885,12 @@ func (c *Catalog) RecallRecommendationsRandom(
 	if limit <= 0 {
 		return nil, nil
 	}
-	whereSQL := strings.Join(recommendationBaseFilter(readyOnly), " AND ")
-	return c.sampleRecommendationItemsByRowID(ctx, whereSQL, nil, limit, 3, makeExcludeSet(excludeIDs), nil, rng)
+	driveClause, driveArgs, err := c.recommendationDriveClause(ctx)
+	if err != nil {
+		return nil, err
+	}
+	whereSQL := strings.Join(recommendationBaseFilterFast(readyOnly, driveClause), " AND ")
+	return c.sampleRecommendationItemsByRowID(ctx, whereSQL, driveArgs, limit, 3, makeExcludeSet(excludeIDs), nil, rng)
 }
 
 // HydrateRecommendationItemTags enriches recalled items with all effective tags
@@ -842,6 +936,10 @@ func (c *Catalog) HydrateRecommendationItemTags(ctx context.Context, items []*Re
 // the tag labels of every visible video it represents, so recommendation
 // scoring sees tags assigned to any deduplicated copy.
 func (c *Catalog) projectedTagsByRepresentative(ctx context.Context, representativeIDs []string) (map[string][]string, error) {
+	nonSelfDedup, err := c.hasNonSelfDedup(ctx)
+	if err != nil {
+		return nil, err
+	}
 	const chunkSize = 200
 	projected := make(map[string][]string, len(representativeIDs))
 	for start := 0; start < len(representativeIDs); start += chunkSize {
@@ -851,14 +949,26 @@ func (c *Catalog) projectedTagsByRepresentative(ctx context.Context, representat
 		for i, id := range chunk {
 			args[i] = id
 		}
-		rows, err := c.db.QueryContext(ctx, `
+		var querySQL string
+		if !nonSelfDedup {
+			querySQL = `
+SELECT vt.video_id, t.label
+  FROM video_tags vt
+  JOIN tags t ON t.id = vt.tag_id
+  JOIN videos tagged ON tagged.id = vt.video_id
+ WHERE vt.video_id IN (` + placeholders + `)
+   AND COALESCE(tagged.hidden, 0) = 0`
+		} else {
+			querySQL = `
 SELECT DISTINCT representative.representative_id, t.label
   FROM video_dedup_representatives representative
   JOIN videos tagged ON tagged.id = representative.video_id
   JOIN video_tags vt ON vt.video_id = tagged.id
   JOIN tags t ON t.id = vt.tag_id
- WHERE representative.representative_id IN (`+placeholders+`)
-   AND COALESCE(tagged.hidden, 0) = 0`, args...)
+ WHERE representative.representative_id IN (` + placeholders + `)
+   AND COALESCE(tagged.hidden, 0) = 0`
+		}
+		rows, err := c.db.QueryContext(ctx, querySQL, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -983,6 +1093,20 @@ func recommendationBaseFilter(readyOnly bool) []string {
 		"COALESCE(videos.hidden, 0) = 0",
 		activeDriveWhereSQL,
 		uniqueVideoWhereSQL,
+	}
+	if readyOnly {
+		where = append(where, "COALESCE(videos.thumbnail_url, '') != ''")
+	}
+	return where
+}
+
+func recommendationBaseFilterFast(readyOnly bool, driveClause string) []string {
+	where := []string{
+		"COALESCE(videos.hidden, 0) = 0",
+		uniqueVideoWhereSQL,
+	}
+	if driveClause != "" {
+		where = append(where, driveClause)
 	}
 	if readyOnly {
 		where = append(where, "COALESCE(videos.thumbnail_url, '') != ''")

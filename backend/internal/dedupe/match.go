@@ -30,8 +30,10 @@ func ExactKeys(c Candidate) []ExactKey {
 	if hash := NormalizeHash(c.ContentHash); hash != "" {
 		keys = append(keys, ExactKey{Reason: ReasonContentHash, Value: hash})
 	}
-	if sampled := NormalizeHash(c.SampledSHA256); IsCurrentFingerprint(sampled) && c.Size > 0 {
-		keys = append(keys, ExactKey{Reason: ReasonSampledSHA256, Value: sampledKey(c.Size, sampled)})
+	if c.Size > 0 {
+		if sampled := NormalizeHash(c.SampledSHA256); strings.HasPrefix(sampled, SampledFingerprintPrefix) {
+			keys = append(keys, ExactKey{Reason: ReasonSampledSHA256, Value: sampledKey(c.Size, sampled)})
+		}
 	}
 	return keys
 }
@@ -60,7 +62,7 @@ const DurationToleranceSeconds = 2
 // SignatureEligible reports whether a candidate is long enough for its
 // signature verdict to be trusted.
 func SignatureEligible(c Candidate) bool {
-	return time.Duration(c.DurationSeconds)*time.Second >= mediasig.MinDuration
+	return c.DurationSeconds > 0 && time.Duration(c.DurationSeconds)*time.Second >= mediasig.MinDuration
 }
 
 // MatchSignature compares the perceptual signatures of two candidates whose

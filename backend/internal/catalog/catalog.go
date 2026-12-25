@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -28,6 +31,10 @@ type Catalog struct {
 	db          *sql.DB
 	driveEvents driveevents.Hub
 
+	// catalogVersion increments on every video/drive/tag/reaction write made
+	// through Catalog so deterministic feed caches can skip full SQL re-queries.
+	catalogVersion atomic.Uint64
+
 	// matcher 缓存：按 settings 里的规则版本号失效。标签创建/修改/删除都会
 	// bump 版本；Matcher() 每次调用只多花一条单行 SELECT。
 	matcherMu      sync.Mutex
@@ -37,6 +44,14 @@ type Catalog struct {
 	// tagMaintenanceMu serializes rule edits with full-library maintenance so a
 	// matcher built from an older rule set cannot overwrite a just-edited tag.
 	tagMaintenanceMu sync.Mutex
+}
+
+// CatalogVersion returns a monotonic counter incremented on local catalog mutations.
+func (c *Catalog) CatalogVersion() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.catalogVersion.Load()
 }
 
 // WriteBarrier owns a database connection with a BEGIN IMMEDIATE transaction.
@@ -61,36 +76,90 @@ func Open(path string) (*Catalog, error) {
 	// Reserve the writer before a read-modify-write transaction takes a snapshot.
 	// Deferred transactions can fail on promotion with SQLITE_BUSY even with a
 	// busy timeout. Read-only transactions and ordinary WAL reads stay concurrent.
-	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
+	// Retain SQLite WAL default synchronous=FULL so acknowledged security and
+	// blacklist commits remain durable across sudden power loss; cache_size=-16000
+	// gives 16 MiB per conn, temp_store=MEMORY avoids spilling sorts to disk,
+	// mmap_size shares OS page cache, and busy_timeout(15000) prevents writer
+	// starvation under heavy concurrent scans.
+	dsn := path + "?_pragma=busy_timeout(15000)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(268435456)&_pragma=wal_autocheckpoint(4000)&_txlock=immediate"
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
+	}
+	db.SetMaxIdleConns(4)
+	db.SetMaxOpenConns(16)
+
+	c := &Catalog{db: db}
+	ctx := context.Background()
+
+	// Fast-open probe: inspect journal_mode, schema_version, and saved DDL
+	// state in one read-only SQLite query so restarting an up-to-date catalog
+	// avoids multiple PRAGMA roundtrips and full DDL re-execution.
+	var (
+		journalMode   string
+		schemaVersion int64
+		savedState    string
+	)
+	fastOpenReady := false
+	if err := db.QueryRowContext(ctx, `
+SELECT (SELECT journal_mode FROM pragma_journal_mode),
+       (SELECT schema_version FROM pragma_schema_version),
+       COALESCE((SELECT value FROM settings WHERE key = ?), '')`,
+		catalogSchemaDDLStateKey).Scan(&journalMode, &schemaVersion, &savedState); err == nil {
+		if strings.EqualFold(journalMode, "wal") && savedState != "" && savedState == formatSchemaDDLToken(schemaVersion) {
+			fastOpenReady = true
+		}
+	}
+
+	if fastOpenReady {
+		if err := c.migrateFast(ctx); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("migrate catalog: %w", err)
+		}
+		return c, nil
+	}
+
+	if journalMode == "" {
+		if err := db.QueryRow(`PRAGMA journal_mode`).Scan(&journalMode); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("inspect journal mode: %w", err)
+		}
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		if _, err := db.Exec(`PRAGMA journal_mode=WAL`); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("enable WAL mode: %w", err)
+		}
 	}
 	if _, err := db.Exec(schemaSQL); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
-	c := &Catalog{db: db}
-	if err := c.migrateImports(context.Background()); err != nil {
+	if err := c.migrateImports(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate imports: %w", err)
 	}
-	if err := c.migrate(context.Background()); err != nil {
+	if err := c.migrate(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate catalog: %w", err)
 	}
-	if err := c.migrateTelegramVideoDirectories(context.Background()); err != nil {
+	if err := c.saveSchemaDDLState(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("record schema state: %w", err)
+	}
+	if err := c.migrateTelegramVideoDirectories(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate Telegram directories: %w", err)
 	}
-	if err := c.migrateAdminSetup(context.Background()); err != nil {
+	if err := c.migrateAdminSetup(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate administrator setup: %w", err)
 	}
-	if err := c.migrateUserVideoReactions(context.Background()); err != nil {
+	if err := c.migrateUserVideoReactions(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate user video reactions: %w", err)
 	}
-	if err := c.migrateUserVideoSeen(context.Background()); err != nil {
+	if err := c.migrateUserVideoSeen(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate user video seen: %w", err)
 	}
@@ -244,8 +313,15 @@ func (c *Catalog) UpsertVideo(ctx context.Context, v *Video) error {
 	existed := c.videoExists(ctx, v.ID)
 	storedTags, err := upsertVideoRow(ctx, c.db, v)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			// Autocommit SQLite statements can commit right before the driver's
+			// context watcher reports cancellation; bump conservatively so
+			// CatalogVersion-keyed caches never retain pre-write state.
+			c.catalogVersion.Add(1)
+		}
 		return err
 	}
+	c.catalogVersion.Add(1)
 	c.driveEvents.Notify("", false, driveevents.MediaChanged)
 	if !existed {
 		if len(storedTags) > 0 {
@@ -315,15 +391,17 @@ func upsertVideoRow(ctx context.Context, exec videoRowExecer, v *Video) ([]strin
 		v.PreviewUpdatedAt = time.Time{}
 	}
 
+	dirPath, _ := computeVideoDirPath(v)
+
 	_, err := exec.ExecContext(ctx, `
 INSERT INTO videos (
-  id, drive_id, file_id, file_name, content_hash, source_mod_time, sampled_sha256, fingerprint_status, fingerprint_error, parent_id, ancestor_dir_ids, ancestor_dir_names, dir_name, title, author, tags,
+  id, drive_id, file_id, file_name, content_hash, source_mod_time, sampled_sha256, fingerprint_status, fingerprint_error, parent_id, ancestor_dir_ids, ancestor_dir_names, dir_name, dir_path, title, author, tags,
 	  duration_seconds, size_bytes, ext, thumbnail_url, thumbnail_updated_at, thumbnail_status, thumbnail_source,
 	  preview_file_id, preview_local, preview_updated_at, preview_status,
 	  views, last_viewed_at, favorites, comments, likes, last_liked_at, dislikes,
 	  hidden, badges, published_at, created_at, updated_at
 	) VALUES (
-	  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+	  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 	  ?, ?, ?, ?, ?, CASE WHEN COALESCE(?, '') != '' THEN 'ready' ELSE 'pending' END, ?,
 	  ?, ?, ?, ?,
 	  ?, ?, ?, ?, ?, ?, ?,
@@ -398,7 +476,7 @@ ON CONFLICT(id) DO UPDATE SET
 	  badges          = excluded.badges,
   updated_at      = excluded.updated_at
 `,
-		v.ID, v.DriveID, v.FileID, v.FileName, v.ContentHash, v.SourceModTime, v.SampledSHA256, fingerprintStatus, v.FingerprintError, v.ParentID, ancestorDirIDsJSON, ancestorDirNamesJSON, v.DirName, v.Title, v.Author, string(tagsJSON),
+		v.ID, v.DriveID, v.FileID, v.FileName, v.ContentHash, v.SourceModTime, v.SampledSHA256, fingerprintStatus, v.FingerprintError, v.ParentID, ancestorDirIDsJSON, ancestorDirNamesJSON, v.DirName, dirPath, v.Title, v.Author, string(tagsJSON),
 		v.DurationSeconds, v.Size, v.Ext, v.ThumbnailURL, thumbnailUpdatedAt, v.ThumbnailURL, v.thumbnailSourceState(),
 		v.PreviewFileID, v.PreviewLocal, previewUpdatedAt, nullableStatus(v.PreviewStatus),
 		v.Views, unixMilliOrZero(v.LastViewedAt), v.Favorites, v.Comments, v.Likes, unixMilliOrZero(v.LastLikedAt), v.Dislikes,
@@ -626,6 +704,7 @@ func (c *Catalog) IncrementView(ctx context.Context, id string) (int, error) {
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	c.catalogVersion.Add(1)
 	return views, nil
 }
 
@@ -692,11 +771,15 @@ func (c *Catalog) updateVideoRow(ctx context.Context, id string, source *Video, 
 	where, match := videoRowWhere(id, source)
 	res, err := c.db.ExecContext(ctx, "UPDATE videos SET "+setSQL+" WHERE "+where, append(args, match...)...)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			c.catalogVersion.Add(1)
+		}
 		return err
 	}
 	if count, err := res.RowsAffected(); err == nil && count == 0 {
 		return sql.ErrNoRows
 	}
+	c.catalogVersion.Add(1)
 	return nil
 }
 
@@ -837,21 +920,58 @@ type TagStat struct {
 }
 
 func (c *Catalog) CountTags(ctx context.Context, labels []string) ([]TagStat, error) {
-	out := make([]TagStat, 0, len(labels))
+	if len(labels) == 0 {
+		return []TagStat{}, nil
+	}
+	unique := make([]string, 0, len(labels))
+	seen := make(map[string]struct{}, len(labels))
 	for _, label := range labels {
-		var count int
-		if err := c.db.QueryRowContext(ctx,
-			`SELECT COUNT(*)
-			 FROM video_tags vt
-			 JOIN tags t ON t.id = vt.tag_id
-			 JOIN videos v ON v.id = vt.video_id
-			 WHERE t.label = ? COLLATE NOCASE
-			   AND COALESCE(v.hidden, 0) = 0`,
-			label,
-		).Scan(&count); err != nil {
+		key := strings.ToLower(label)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		unique = append(unique, label)
+	}
+	counts := make(map[string]int, len(unique))
+	const chunkSize = 500
+	for start := 0; start < len(unique); start += chunkSize {
+		chunk := unique[start:min(start+chunkSize, len(unique))]
+		args := make([]any, len(chunk))
+		for i, label := range chunk {
+			args[i] = label
+		}
+		rows, err := c.db.QueryContext(ctx,
+			`SELECT t.label, COUNT(*)
+			   FROM tags t
+			   JOIN video_tags vt ON vt.tag_id = t.id
+			   JOIN videos v ON v.id = vt.video_id
+			  WHERE t.label COLLATE NOCASE IN (`+placeholders(len(chunk))+`)
+			    AND COALESCE(v.hidden, 0) = 0
+			  GROUP BY t.id, t.label`,
+			args...,
+		)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, TagStat{Label: label, Count: count})
+		for rows.Next() {
+			var label string
+			var count int
+			if err := rows.Scan(&label, &count); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			counts[strings.ToLower(label)] = count
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	out := make([]TagStat, len(labels))
+	for i, label := range labels {
+		out[i] = TagStat{Label: label, Count: counts[strings.ToLower(label)]}
 	}
 	return out, nil
 }
@@ -1074,6 +1194,24 @@ func (c *Catalog) GetVideo(ctx context.Context, id string) (*Video, error) {
 	return scanVideo(row)
 }
 
+// GetVideoByPublicID loads a live video directly in one query and falls back
+// to merged_videos alias resolution only when id is absent from videos.
+func (c *Catalog) GetVideoByPublicID(ctx context.Context, id string) (*Video, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, sql.ErrNoRows
+	}
+	v, err := c.GetVideo(ctx, id)
+	if err == nil || !errors.Is(err, sql.ErrNoRows) {
+		return v, err
+	}
+	resolvedID, err := c.ResolveVideoID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return c.GetVideo(ctx, resolvedID)
+}
+
 // ListVideosByDriveFileID includes migrated rows sharing a physical file.
 // Each needs the same source observation, even before maintenance merges them.
 func (c *Catalog) ListVideosByDriveFileID(ctx context.Context, driveID, fileID string) ([]*Video, error) {
@@ -1110,6 +1248,19 @@ func (c *Catalog) listDriveVideos(ctx context.Context, driveID, fileID string) (
 	return out, rows.Err()
 }
 
+func (c *Catalog) isActiveDrive(ctx context.Context, driveID string) (bool, error) {
+	if driveID == "local-upload" || driveID == TelegramLocalDriveID {
+		return true, nil
+	}
+	var active int
+	if err := c.db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM drives WHERE id = ?) OR NOT EXISTS(SELECT 1 FROM drives)`,
+		driveID).Scan(&active); err != nil {
+		return false, err
+	}
+	return active != 0, nil
+}
+
 // ListVisibleVideosByDirectory returns the public videos stored beside the
 // current video. A directory identity is scoped by drive: provider folder IDs
 // are not globally unique. Empty parent IDs are deliberately rejected because
@@ -1121,13 +1272,19 @@ func (c *Catalog) ListVisibleVideosByDirectory(ctx context.Context, driveID, par
 	if driveID == "" || parentID == "" {
 		return []*Video{}, nil
 	}
+	active, err := c.isActiveDrive(ctx, driveID)
+	if err != nil {
+		return nil, err
+	}
+	if !active {
+		return []*Video{}, nil
+	}
 	rows, err := c.db.QueryContext(ctx,
 		`SELECT `+allVideoCols+` FROM videos
 		 WHERE videos.drive_id = ?
 		   AND videos.parent_id = ?
-		   AND COALESCE(videos.hidden, 0) = 0
-		   AND `+activeDriveWhereSQL+`
-		   AND `+uniqueVideoWhereSQL,
+		   AND videos.is_canonical = 1
+		   AND COALESCE(videos.hidden, 0) = 0`,
 		driveID, parentID)
 	if err != nil {
 		return nil, err
@@ -1152,6 +1309,13 @@ func (c *Catalog) ListVisibleVideoCollectionOrderByDirectory(ctx context.Context
 	if driveID == "" || parentID == "" {
 		return []VideoCollectionOrderItem{}, nil
 	}
+	active, err := c.isActiveDrive(ctx, driveID)
+	if err != nil {
+		return nil, err
+	}
+	if !active {
+		return []VideoCollectionOrderItem{}, nil
+	}
 	rows, err := c.db.QueryContext(ctx,
 		`SELECT videos.id,
 		        COALESCE(videos.file_name, ''),
@@ -1161,9 +1325,8 @@ func (c *Catalog) ListVisibleVideoCollectionOrderByDirectory(ctx context.Context
 		   FROM videos
 		  WHERE videos.drive_id = ?
 		    AND videos.parent_id = ?
-		    AND COALESCE(videos.hidden, 0) = 0
-		    AND `+activeDriveWhereSQL+`
-		    AND `+uniqueVideoWhereSQL,
+		    AND videos.is_canonical = 1
+		    AND COALESCE(videos.hidden, 0) = 0`,
 		driveID, parentID)
 	if err != nil {
 		return nil, err
@@ -1217,11 +1380,21 @@ func (c *Catalog) ListVideosByIDPrefix(ctx context.Context, prefix string) ([]*V
 	if prefix == "" {
 		return nil, fmt.Errorf("catalog: list videos by id prefix: empty prefix")
 	}
-	rows, err := c.db.QueryContext(ctx,
-		`SELECT `+allVideoCols+` FROM videos
-		 WHERE SUBSTR(id, 1, LENGTH(?)) = ?
-		 ORDER BY created_at ASC, id ASC`,
-		prefix, prefix)
+	var rows *sql.Rows
+	var err error
+	if upper, ok := binaryPrefixUpperBound(prefix); ok {
+		rows, err = c.db.QueryContext(ctx,
+			`SELECT `+allVideoCols+` FROM videos
+			 WHERE id >= ? AND id < ?
+			 ORDER BY created_at ASC, id ASC`,
+			prefix, upper)
+	} else {
+		rows, err = c.db.QueryContext(ctx,
+			`SELECT `+allVideoCols+` FROM videos
+			 WHERE SUBSTR(id, 1, LENGTH(?)) = ?
+			 ORDER BY created_at ASC, id ASC`,
+			prefix, prefix)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1559,12 +1732,10 @@ func deleteVideoRowTx(ctx context.Context, tx *sql.Tx, id string) error {
 func deleteDriveScanMissForVideoTx(ctx context.Context, tx *sql.Tx, videoID string) error {
 	_, err := tx.ExecContext(ctx, `
 DELETE FROM drive_scan_misses
- WHERE EXISTS (
-       SELECT 1
+ WHERE (drive_id, file_id) = (
+       SELECT drive_id, file_id
          FROM videos
-        WHERE videos.id = ?
-          AND videos.drive_id = drive_scan_misses.drive_id
-          AND videos.file_id = drive_scan_misses.file_id
+        WHERE id = ?
  )`, videoID)
 	return err
 }
@@ -2630,7 +2801,7 @@ type videoListQuery struct {
 // Both paginated responses and cursor-feed snapshots must use this exact query;
 // otherwise the two views can silently disagree about which videos are visible
 // or how ties are ordered.
-func buildVideoListQuery(p ListParams) videoListQuery {
+func buildVideoListQuery(p ListParams, activeDriveClause string, activeDriveArgs []any) videoListQuery {
 	var where []string
 	var args []any
 	keyword := strings.TrimSpace(p.Keyword)
@@ -2652,13 +2823,13 @@ func buildVideoListQuery(p ListParams) videoListQuery {
 		where = append(where, "videos.id IN ("+telegramVideoIDsSQL+")")
 	}
 	if crawlerID := strings.TrimSpace(p.CrawlerID); crawlerID != "" {
-		where = append(where, `EXISTS (
-			SELECT 1
+		where = append(where, `videos.id IN (
+			SELECT crawler_source.canonical_video_id
 			  FROM crawler_seen_sources AS crawler_source
 			 WHERE crawler_source.kind = 'scriptcrawler'
 			   AND crawler_source.drive_id = ?
 			   AND crawler_source.status = 'imported'
-			   AND crawler_source.canonical_video_id = videos.id
+			   AND crawler_source.canonical_video_id != ''
 		)`)
 		args = append(args, crawlerID)
 	}
@@ -2692,7 +2863,18 @@ func buildVideoListQuery(p ListParams) videoListQuery {
 		where = append(where, "videos.likes > 0")
 	}
 	where = append(where, "COALESCE(hidden, 0) = 0")
-	where = append(where, activeDriveWhereSQL)
+	if activeDriveClause != "" {
+		// When no explicit DriveID filter is set, prefixing drive_id with unary '+'
+		// prevents SQLite from choosing a drive_id-leading index + TEMP B-TREE sort
+		// over the ORDER BY covering indexes (idx_videos_canonical_hot/recent/latest),
+		// while still reading drive_id directly from those covering indexes.
+		if p.DriveID == "" && strings.HasPrefix(activeDriveClause, "videos.drive_id IN (") {
+			where = append(where, "+"+activeDriveClause)
+		} else {
+			where = append(where, activeDriveClause)
+		}
+		args = append(args, activeDriveArgs...)
+	}
 	where = append(where, uniqueVideoWhereSQL)
 
 	whereSQL := " WHERE " + strings.Join(where, " AND ")
@@ -2729,13 +2911,24 @@ func (c *Catalog) ListVideos(ctx context.Context, p ListParams) ([]*Video, int, 
 	if p.Page <= 0 {
 		p.Page = 1
 	}
-	query := buildVideoListQuery(p)
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
+
+	driveClause, driveArgs, err := c.activeDriveFilter(ctx, tx)
+	if err != nil {
+		return nil, 0, err
+	}
+	query := buildVideoListQuery(p, driveClause, driveArgs)
 	offset := (p.Page - 1) * p.PageSize
 	if query.searchKeyword != "" {
-		ids, err := c.searchOrderedVideoIDs(ctx, query)
+		ids, err := c.searchOrderedVideoIDs(ctx, tx, query)
 		if err != nil {
 			return nil, 0, err
 		}
+		_ = tx.Rollback()
 		page := ids[min(offset, len(ids)):min(offset+p.PageSize, len(ids))]
 		out, err := c.VisibleVideosByIDs(ctx, page)
 		if err != nil {
@@ -2746,13 +2939,13 @@ func (c *Catalog) ListVideos(ctx context.Context, p ListParams) ([]*Video, int, 
 
 	var total int
 	if !p.SkipTotal {
-		if err := c.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM videos"+query.whereSQL, query.args...).Scan(&total); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM videos"+query.whereSQL, query.args...).Scan(&total); err != nil {
 			return nil, 0, err
 		}
 	}
 
 	queryArgs := append(append([]any(nil), query.args...), p.PageSize, offset)
-	rows, err := c.db.QueryContext(ctx,
+	rows, err := tx.QueryContext(ctx,
 		"SELECT "+allVideoCols+" FROM videos"+query.whereSQL+query.orderBy+" LIMIT ? OFFSET ?",
 		queryArgs...)
 	if err != nil {
@@ -2779,9 +2972,19 @@ func (c *Catalog) ListVideos(ctx context.Context, p ListParams) ([]*Video, int, 
 // page through this immutable ID slice instead of applying OFFSET repeatedly
 // to a live, mutable ordering.
 func (c *Catalog) ListVideoIDs(ctx context.Context, p ListParams, limit int) ([]string, error) {
-	query := buildVideoListQuery(p)
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	driveClause, driveArgs, err := c.activeDriveFilter(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	query := buildVideoListQuery(p, driveClause, driveArgs)
 	if query.searchKeyword != "" {
-		ids, err := c.searchOrderedVideoIDs(ctx, query)
+		ids, err := c.searchOrderedVideoIDs(ctx, tx, query)
 		if err != nil {
 			return nil, err
 		}
@@ -2795,7 +2998,7 @@ func (c *Catalog) ListVideoIDs(ctx context.Context, p ListParams, limit int) ([]
 		querySQL += " LIMIT ?"
 		query.args = append(query.args, limit)
 	}
-	rows, err := c.db.QueryContext(ctx, querySQL, query.args...)
+	rows, err := tx.QueryContext(ctx, querySQL, query.args...)
 	if err != nil {
 		return nil, err
 	}
@@ -2818,14 +3021,43 @@ func (c *Catalog) ListVideoIDs(ctx context.Context, p ListParams, limit int) ([]
 // CountVisibleVideos 返回当前对前台可见的视频总数（未隐藏、且通过去重规则）。
 // 用于短视频模式判断"已经轮过一遍"。
 func (c *Catalog) CountVisibleVideos(ctx context.Context) (int, error) {
-	var total int
-	err := c.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM videos
-		  WHERE COALESCE(hidden, 0) = 0
-		    AND `+activeDriveWhereSQL+`
-		    AND `+uniqueVideoWhereSQL,
-	).Scan(&total)
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	return c.countVisibleVideosQueryer(ctx, tx)
+}
+
+func (c *Catalog) countVisibleVideosQueryer(ctx context.Context, q sqlQueryer) (int, error) {
+	activeIDs, err := c.activeDriveIDList(ctx, q)
+	if err != nil {
+		return 0, err
+	}
+	// Fast exact O(pages) path: when no orphan-drive rows exist, every row in
+	// videos belongs to an active drive, so visible canonical count equals
+	// COUNT(*) minus the tiny partial-index count of non-public rows.
+	allActive, err := hasOnlyActiveDrives(ctx, q, activeIDs)
+	if err != nil {
+		return 0, err
+	}
+	if allActive {
+		var totalRows, nonPublic int
+		if err := q.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM videos), (SELECT COUNT(*) FROM videos WHERE is_canonical != 1 OR COALESCE(hidden, 0) != 0)`).Scan(&totalRows, &nonPublic); err != nil {
+			return 0, err
+		}
+		if totalRows < nonPublic {
+			return 0, nil
+		}
+		return totalRows - nonPublic, nil
+	}
+	driveClause, driveArgs := buildActiveDriveClause(activeIDs)
+	qSQL := `SELECT COUNT(*) FROM videos WHERE COALESCE(videos.hidden, 0) = 0 AND ` + uniqueVideoWhereSQL
+	if driveClause != "" {
+		qSQL += ` AND ` + driveClause
+	}
+	var total int
+	if err := q.QueryRowContext(ctx, qSQL, driveArgs...).Scan(&total); err != nil {
 		return 0, err
 	}
 	return total, nil
@@ -2835,12 +3067,22 @@ func (c *Catalog) CountVisibleVideos(ctx context.Context) (int, error) {
 // eligible for the public feed. The shorts API shuffles this snapshot once per
 // feed session so clients only need to send a small token and cursor afterward.
 func (c *Catalog) ListVisibleVideoIDs(ctx context.Context) ([]string, error) {
-	rows, err := c.db.QueryContext(ctx,
-		`SELECT videos.id FROM videos
-		  WHERE COALESCE(videos.hidden, 0) = 0
-		    AND `+activeDriveWhereSQL+`
-		    AND `+uniqueVideoWhereSQL+`
-		  ORDER BY videos.id ASC`)
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	driveClause, driveArgs, err := c.activeDriveFilter(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	q := `SELECT videos.id FROM videos WHERE COALESCE(videos.hidden, 0) = 0 AND ` + uniqueVideoWhereSQL
+	if driveClause != "" {
+		q += ` AND +` + driveClause
+	}
+	q += ` ORDER BY videos.id ASC`
+	rows, err := tx.QueryContext(ctx, q, driveArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -2864,14 +3106,26 @@ func (c *Catalog) ListVisibleVideoIDs(ctx context.Context) ([]string, error) {
 // public video, split so callers can randomize ready and pending thumbnails
 // independently while still preferring ready thumbnails within a full round.
 func (c *Catalog) ListVisibleVideoIDsByThumbnailReadiness(ctx context.Context) (readyIDs, pendingIDs []string, err error) {
-	rows, err := c.db.QueryContext(ctx,
-		`SELECT videos.id,
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+
+	driveClause, driveArgs, err := c.activeDriveFilter(ctx, tx)
+	if err != nil {
+		return nil, nil, err
+	}
+	q := `SELECT videos.id,
 		        CASE WHEN COALESCE(videos.thumbnail_url, '') != '' THEN 1 ELSE 0 END
 		   FROM videos
 		  WHERE COALESCE(videos.hidden, 0) = 0
-		    AND `+activeDriveWhereSQL+`
-		    AND `+uniqueVideoWhereSQL+`
-		  ORDER BY videos.id ASC`)
+		    AND ` + uniqueVideoWhereSQL
+	if driveClause != "" {
+		q += ` AND +` + driveClause
+	}
+	q += ` ORDER BY videos.id ASC`
+	rows, err := tx.QueryContext(ctx, q, driveArgs...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2902,18 +3156,29 @@ func (c *Catalog) ListVisibleVideoIDsLatest(ctx context.Context, limit int) ([]s
 	if limit <= 0 {
 		return nil, nil
 	}
-	rows, err := c.db.QueryContext(ctx,
-		`SELECT videos.id
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	driveClause, driveArgs, err := c.activeDriveFilter(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	q := `SELECT videos.id
 		   FROM videos
 		  WHERE COALESCE(videos.hidden, 0) = 0
-		    AND `+activeDriveWhereSQL+`
-		    AND `+uniqueVideoWhereSQL+`
-		  ORDER BY CASE WHEN COALESCE(videos.thumbnail_url, '') != '' THEN 0 ELSE 1 END,
+		    AND ` + uniqueVideoWhereSQL
+	if driveClause != "" {
+		q += ` AND +` + driveClause
+	}
+	q += ` ORDER BY CASE WHEN COALESCE(videos.thumbnail_url, '') != '' THEN 0 ELSE 1 END,
 		           videos.published_at DESC,
 		           videos.id ASC
-		  LIMIT ?`,
-		limit,
-	)
+		  LIMIT ?`
+	args := append(driveArgs, limit)
+	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -3055,24 +3320,132 @@ func (c *Catalog) randomVideosExcluding(ctx context.Context, excludeIDs []string
 	}
 
 	cleaned := cleanVideoIDs(excludeIDs)
-	args := make([]any, 0, len(cleaned)+1)
-	whereSQL := `WHERE COALESCE(hidden, 0) = 0
-		           AND ` + activeDriveWhereSQL + `
-		           AND ` + uniqueVideoWhereSQL
-	if thumbnailReadyOnly {
-		whereSQL += " AND COALESCE(thumbnail_url, '') != ''"
+	excludeSet := make(map[string]struct{}, len(cleaned))
+	for _, id := range cleaned {
+		excludeSet[id] = struct{}{}
 	}
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	driveClause, driveArgs, err := c.activeDriveFilter(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+
+	baseWhere := `COALESCE(videos.hidden, 0) = 0 AND ` + uniqueVideoWhereSQL
+	if driveClause != "" {
+		baseWhere += ` AND ` + driveClause
+	}
+	if thumbnailReadyOnly {
+		baseWhere += " AND COALESCE(videos.thumbnail_url, '') != ''"
+	}
+
+	// Unary '+' on drive_id and is_canonical forces SQLite to seek videos'
+	// primary rowid B-tree directly at `videos.rowid >= pivot` and stop after
+	// LIMIT rows instead of sorting all rows of a secondary index.
+	rowidWhere := `COALESCE(videos.hidden, 0) = 0 AND +` + uniqueVideoWhereSQL
+	if driveClause != "" {
+		rowidWhere += ` AND +` + driveClause
+	}
+	if thumbnailReadyOnly {
+		rowidWhere += " AND COALESCE(videos.thumbnail_url, '') != ''"
+	}
+
+	var minRowID, maxRowID sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT MIN(rowid), MAX(rowid) FROM videos`).Scan(&minRowID, &maxRowID); err != nil {
+		return nil, err
+	}
+	if !minRowID.Valid || !maxRowID.Valid || maxRowID.Int64 < minRowID.Int64 {
+		return nil, nil
+	}
+
+	span := maxRowID.Int64 - minRowID.Int64 + 1
+	// For large tables with modest exclusions, sample via O(limit) random rowid
+	// windows instead of full-table ORDER BY RANDOM() sorting.
+	if span > int64(limit*8) && int64(len(cleaned)) < span/2 {
+		out := make([]*Video, 0, limit)
+		seen := make(map[string]struct{}, limit)
+		windows := min(limit, 4)
+		if windows < 1 {
+			windows = 1
+		}
+		perWindow := (limit + windows - 1) / windows
+		fetchWindow := func(cond string, pivot int64, take int) error {
+			args := make([]any, 0, len(driveArgs)+2)
+			args = append(args, driveArgs...)
+			args = append(args, pivot, take)
+			rows, err := tx.QueryContext(ctx,
+				`SELECT `+allVideoCols+` FROM videos WHERE `+rowidWhere+` AND `+cond+` ORDER BY videos.rowid ASC LIMIT ?`,
+				args...,
+			)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				v, err := scanVideo(rows)
+				if err != nil {
+					return err
+				}
+				if _, skip := excludeSet[v.ID]; skip {
+					continue
+				}
+				if _, dup := seen[v.ID]; dup {
+					continue
+				}
+				seen[v.ID] = struct{}{}
+				out = append(out, v)
+				if len(out) >= limit {
+					return nil
+				}
+			}
+			return rows.Err()
+		}
+
+		for w := 0; w < windows && len(out) < limit; w++ {
+			pivot := minRowID.Int64 + rand.Int64N(span)
+			need := min(perWindow, limit-len(out))
+			take := need + min(len(cleaned), 16) + 4
+			if err := fetchWindow(`videos.rowid >= ?`, pivot, take); err != nil {
+				return nil, err
+			}
+		}
+		if len(out) >= limit {
+			rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
+			return out[:limit], nil
+		}
+		// One wrap-around sweep from a random pivot before falling back.
+		pivot := minRowID.Int64 + rand.Int64N(span)
+		take := (limit - len(out)) + len(cleaned) + 8
+		if err := fetchWindow(`videos.rowid >= ?`, pivot, take); err != nil {
+			return nil, err
+		}
+		if len(out) < limit {
+			if err := fetchWindow(`videos.rowid < ?`, pivot, take); err != nil {
+				return nil, err
+			}
+		}
+		if len(out) >= limit {
+			rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
+			return out[:limit], nil
+		}
+	}
+
+	args := make([]any, 0, len(driveArgs)+len(cleaned)+1)
+	args = append(args, driveArgs...)
+	whereSQL := `WHERE ` + baseWhere
 	if len(cleaned) > 0 {
-		placeholders := strings.Repeat("?,", len(cleaned))
-		placeholders = placeholders[:len(placeholders)-1]
-		whereSQL += " AND id NOT IN (" + placeholders + ")"
+		whereSQL += " AND videos.id NOT IN (" + placeholders(len(cleaned)) + ")"
 		for _, id := range cleaned {
 			args = append(args, id)
 		}
 	}
 	args = append(args, limit)
 
-	rows, err := c.db.QueryContext(ctx,
+	rows, err := tx.QueryContext(ctx,
 		`SELECT `+allVideoCols+` FROM videos `+whereSQL+`
 		 ORDER BY RANDOM() LIMIT ?`,
 		args...,
@@ -3436,22 +3809,24 @@ func (c *Catalog) ListDuplicateAssetCleanupCandidates(ctx context.Context, limit
 		limit = 10000
 	}
 	rows, err := c.db.QueryContext(ctx, `
-WITH canonical AS (
-	SELECT v.id, v.size_bytes, v.sampled_sha256
-	  FROM videos v
-	 WHERE v.size_bytes > 0
-	   AND `+currentFingerprintSQL("v.sampled_sha256")+`
-	   AND NOT EXISTS (
-		 SELECT 1
-		   FROM videos earlier
-		  WHERE earlier.size_bytes = v.size_bytes
-		    AND earlier.sampled_sha256 = v.sampled_sha256
-		    AND earlier.size_bytes > 0
-		    AND (
-			  earlier.created_at < v.created_at
-			  OR (earlier.created_at = v.created_at AND earlier.id < v.id)
-		    )
-	   )
+WITH dup_groups AS (
+	SELECT size_bytes, sampled_sha256
+	  FROM videos
+	 WHERE size_bytes > 0
+	   AND `+currentFingerprintSQL("sampled_sha256")+`
+	 GROUP BY size_bytes, sampled_sha256
+	HAVING COUNT(*) > 1
+),
+canonical AS (
+	SELECT dg.size_bytes,
+	       dg.sampled_sha256,
+	       (SELECT v.id
+	          FROM videos v
+	         WHERE v.size_bytes = dg.size_bytes
+	           AND v.sampled_sha256 = dg.sampled_sha256
+	         ORDER BY v.created_at ASC, v.id ASC
+	         LIMIT 1) AS id
+	  FROM dup_groups dg
 )
 SELECT dup.id,
        dup.drive_id,
@@ -3461,13 +3836,11 @@ SELECT dup.id,
        canonical.id,
        dup.sampled_sha256,
        dup.size_bytes
-  FROM videos dup
-  JOIN canonical
-    ON canonical.size_bytes = dup.size_bytes
-   AND canonical.sampled_sha256 = dup.sampled_sha256
+  FROM canonical
+  JOIN videos dup
+    ON dup.size_bytes = canonical.size_bytes
+   AND dup.sampled_sha256 = canonical.sampled_sha256
  WHERE dup.id != canonical.id
-   AND dup.size_bytes > 0
-   AND COALESCE(dup.sampled_sha256, '') != ''
    AND (
 	 COALESCE(dup.preview_local, '') != ''
 	 OR COALESCE(dup.thumbnail_url, '') = '/p/thumb/' || dup.id
@@ -4040,6 +4413,47 @@ SELECT ?, ?, ?, id FROM users WHERE id = ? AND password = ? AND banned = 0`,
 	return rows == 1, err
 }
 
+// SessionUserInfo combines a session row with its owning user's authorization
+// fields in one live SQLite lookup so online cross-process password resets and
+// revocations take effect immediately without an extra roundtrip.
+type SessionUserInfo struct {
+	ExpiresAt time.Time
+	UserID    int64
+	Role      string
+	Banned    bool
+	UserFound bool
+}
+
+func (c *Catalog) GetSessionWithUser(ctx context.Context, token string) (SessionUserInfo, bool, error) {
+	var expires int64
+	var userID int64
+	var role string
+	var banned int
+	var userFound int
+	err := c.db.QueryRowContext(ctx, `
+SELECT s.expires_at,
+       COALESCE(s.user_id, 0),
+       COALESCE(u.role, ''),
+       COALESCE(u.banned, 0),
+       CASE WHEN u.id IS NOT NULL THEN 1 ELSE 0 END
+  FROM admin_sessions s
+  LEFT JOIN users u ON u.id = s.user_id
+ WHERE s.token = ?`, token).Scan(&expires, &userID, &role, &banned, &userFound)
+	if err == sql.ErrNoRows {
+		return SessionUserInfo{}, false, nil
+	}
+	if err != nil {
+		return SessionUserInfo{}, false, err
+	}
+	return SessionUserInfo{
+		ExpiresAt: time.UnixMilli(expires),
+		UserID:    userID,
+		Role:      role,
+		Banned:    banned != 0,
+		UserFound: userFound != 0,
+	}, true, nil
+}
+
 func (c *Catalog) GetSession(ctx context.Context, token string) (SessionInfo, bool, error) {
 	var expires int64
 	var userID int64
@@ -4179,6 +4593,137 @@ const activeDriveWhereSQL = `(videos.drive_id IN ('local-upload','telegram-local
 		SELECT 1
 		  FROM drives
 	))`
+
+// activeDriveIDList returns the sorted active drive IDs (or nil when the drives
+// table is empty, meaning all drive_ids are active).
+func (c *Catalog) activeDriveIDList(ctx context.Context, q sqlQueryer) ([]string, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id FROM drives`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var driveIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		driveIDs = append(driveIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(driveIDs) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(driveIDs)+2)
+	out := make([]string, 0, len(driveIDs)+2)
+	for _, builtin := range []string{"local-upload", TelegramLocalDriveID} {
+		seen[builtin] = struct{}{}
+		out = append(out, builtin)
+	}
+	for _, id := range driveIDs {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+func buildActiveDriveClause(activeIDs []string) (string, []any) {
+	if len(activeIDs) == 0 {
+		return "", nil
+	}
+	args := make([]any, len(activeIDs))
+	for i, id := range activeIDs {
+		args[i] = id
+	}
+	return "videos.drive_id IN (" + placeholders(len(args)) + ")", args
+}
+
+// hasOnlyActiveDrives checks in O(|activeIDs|) B-tree seeks on idx_videos_drive
+// whether every row in videos belongs to an active drive (no orphan rows).
+func hasOnlyActiveDrives(ctx context.Context, q sqlQueryer, activeIDs []string) (bool, error) {
+	if len(activeIDs) == 0 {
+		return true, nil
+	}
+	// Combine all gap probes into a single short-circuiting SQLite roundtrip for
+	// normal drive counts (keeping expression depth well below SQLite's limit).
+	if len(activeIDs) <= 64 {
+		var sb strings.Builder
+		sb.Grow(64 + len(activeIDs)*72)
+		args := make([]any, 0, len(activeIDs)*2)
+		sb.WriteString(`SELECT EXISTS(SELECT 1 FROM videos WHERE drive_id < ? LIMIT 1)`)
+		args = append(args, activeIDs[0])
+		for i := 0; i+1 < len(activeIDs); i++ {
+			sb.WriteString(` OR EXISTS(SELECT 1 FROM videos WHERE drive_id > ? AND drive_id < ? LIMIT 1)`)
+			args = append(args, activeIDs[i], activeIDs[i+1])
+		}
+		sb.WriteString(` OR EXISTS(SELECT 1 FROM videos WHERE drive_id > ? LIMIT 1)`)
+		args = append(args, activeIDs[len(activeIDs)-1])
+
+		var hasOrphan int
+		if err := q.QueryRowContext(ctx, sb.String(), args...).Scan(&hasOrphan); err != nil {
+			return false, err
+		}
+		return hasOrphan == 0, nil
+	}
+	var found int
+	// Check gap before first active drive_id.
+	err := q.QueryRowContext(ctx, `SELECT 1 FROM videos WHERE drive_id < ? LIMIT 1`, activeIDs[0]).Scan(&found)
+	if err == nil {
+		return false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	// Check gaps between consecutive sorted active drive_ids.
+	for i := 0; i+1 < len(activeIDs); i++ {
+		err := q.QueryRowContext(ctx, `SELECT 1 FROM videos WHERE drive_id > ? AND drive_id < ? LIMIT 1`, activeIDs[i], activeIDs[i+1]).Scan(&found)
+		if err == nil {
+			return false, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+	}
+	// Check gap after last active drive_id.
+	err = q.QueryRowContext(ctx, `SELECT 1 FROM videos WHERE drive_id > ? LIMIT 1`, activeIDs[len(activeIDs)-1]).Scan(&found)
+	if err == nil {
+		return false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	return true, nil
+}
+
+// activeDriveFilter resolves the small drives table once per query. When every
+// row in videos belongs to an active drive (or drives is empty), it omits the
+// filter completely so SQLite chooses canonical covering indexes without an IN
+// list; otherwise it returns `videos.drive_id IN (...)` avoiding per-row
+// correlated EXISTS (SELECT 1 FROM drives) probes.
+func (c *Catalog) activeDriveFilter(ctx context.Context, q sqlQueryer) (string, []any, error) {
+	activeIDs, err := c.activeDriveIDList(ctx, q)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(activeIDs) == 0 {
+		return "", nil, nil
+	}
+	onlyActive, err := hasOnlyActiveDrives(ctx, q, activeIDs)
+	if err != nil {
+		return "", nil, err
+	}
+	if onlyActive {
+		return "", nil, nil
+	}
+	clause, args := buildActiveDriveClause(activeIDs)
+	return clause, args, nil
+}
 
 // uniqueVideoWhereSQL is the hot-path materialized form of the visibility
 // predicate below. SQLite triggers update it in the same statement/transaction

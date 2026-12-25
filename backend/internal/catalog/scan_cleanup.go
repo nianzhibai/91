@@ -44,8 +44,39 @@ func (c *Catalog) ListVideosInAncestorDirs(ctx context.Context, driveID string, 
 	}
 
 	dirIDsJSON, _ := json.Marshal(dirIDs)
+	args := []any{driveID}
+	preFilter := ""
+	// Skip JSON parsing on non-matching rows with a sound substring/parent_id
+	// pre-filter when every dirID is plain ASCII with one unique JSON string
+	// encoding (no characters that json.Marshal HTML-escapes or backslash-escapes).
+	allPlainJSON := len(dirIDs) <= 32
+	for _, id := range dirIDs {
+		if !allPlainJSON {
+			break
+		}
+		for i := 0; i < len(id); i++ {
+			b := id[i]
+			if b < 0x20 || b >= 0x7f || b == '"' || b == '\\' || b == '&' || b == '<' || b == '>' {
+				allPlainJSON = false
+				break
+			}
+		}
+	}
+	if allPlainJSON {
+		parts := make([]string, 0, len(dirIDs)+1)
+		parts = append(parts, `parent_id IN (`+placeholders(len(dirIDs))+`)`)
+		for _, id := range dirIDs {
+			args = append(args, id)
+		}
+		for _, id := range dirIDs {
+			parts = append(parts, `INSTR(ancestor_dir_ids, ?) > 0`)
+			args = append(args, `"`+id+`"`)
+		}
+		preFilter = ` AND (` + strings.Join(parts, ` OR `) + `)`
+	}
+	args = append(args, string(dirIDsJSON))
 	query := `SELECT ` + allVideoCols + ` FROM videos
-WHERE drive_id = ?
+WHERE drive_id = ?` + preFilter + `
   AND EXISTS (
     SELECT 1
       FROM json_each(
@@ -64,7 +95,7 @@ WHERE drive_id = ?
      )
   )
 ORDER BY created_at ASC, id ASC`
-	return c.listScanCleanupVideos(ctx, query, driveID, string(dirIDsJSON))
+	return c.listScanCleanupVideos(ctx, query, args...)
 }
 
 // ListVideosByParentDirIDs supports the one-time legacy backfill after the
@@ -79,9 +110,11 @@ func (c *Catalog) ListVideosByParentDirIDs(ctx context.Context, driveID string, 
 	}
 
 	dirIDsJSON, _ := json.Marshal(dirIDs)
+	// uniqueDirectoryIDs guarantees non-empty IDs, so matching parent_id directly
+	// (without COALESCE) lets SQLite seek idx_videos_directory(drive_id, parent_id).
 	query := `SELECT ` + allVideoCols + ` FROM videos
 WHERE drive_id = ?
-  AND COALESCE(parent_id, '') IN (
+  AND parent_id IN (
     SELECT CAST(value AS TEXT) FROM json_each(?)
   )
 ORDER BY created_at ASC, id ASC`

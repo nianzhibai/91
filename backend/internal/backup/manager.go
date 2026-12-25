@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nianzhibai/91/backend/internal/atomicfile"
@@ -549,7 +550,7 @@ func (m *Manager) Create(ctx context.Context, requested ...BackupSelection) (*Ta
 	}
 	status := *m.current
 	m.mu.Unlock()
-	go m.runBackup(taskCtx, id, started, selection)
+	go m.runBackup(taskCtx, id, started, selection, estimate)
 	return &status, nil
 }
 
@@ -615,21 +616,9 @@ func (m *Manager) finishTask(id, state string, err error) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) runBackup(ctx context.Context, id string, createdAt time.Time, selection BackupSelection) {
+func (m *Manager) runBackup(ctx context.Context, id string, createdAt time.Time, selection BackupSelection, estimate Estimate) {
 	m.updateTask(id, func(status *TaskStatus) {
 		status.State = "running"
-		status.Phase = "estimating"
-	})
-	estimate, err := m.EstimateForSelection(ctx, selection)
-	if err != nil {
-		m.finishTask(id, taskEndState(ctx, "failed"), err)
-		return
-	}
-	if estimate.AvailableBytes < estimate.RequiredBytes {
-		m.finishTask(id, "failed", fmt.Errorf("%w：需要至少 %d 字节，可用 %d 字节", ErrInsufficientSpace, estimate.RequiredBytes, estimate.AvailableBytes))
-		return
-	}
-	m.updateTask(id, func(status *TaskStatus) {
 		status.FileCount = estimate.FileCount
 		status.TotalBytes = estimate.TotalBytes
 		status.Phase = "snapshotting"
@@ -734,15 +723,12 @@ func (m *Manager) createSnapshot(
 	snapshotRoot string,
 	selection BackupSelection,
 ) (snapshotSelectionState, error) {
-	persistence.Lock()
-	defer persistence.Unlock()
-	if err := ctx.Err(); err != nil {
-		return snapshotSelectionState{}, err
-	}
 	dbDestination := filepath.Join(snapshotRoot, "payload", "database.sqlite")
-	if err := m.catalog.BackupTo(ctx, dbDestination); err != nil {
+	if err := m.snapshotLiveStateLocked(ctx, snapshotRoot, dbDestination, selection); err != nil {
 		return snapshotSelectionState{}, err
 	}
+	// Filtering, compaction (VACUUM INTO), and SQLite verification operate
+	// exclusively on the private snapshot file and must not block live writes.
 	state, err := filterSnapshotDatabase(ctx, dbDestination, selection)
 	if err != nil {
 		return snapshotSelectionState{}, err
@@ -750,7 +736,30 @@ func (m *Manager) createSnapshot(
 	if err := compactSnapshotDatabase(ctx, dbDestination); err != nil {
 		return snapshotSelectionState{}, err
 	}
-	selection = state.Selection
+	return state, nil
+}
+
+func (m *Manager) snapshotLiveStateLocked(
+	ctx context.Context,
+	snapshotRoot string,
+	dbDestination string,
+	selection BackupSelection,
+) error {
+	persistence.Lock()
+	defer persistence.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := m.catalog.BackupTo(ctx, dbDestination); err != nil {
+		return err
+	}
+	if !selection.anyResource() {
+		return nil
+	}
+	state, err := collectLiveSnapshotSelectionState(ctx, dbDestination, selection)
+	if err != nil {
+		return err
+	}
 	// A backup of every resource keeps whole asset directories, so files that
 	// no live catalog row references, such as assets of soft-deleted videos,
 	// are preserved as well.
@@ -758,26 +767,26 @@ func (m *Manager) createSnapshot(
 	for _, source := range selectedAssetSources(selection) {
 		if !wholeDirectories && source.snapshotSelected != nil {
 			if err := source.snapshotSelected(m, ctx, snapshotRoot, state); err != nil {
-				return snapshotSelectionState{}, err
+				return err
 			}
 			continue
 		}
 		destination := filepath.Join(snapshotRoot, "payload", source.name)
 		if err := snapshotSource(ctx, m.assetPath(source.name), destination); err != nil {
-			return snapshotSelectionState{}, fmt.Errorf("backup: snapshot %s: %w", source.name, err)
+			return fmt.Errorf("backup: snapshot %s: %w", source.name, err)
 		}
 	}
 	if selection.LocalStorage {
 		if err := m.snapshotSelectedLocalStorage(ctx, snapshotRoot, state); err != nil {
-			return snapshotSelectionState{}, err
+			return err
 		}
 	}
 	if selection.UploadStorage {
 		if err := m.snapshotTelegramUploads(ctx, snapshotRoot, state); err != nil {
-			return snapshotSelectionState{}, err
+			return err
 		}
 	}
-	return state, nil
+	return nil
 }
 
 func snapshotSource(ctx context.Context, source, destination string) error {
@@ -859,6 +868,10 @@ func snapshotSource(ctx context.Context, source, destination string) error {
 }
 
 func linkOrCopy(source, destination string, mode os.FileMode) error {
+	return linkOrCopyFile(source, destination, mode, false)
+}
+
+func linkOrCopyFile(source, destination string, mode os.FileMode, syncOut bool) error {
 	if err := os.Link(source, destination); err == nil {
 		return nil
 	}
@@ -871,8 +884,13 @@ func linkOrCopy(source, destination string, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	_, copyErr := io.Copy(out, in)
-	syncErr := out.Sync()
+	bufPtr := backupCopyBufPool.Get().(*[]byte)
+	_, copyErr := io.CopyBuffer(out, in, *bufPtr)
+	backupCopyBufPool.Put(bufPtr)
+	var syncErr error
+	if copyErr == nil && syncOut {
+		syncErr = out.Sync()
+	}
 	closeErr := out.Close()
 	if copyErr != nil {
 		_ = os.Remove(destination)
@@ -909,6 +927,14 @@ func (m *Manager) buildManifest(
 		manifest.LocalStorage = append(manifest.LocalStorage, root.LocalStorageRoot)
 	}
 	manifest.Included = includedForSelection(state.Selection, len(state.LocalStorageRoots) > 0)
+
+	type pendingManifestFile struct {
+		fullPath string
+		relPath  string
+		mode     uint32
+		sizeHint int64
+	}
+	var pending []pendingManifestFile
 	err := filepath.WalkDir(filepath.Join(snapshotRoot, "payload"), func(current string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -930,40 +956,99 @@ func (m *Manager) buildManifest(
 		if err != nil {
 			return err
 		}
-		sum, size, err := hashFile(ctx, current)
-		if err != nil {
-			return err
-		}
-		manifest.Files = append(manifest.Files, ManifestFile{
-			Path:   filepath.ToSlash(relative),
-			Size:   size,
-			SHA256: sum,
-			Mode:   uint32(info.Mode().Perm()),
+		pending = append(pending, pendingManifestFile{
+			fullPath: current,
+			relPath:  filepath.ToSlash(relative),
+			mode:     uint32(info.Mode().Perm()),
+			sizeHint: info.Size(),
 		})
-		manifest.TotalSize += size
 		return nil
 	})
 	if err != nil {
 		return Manifest{}, err
 	}
-	sort.Slice(manifest.Files, func(i, j int) bool {
-		return manifest.Files[i].Path < manifest.Files[j].Path
-	})
-	manifest.FileCount = len(manifest.Files)
-	if manifest.FileCount == 0 {
+	if len(pending) == 0 {
 		return Manifest{}, errors.New("backup: snapshot is empty")
 	}
+	sort.Slice(pending, func(i, j int) bool {
+		return pending[i].relPath < pending[j].relPath
+	})
+
+	files := make([]ManifestFile, len(pending))
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var nextIdx atomic.Int64
+	var firstErr error
+	var errOnce sync.Once
+	workers := backupWorkerCount(len(pending))
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				if workCtx.Err() != nil {
+					return
+				}
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(pending) {
+					return
+				}
+				item := pending[idx]
+				sum, size, hashErr := hashFileSized(workCtx, item.fullPath, item.sizeHint)
+				if hashErr != nil {
+					errOnce.Do(func() {
+						firstErr = hashErr
+						cancel()
+					})
+					return
+				}
+				files[idx] = ManifestFile{
+					Path:   item.relPath,
+					Size:   size,
+					SHA256: sum,
+					Mode:   item.mode,
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return Manifest{}, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return Manifest{}, err
+	}
+	var totalSize int64
+	for _, f := range files {
+		totalSize += f.Size
+	}
+	manifest.Files = files
+	manifest.TotalSize = totalSize
+	manifest.FileCount = len(files)
 	return manifest, nil
 }
 
 func hashFile(ctx context.Context, filePath string) (string, int64, error) {
+	return hashFileSized(ctx, filePath, -1)
+}
+
+func hashFileSized(ctx context.Context, filePath string, sizeHint int64) (string, int64, error) {
 	file, err := os.Open(filePath)
 	if err != nil {
 		return "", 0, err
 	}
 	defer file.Close()
+	bufPtr, pool := getBackupCopyBuf(sizeHint)
+	defer pool.Put(bufPtr)
+	buffer := *bufPtr
+	if sizeHint >= 0 && sizeHint < int64(len(buffer)) {
+		n := max(int(sizeHint), 4096)
+		if n < len(buffer) {
+			buffer = buffer[:n]
+		}
+	}
 	hash := sha256.New()
-	buffer := make([]byte, 1<<20)
 	var size int64
 	for {
 		if err := ctx.Err(); err != nil {

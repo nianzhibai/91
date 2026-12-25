@@ -173,7 +173,11 @@ UPDATE videos
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	c.catalogVersion.Add(1)
+	return nil
 }
 
 func (c *Catalog) UpdateUserPassword(ctx context.Context, id int64, hashedPassword string) error {
@@ -209,7 +213,10 @@ func (c *Catalog) UpdateUserPasswordWithCheck(ctx context.Context, id int64, has
 	if _, err := tx.ExecContext(ctx, `DELETE FROM admin_sessions WHERE user_id = ?`, id); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return nil
 }
 
 type BannedIP struct {

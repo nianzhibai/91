@@ -265,7 +265,7 @@ func overlayFile(ctx context.Context, source, destination string, info fs.FileIn
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	return linkOrCopy(source, destination, info.Mode().Perm())
+	return linkOrCopyFile(source, destination, info.Mode().Perm(), true)
 }
 
 func restoreTargetPathsOverlap(left, right string) bool {

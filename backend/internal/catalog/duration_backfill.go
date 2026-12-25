@@ -8,8 +8,7 @@ import (
 // Older duration-only failures were written into thumbnail_status. Repair that
 // legacy state once; missing duration itself is sufficient to admit backfill.
 func (c *Catalog) migrateLegacyDurationBackfill(ctx context.Context) error {
-	const marker = "videos.duration_backfill.finish_round.v1"
-	value, err := c.GetSetting(ctx, marker, "")
+	value, err := c.GetSetting(ctx, durationBackfillFinishRoundMarker, "")
 	if err != nil || value == "1" {
 		return err
 	}
@@ -23,7 +22,7 @@ func (c *Catalog) migrateLegacyDurationBackfill(ctx context.Context) error {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO settings(key, value, updated_at) VALUES (?, '1', ?)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`, marker, time.Now().UnixMilli()); err != nil {
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`, durationBackfillFinishRoundMarker, time.Now().UnixMilli()); err != nil {
 		return err
 	}
 	return tx.Commit()

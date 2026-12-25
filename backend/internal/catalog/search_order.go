@@ -90,8 +90,8 @@ type searchDirNode struct {
 // order. Classification and directory grouping run in Go over the SQL-filtered
 // candidates so neither natural ordering nor match analysis has to be encoded
 // in SQL.
-func (c *Catalog) searchOrderedVideoIDs(ctx context.Context, query videoListQuery) ([]string, error) {
-	rows, err := c.db.QueryContext(ctx, `
+func (c *Catalog) searchOrderedVideoIDs(ctx context.Context, q sqlQueryer, query videoListQuery) ([]string, error) {
+	rows, err := q.QueryContext(ctx, `
 SELECT videos.id, videos.title, COALESCE(videos.author, ''), COALESCE(videos.file_name, ''), videos.drive_id, COALESCE(videos.parent_id, ''),
        videos.dir_path, COALESCE(videos.likes, 0), COALESCE(videos.last_liked_at, 0), videos.published_at, videos.created_at
   FROM videos`+query.whereSQL, query.args...)
@@ -124,10 +124,15 @@ func rankSearchCandidates(candidates []searchCandidate, rawKeyword string, terms
 		lowerTerms[i] = strings.ToLower(term)
 	}
 
+	var dirSegCache map[string][][]rune
+	if matchDirectory {
+		dirSegCache = make(map[string][][]rune)
+	}
+
 	var exactRows, partialRows, pathRows []searchCandidate
 	for i := range candidates {
 		row := candidates[i]
-		classifySearchCandidate(&row, rawKeyword, lowerTerms, matchDirectory)
+		classifySearchCandidate(&row, rawKeyword, lowerTerms, matchDirectory, dirSegCache)
 		switch row.rank {
 		case searchRankExactName:
 			exactRows = append(exactRows, row)
@@ -155,7 +160,7 @@ func rankSearchCandidates(candidates []searchCandidate, rawKeyword string, terms
 	return ids
 }
 
-func classifySearchCandidate(row *searchCandidate, rawKeyword string, lowerTerms []string, matchDirectory bool) {
+func classifySearchCandidate(row *searchCandidate, rawKeyword string, lowerTerms []string, matchDirectory bool, dirSegCache map[string][][]rune) {
 	if exactNameMatch(row.title, row.fileName, rawKeyword) {
 		row.rank = searchRankExactName
 		return
@@ -167,7 +172,12 @@ func classifySearchCandidate(row *searchCandidate, rawKeyword string, lowerTerms
 		quality, dist, matched := matchDirectoryPath(row.dirPath, row.fileName, lowerTerms)
 		if matched && (quality == dirMatchExactSegment || !nameFieldsMatchAllTerms(row, lowerTerms)) {
 			row.rank = searchRankPath
-			row.dirSegments = naturalPathSegments(row.dirPath)
+			segs, cached := dirSegCache[row.dirPath]
+			if !cached {
+				segs = naturalPathSegments(row.dirPath)
+				dirSegCache[row.dirPath] = segs
+			}
+			row.dirSegments = segs
 			row.natural = newNaturalVideoKey(row.fileName, row.title, row.id, row.createdAt)
 			row.dirGroupKey = searchDirKey{driveID: row.driveID, parentID: row.parentID, dirPath: row.dirPath}
 			row.dirQuality = quality

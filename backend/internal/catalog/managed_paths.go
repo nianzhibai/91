@@ -38,7 +38,19 @@ func (c *Catalog) MigrateManagedPaths(ctx context.Context, previewDir string) (r
 		return nil
 	}
 	for _, table := range []struct{ name, key string }{{"videos", "id"}, {"duplicate_asset_cleanup_jobs", "video_id"}} {
-		rows, err := readManagedPathRows(ctx, tx, `SELECT `+table.key+`, preview_local FROM `+table.name+` WHERE COALESCE(preview_local, '') != ''`)
+		// Pre-filter in SQL for any non-portable path shape (contains any path
+		// separator, starts with '.', or contains ':') so already-portable bare
+		// filenames are skipped without missing custom relative preview paths.
+		rows, err := readManagedPathRows(ctx, tx, `
+SELECT `+table.key+`, preview_local
+  FROM `+table.name+`
+ WHERE COALESCE(preview_local, '') != ''
+   AND (
+     INSTR(preview_local, '/') > 0
+     OR INSTR(preview_local, '\') > 0
+     OR preview_local LIKE '.%'
+     OR preview_local LIKE '%:%'
+   )`)
 		if err != nil {
 			return 0, err
 		}
@@ -49,7 +61,11 @@ func (c *Catalog) MigrateManagedPaths(ctx context.Context, previewDir string) (r
 			}
 		}
 	}
-	deleted, err := readManagedPathRows(ctx, tx, `SELECT id, restore_payload FROM deleted_videos WHERE COALESCE(restore_payload, '') != ''`)
+	deleted, err := readManagedPathRows(ctx, tx, `
+SELECT id, restore_payload
+  FROM deleted_videos
+ WHERE COALESCE(restore_payload, '') != ''
+   AND (NOT json_valid(restore_payload) OR INSTR(restore_payload, 'previewLocal') > 0)`)
 	if err != nil {
 		return 0, err
 	}

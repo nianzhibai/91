@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/nianzhibai/91/backend/internal/applog"
 	"github.com/nianzhibai/91/backend/internal/catalog"
@@ -70,12 +71,21 @@ func (a *App) newDriveGenerationRunner(drv drives.Drive, media preview.MediaGene
 	// after a remount has replaced it.
 	gate := a.driveOperationGate(driveID)
 	runtimeGeneration := gate.currentGeneration()
+	// Local disk sources do not face cloud provider rate limits: skip the
+	// 500ms inter-video sleep while keeping fingerprints serialized so older
+	// copies always establish canonical identity before newer duplicates enter
+	// asset generation.
+	var pace time.Duration
+	if drives.DefaultGenerationParallelism(drv.Kind()) == 0 {
+		pace = generation.NoPace
+	}
 	return generation.New(generation.Config{
 		DriveID:         driveID,
 		Store:           a.cat,
 		Steps:           steps,
 		Limiter:         a.generationLimiter(),
 		Parallelism:     a.driveGenerationParallelism(context.Background(), driveID, drv.Kind()),
+		Pace:            pace,
 		Cooldown:        cooldown,
 		PreviewsEnabled: a.previewEnabled,
 		Admit: func() func() {

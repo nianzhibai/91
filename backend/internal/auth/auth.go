@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -24,14 +25,25 @@ const (
 	sessionRenewBefore = sessionTTL / 2
 	loginFailWindow    = 30 * time.Minute
 	loginFailThreshold = 3
+	authCacheMaxItems  = 1024
 )
 
 var ErrLoginIPBanned = errors.New("login ip banned")
 var ErrUserBanned = errors.New("user is banned")
 
+type renewalFlight struct {
+	done      chan struct{}
+	expiresAt time.Time
+	err       error
+}
+
 type Authenticator struct {
 	Catalog *catalog.Catalog
 	Now     func() time.Time
+
+	cacheMu    sync.RWMutex
+	identities map[string]string
+	renewing   map[string]*renewalFlight
 }
 
 type sessionIdentityContextKey struct{}
@@ -118,16 +130,90 @@ func (a *Authenticator) Logout(w http.ResponseWriter, r *http.Request) {
 	clearSessionCookie(w, r)
 }
 
-func (a *Authenticator) ValidateRequest(w http.ResponseWriter, r *http.Request) (bool, int64, error) {
-	c, err := r.Cookie(sessionCookie)
-	if err != nil {
-		return false, 0, nil
+func (a *Authenticator) tokenIdentityHex(token string) string {
+	if token == "" {
+		return ""
 	}
-	return a.validateSession(w, r, c.Value)
+	a.cacheMu.RLock()
+	if identityHex, ok := a.identities[token]; ok {
+		a.cacheMu.RUnlock()
+		return identityHex
+	}
+	a.cacheMu.RUnlock()
+
+	digest := sha256.Sum256([]byte(token))
+	identityHex := hex.EncodeToString(digest[:])
+
+	a.cacheMu.Lock()
+	if a.identities == nil {
+		a.identities = make(map[string]string)
+	} else if len(a.identities) >= authCacheMaxItems {
+		clear(a.identities)
+	}
+	a.identities[token] = identityHex
+	a.cacheMu.Unlock()
+	return identityHex
 }
 
-func (a *Authenticator) validateSession(w http.ResponseWriter, r *http.Request, token string) (bool, int64, error) {
-	session, found, err := a.Catalog.GetSession(r.Context(), token)
+// renewSession coalesces concurrent sliding-window renewals for one token so
+// parallel thumbnail/API bursts do not contend on SQLite's write lock, while
+// ensuring every waiter observes renewal errors and receives the refreshed
+// Set-Cookie header even if the initiating request disconnects after commit.
+func (a *Authenticator) renewSession(w http.ResponseWriter, r *http.Request, token string, now time.Time) error {
+	if err := r.Context().Err(); err != nil {
+		return err
+	}
+	a.cacheMu.Lock()
+	if a.renewing == nil {
+		a.renewing = make(map[string]*renewalFlight)
+	}
+	if flight, ok := a.renewing[token]; ok {
+		a.cacheMu.Unlock()
+		select {
+		case <-flight.done:
+			if flight.err != nil {
+				return flight.err
+			}
+			setSessionCookie(w, r, token, flight.expiresAt)
+			return nil
+		case <-r.Context().Done():
+			return r.Context().Err()
+		}
+	}
+	flight := &renewalFlight{done: make(chan struct{})}
+	a.renewing[token] = flight
+	a.cacheMu.Unlock()
+
+	updateCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	expiresAt := now.Add(sessionTTL)
+	err := a.Catalog.UpdateSessionExpires(updateCtx, token, expiresAt)
+	cancel()
+
+	flight.expiresAt = expiresAt
+	flight.err = err
+	close(flight.done)
+
+	a.cacheMu.Lock()
+	if a.renewing[token] == flight {
+		delete(a.renewing, token)
+	}
+	a.cacheMu.Unlock()
+
+	if err != nil {
+		return err
+	}
+	if r.Context().Err() == nil {
+		setSessionCookie(w, r, token, expiresAt)
+	}
+	return nil
+}
+
+func (a *Authenticator) ValidateRequest(w http.ResponseWriter, r *http.Request) (bool, int64, error) {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil || c.Value == "" {
+		return false, 0, nil
+	}
+	session, found, err := a.Catalog.GetSession(r.Context(), c.Value)
 	if err != nil || !found {
 		return false, 0, err
 	}
@@ -139,11 +225,12 @@ func (a *Authenticator) validateSession(w http.ResponseWriter, r *http.Request, 
 		return false, 0, nil
 	}
 	if session.ExpiresAt.Sub(now) < sessionRenewBefore {
-		expiresAt := now.Add(sessionTTL)
-		if err := a.Catalog.UpdateSessionExpires(r.Context(), token, expiresAt); err != nil {
+		if err := a.renewSession(w, r, c.Value, now); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, 0, nil
+			}
 			return false, 0, err
 		}
-		setSessionCookie(w, r, token, expiresAt)
 	}
 	return true, session.UserID, nil
 }
@@ -241,31 +328,41 @@ func (a *Authenticator) AdminRequired(next http.Handler) http.Handler {
 
 func (a *Authenticator) require(next http.Handler, adminOnly bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ok, userID, err := a.ValidateRequest(w, r)
+		cookie, err := r.Cookie(sessionCookie)
+		if err != nil || cookie.Value == "" {
+			httpapi.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		info, found, err := a.Catalog.GetSessionWithUser(r.Context(), cookie.Value)
 		if err != nil {
 			writeAuthUnavailable(w, r, "validate session", err)
 			return
 		}
-		if !ok {
+		now := a.now()
+		if !found || info.UserID <= 0 || !now.Before(info.ExpiresAt) || !info.UserFound {
 			httpapi.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		u, err := a.Catalog.GetUserByID(r.Context(), userID)
-		if errors.Is(err, sql.ErrNoRows) {
-			httpapi.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		if err != nil {
-			writeAuthUnavailable(w, r, "load session user", err)
-			return
-		}
-		if u.Banned || (adminOnly && u.Role != "admin") {
+		if info.Banned || (adminOnly && info.Role != "admin") {
 			httpapi.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		authedReq := withSessionIdentity(r)
-		authedReq = authedReq.WithContext(WithUserID(authedReq.Context(), userID))
-		next.ServeHTTP(w, authedReq)
+		if info.ExpiresAt.Sub(now) < sessionRenewBefore {
+			if err := a.renewSession(w, r, cookie.Value, now); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					httpapi.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+				writeAuthUnavailable(w, r, "renew session", err)
+				return
+			}
+		}
+		ctx := r.Context()
+		if identityHex := a.tokenIdentityHex(cookie.Value); identityHex != "" {
+			ctx = context.WithValue(ctx, sessionIdentityContextKey{}, identityHex)
+		}
+		ctx = WithUserID(ctx, info.UserID)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 

@@ -63,17 +63,41 @@ func measureCover(path string) (coverQuality, error) {
 	}
 	stepX := max(1, bounds.Dx()/coverGrid)
 	stepY := max(1, bounds.Dy()/coverGrid)
-	var sum, sumSquares, n float64
-	for y := bounds.Min.Y + stepY/2; y < bounds.Max.Y; y += stepY {
-		for x := bounds.Min.X + stepX/2; x < bounds.Max.X; x += stepX {
-			luma := float64(color.GrayModel.Convert(img.At(x, y)).(color.Gray).Y)
-			sum += luma
-			sumSquares += luma * luma
-			n++
+	var sum, sumSquares, n uint64
+	switch src := img.(type) {
+	case *image.YCbCr:
+		for y := bounds.Min.Y + stepY/2; y < bounds.Max.Y; y += stepY {
+			row := (y - src.Rect.Min.Y) * src.YStride
+			for x := bounds.Min.X + stepX/2; x < bounds.Max.X; x += stepX {
+				luma := uint64(src.Y[row+(x-src.Rect.Min.X)])
+				sum += luma
+				sumSquares += luma * luma
+				n++
+			}
+		}
+	case *image.Gray:
+		for y := bounds.Min.Y + stepY/2; y < bounds.Max.Y; y += stepY {
+			row := (y - src.Rect.Min.Y) * src.Stride
+			for x := bounds.Min.X + stepX/2; x < bounds.Max.X; x += stepX {
+				luma := uint64(src.Pix[row+(x-src.Rect.Min.X)])
+				sum += luma
+				sumSquares += luma * luma
+				n++
+			}
+		}
+	default:
+		for y := bounds.Min.Y + stepY/2; y < bounds.Max.Y; y += stepY {
+			for x := bounds.Min.X + stepX/2; x < bounds.Max.X; x += stepX {
+				luma := uint64(color.GrayModel.Convert(img.At(x, y)).(color.Gray).Y)
+				sum += luma
+				sumSquares += luma * luma
+				n++
+			}
 		}
 	}
-	mean := sum / n
-	return coverQuality{brightness: mean, contrast: math.Sqrt(max(0, sumSquares/n-mean*mean))}, nil
+	nf := float64(n)
+	mean := float64(sum) / nf
+	return coverQuality{brightness: mean, contrast: math.Sqrt(max(0, float64(sumSquares)/nf-mean*mean))}, nil
 }
 
 // coverCandidate is an encoded frame selected from the span centered at the
@@ -87,12 +111,20 @@ type coverCandidate struct {
 // usable, the one with the most contrast. Unreadable candidates are skipped;
 // the result is empty when no candidate can be read.
 func pickCover(candidates []coverCandidate, middle float64) string {
+	return pickCoverWithCache(candidates, middle, nil)
+}
+
+func pickCoverWithCache(candidates []coverCandidate, middle float64, measured map[string]coverQuality) string {
 	best, bestUsable := "", false
 	var bestDistance, bestContrast float64
 	for _, candidate := range candidates {
-		quality, err := measureCover(candidate.path)
-		if err != nil {
-			continue
+		quality, ok := measured[candidate.path]
+		if !ok {
+			var err error
+			quality, err = measureCover(candidate.path)
+			if err != nil {
+				continue
+			}
 		}
 		distance := math.Abs(candidate.at - middle)
 		better := best == ""

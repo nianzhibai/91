@@ -1,6 +1,7 @@
 package applog
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -309,10 +310,32 @@ func recordMatchesSearch(r Record, needle string) bool {
 
 // FormatText renders one record into a human-readable line for console output or text export.
 func FormatText(r Record) string {
-	var b strings.Builder
-	b.WriteString(r.Timestamp.UTC().Format(time.RFC3339Nano))
+	var b bytes.Buffer
+	b.Grow(128 + len(r.Message) + len(r.Error))
+	writeFormatText(&b, r)
+	return b.String()
+}
+
+func upperLevel(l Level) string {
+	switch l {
+	case LevelDebug:
+		return "DEBUG"
+	case LevelInfo:
+		return "INFO"
+	case LevelWarn:
+		return "WARN"
+	case LevelError:
+		return "ERROR"
+	default:
+		return strings.ToUpper(string(l))
+	}
+}
+
+func writeFormatText(b *bytes.Buffer, r Record) {
+	var scratch [64]byte
+	b.Write(r.Timestamp.UTC().AppendFormat(scratch[:0], time.RFC3339Nano))
 	b.WriteByte(' ')
-	b.WriteString(strings.ToUpper(string(r.Level)))
+	b.WriteString(upperLevel(r.Level))
 	if r.Component != "" {
 		b.WriteString(" [")
 		b.WriteString(r.Component)
@@ -321,7 +344,17 @@ func FormatText(r Record) string {
 		b.WriteString(" [http]")
 	}
 	if r.HTTP != nil {
-		fmt.Fprintf(&b, " %s %s %d %dB %.2fms", r.HTTP.Method, r.HTTP.Path, r.HTTP.Status, r.HTTP.Bytes, r.HTTP.DurationMs)
+		b.WriteByte(' ')
+		b.WriteString(string(r.HTTP.Method))
+		b.WriteByte(' ')
+		b.WriteString(r.HTTP.Path)
+		b.WriteByte(' ')
+		b.Write(strconv.AppendInt(scratch[:0], int64(r.HTTP.Status), 10))
+		b.WriteByte(' ')
+		b.Write(strconv.AppendInt(scratch[:0], int64(r.HTTP.Bytes), 10))
+		b.WriteString("B ")
+		b.Write(strconv.AppendFloat(scratch[:0], r.HTTP.DurationMs, 'f', 2, 64))
+		b.WriteString("ms")
 		if r.HTTP.Remote != "" {
 			b.WriteString(" remote=")
 			b.WriteString(r.HTTP.Remote)
@@ -339,7 +372,7 @@ func FormatText(r Record) string {
 		b.WriteString(k)
 		b.WriteByte('=')
 		if strings.ContainsAny(v, " \t\r\n\"") {
-			b.WriteString(strconv.Quote(v))
+			b.Write(strconv.AppendQuote(scratch[:0], v))
 		} else {
 			b.WriteString(v)
 		}
@@ -365,7 +398,6 @@ func FormatText(r Record) string {
 		b.WriteByte('\n')
 		b.WriteString(r.Stack)
 	}
-	return b.String()
 }
 
 func truncateUTF8(value string, maxBytes int) string {

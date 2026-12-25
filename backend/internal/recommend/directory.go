@@ -2,9 +2,10 @@ package recommend
 
 import (
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/nianzhibai/91/backend/internal/natural"
 )
@@ -68,24 +69,41 @@ func SeriesStem(fileName, title string) string {
 	if raw == "" {
 		return ""
 	}
-	var b strings.Builder
+	var stackBuf [64]byte
+	buf := stackBuf[:0]
+	if len(raw) > len(stackBuf) {
+		buf = make([]byte, 0, len(raw))
+	}
 	runeCount := 0
-	for _, r := range strings.ToLower(raw) {
-		switch {
-		case unicode.IsDigit(r):
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b < utf8.RuneSelf {
+			switch {
+			case b >= 'a' && b <= 'z':
+				buf = append(buf, b)
+				runeCount++
+			case b >= 'A' && b <= 'Z':
+				buf = append(buf, b+('a'-'A'))
+				runeCount++
+			}
+			i++
 			continue
-		case unicode.IsLetter(r):
-			b.WriteRune(r)
+		}
+		r, size := utf8.DecodeRuneInString(raw[i:])
+		i += size
+		r = unicode.ToLower(r)
+		if unicode.IsDigit(r) {
+			continue
+		}
+		if unicode.IsLetter(r) {
+			buf = utf8.AppendRune(buf, r)
 			runeCount++
-		default:
-			// Drop separators, punctuation, brackets, and spaces.
-			continue
 		}
 	}
 	if runeCount < 2 {
 		return ""
 	}
-	return b.String()
+	return string(buf)
 }
 
 // IsSeries reports whether items from one directory contain at least
@@ -145,8 +163,8 @@ func NextInSeries(anchor Candidate, peers []Candidate, exclude map[string]struct
 	if len(all) <= 1 {
 		return nil
 	}
-	sort.Slice(all, func(i, j int) bool {
-		return all[i].key.Compare(all[j].key) < 0
+	slices.SortFunc(all, func(a, b keyed) int {
+		return a.key.Compare(b.key)
 	})
 
 	anchorIdx := -1

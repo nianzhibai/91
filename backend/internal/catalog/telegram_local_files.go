@@ -2,6 +2,8 @@ package catalog
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"time"
 )
 
@@ -11,6 +13,12 @@ const TelegramLibraryRootID = "library"
 // The library root is a real directory too. Empty parent IDs mean that a video
 // has no directory, so use its name for both root and subdirectory collections.
 func (c *Catalog) migrateTelegramVideoDirectories(ctx context.Context) error {
+	var hasRow int
+	if err := c.db.QueryRowContext(ctx, `SELECT 1 FROM telegram_local_files LIMIT 1`).Scan(&hasRow); errors.Is(err, sql.ErrNoRows) {
+		return nil
+	} else if err != nil {
+		return err
+	}
 	_, err := c.db.ExecContext(ctx, `UPDATE videos
  SET parent_id=CASE WHEN f.directory='' THEN ? ELSE f.directory END,
      dir_name=CASE WHEN f.directory='' THEN ? ELSE f.directory END,

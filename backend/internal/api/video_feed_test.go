@@ -123,11 +123,24 @@ func TestVideoFeedSnapshotCursorIdempotencyAndPrivacy(t *testing.T) {
 		}
 	}
 
-	// Random recommendations stay private per request.
+	// Random recommendations stay private per request, refresh immediately on
+	// CatalogVersion() mutations, and expire cleanly at readinessSnapshotCacheTTL.
+	clock := time.Date(2026, 8, 13, 0, 0, 0, 0, time.UTC)
+	server2.homeRecommendationNow = func() time.Time { return clock }
 	r1 := requestVideoFeed(t, server2, "/api/feed?kind=recommend&count=2")
 	r2 := requestVideoFeed(t, server2, "/api/feed?kind=recommend&count=2")
 	if r1.FeedToken == "" || r2.FeedToken == "" || r1.FeedToken == r2.FeedToken || server2.videoFeeds.len() != 2 {
 		t.Fatalf("recommend tokens %q / %q len=%d", r1.FeedToken, r2.FeedToken, server2.videoFeeds.len())
+	}
+	seedVideo(t, cat, &catalog.Video{ID: "recommend-fresh", ThumbnailURL: "/p/thumb/fresh", PublishedAt: time.Now()})
+	r3 := requestVideoFeed(t, server2, "/api/feed?kind=recommend&count=20")
+	if r3.Total != 9 || !slices.Contains(videoFeedIDs(r3.Items), "recommend-fresh") {
+		t.Fatalf("recommend after catalog insert = total=%d ids=%v, want 9 with recommend-fresh", r3.Total, videoFeedIDs(r3.Items))
+	}
+	clock = clock.Add(readinessSnapshotCacheTTL)
+	r4 := requestVideoFeed(t, server2, "/api/feed?kind=recommend&count=20")
+	if r4.Total != 9 {
+		t.Fatalf("recommend after TTL expiry = total=%d, want 9", r4.Total)
 	}
 }
 

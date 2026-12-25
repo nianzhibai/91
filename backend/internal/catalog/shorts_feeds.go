@@ -181,14 +181,21 @@ func (c *Catalog) CreateShortsRecommendSnapshot(ctx context.Context) (*ShortsFee
 }
 
 func (c *Catalog) createAllVisibleRowIDSnapshot(ctx context.Context, mode string) (*ShortsFeedSnapshot, error) {
-	rows, err := c.db.QueryContext(ctx,
-		`SELECT videos.rowid
-		   FROM videos
-		  WHERE COALESCE(videos.hidden, 0) = 0
-		    AND `+activeDriveWhereSQL+`
-		    AND `+uniqueVideoWhereSQL+`
-		  ORDER BY videos.rowid ASC`,
-	)
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	driveClause, driveArgs, err := c.activeDriveFilter(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	q := `SELECT videos.rowid FROM videos WHERE COALESCE(videos.hidden, 0) = 0 AND ` + uniqueVideoWhereSQL
+	if driveClause != "" {
+		q += ` AND ` + driveClause
+	}
+	rows, err := tx.QueryContext(ctx, q, driveArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -422,11 +429,13 @@ func (c *Catalog) PruneShortsFeeds(ctx context.Context, activeSince time.Time, m
 		return nil
 	}
 	_, err := c.db.ExecContext(ctx,
-		`DELETE FROM shorts_feed_sessions WHERE token NOT IN (
-		   SELECT token FROM shorts_feed_sessions
-		    ORDER BY last_access DESC, token DESC
-		    LIMIT ?
-		 )`, maxSessions,
+		`DELETE FROM shorts_feed_sessions
+		  WHERE token NOT IN (
+		    SELECT token
+		      FROM shorts_feed_sessions
+		     ORDER BY last_access DESC, token DESC
+		     LIMIT ?
+		  )`, maxSessions,
 	)
 	return err
 }
