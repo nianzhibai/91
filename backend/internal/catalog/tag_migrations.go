@@ -17,7 +17,7 @@ import (
 
 const (
 	catalogSchemaDDLStateKey              = "catalog.schema_ddl_state"
-	catalogSchemaDDLVersion               = 8
+	catalogSchemaDDLVersion               = 9
 	durationBackfillFinishRoundMarker     = "videos.duration_backfill.finish_round.v1"
 	thumbnailStatusReconciledMarker       = "videos.thumbnail_status.url_present_to_ready_migrated"
 	failedThumbReadyPreviewRequeuedMarker = "videos.failed_thumbnail.ready_preview_requeued_v2"
@@ -798,6 +798,7 @@ func (c *Catalog) ensurePerformanceIndexes(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS idx_remote_upload_jobs_completed_video ON remote_upload_jobs(completed_video_id) WHERE completed_video_id != ''`,
 		`CREATE TRIGGER IF NOT EXISTS cleanup_video_tags_after_video_delete AFTER DELETE ON videos BEGIN DELETE FROM video_tags WHERE video_id = OLD.id; END`,
 		`CREATE TRIGGER IF NOT EXISTS cleanup_user_video_seen_after_video_delete AFTER DELETE ON videos BEGIN DELETE FROM user_video_seen WHERE video_id = OLD.id; END`,
+		`CREATE TRIGGER IF NOT EXISTS cleanup_drive_scan_miss_after_video_delete AFTER DELETE ON videos WHEN NOT EXISTS (SELECT 1 FROM videos WHERE drive_id = OLD.drive_id AND file_id = OLD.file_id) BEGIN DELETE FROM drive_scan_misses WHERE drive_id = OLD.drive_id AND file_id = OLD.file_id; END`,
 		`DELETE FROM video_tags WHERE NOT EXISTS (SELECT 1 FROM videos WHERE videos.id = video_tags.video_id)`,
 		`DELETE FROM user_video_seen WHERE NOT EXISTS (SELECT 1 FROM videos WHERE videos.id = user_video_seen.video_id)`,
 	} {

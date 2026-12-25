@@ -489,7 +489,7 @@ func verifyArchive(
 						}
 						return
 					}
-					if extractedPaths != nil && name != databaseArchivePath {
+					if !syncExtractedFilesPerFile && extractedPaths != nil && name != databaseArchivePath {
 						extractedPaths[idx] = output.Name()
 					}
 				} else if verifyErr != nil {
