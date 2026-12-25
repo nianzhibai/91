@@ -21,15 +21,17 @@ import (
 )
 
 const (
-	dbFileName             = "logs.db"
-	writeQueueCapacity     = 4096
-	writeBatchSize         = 128
-	writeFlushInterval     = 100 * time.Millisecond
-	autoPruneInterval      = 60 * time.Second
-	autoPruneBytesMax      = 2 << 20
-	walCheckpointThreshold = 4 << 20
-	significantPruneRows   = 256
-	metaComponentsLimit    = 200
+	dbFileName                 = "logs.db"
+	writeQueueCapacity         = 4096
+	writeBatchSize             = 128
+	writeFlushInterval         = 100 * time.Millisecond
+	autoPruneInterval          = 60 * time.Second
+	autoPruneBytesMax          = 2 << 20
+	walCheckpointThreshold     = 4 << 20
+	significantPruneRows       = 256
+	ftsOptimizeDeleteThreshold = 2048
+	ftsOptimizeRetryBackoff    = 5 * time.Minute
+	metaComponentsLimit        = 200
 )
 
 const insertLogSQL = `INSERT INTO logs (
@@ -141,13 +143,17 @@ type controlRequest struct {
 // Store persists structured log records in a dedicated SQLite WAL database
 // (`logs.db`) using a single asynchronous batch writer and concurrent readers.
 type Store struct {
-	directory  string
-	dbPath     string
-	writeDB    *sql.DB
-	readDB     *sql.DB
-	insertStmt *sql.Stmt // owned exclusively by writerLoop
-	hub        *Hub
-	levelFunc  func() Level
+	directory               string
+	dbPath                  string
+	writeDB                 *sql.DB
+	readDB                  *sql.DB
+	insertStmt              *sql.Stmt // owned exclusively by writerLoop
+	deletedSinceFTSOptimize int64     // owned exclusively by writerLoop
+	ftsDirty                bool      // owned exclusively by writerLoop
+	startupFTSChecked       bool      // owned exclusively by writerLoop
+	ftsOptimizeBackoffUntil time.Time // owned exclusively by writerLoop
+	hub                     *Hub
+	levelFunc               func() Level
 
 	nextID atomic.Int64
 	closed atomic.Bool
@@ -211,6 +217,7 @@ func Open(cfg StoreConfig) (*Store, error) {
 		dbPath:            dbPath,
 		writeDB:           writeDB,
 		readDB:            readDB,
+		ftsDirty:          totalCount > 0,
 		hub:               NewHub(),
 		levelFunc:         cfg.LevelFunc,
 		maxTotalSizeBytes: cfg.MaxTotalSizeBytes,
@@ -581,7 +588,9 @@ func (s *Store) writerLoop() {
 		if now := s.now(); shouldAutoPrune(now) {
 			writtenBytesSincePrune = 0
 			lastPrune = now
-			_ = s.pruneLocked(false)
+			if pruneErr := s.pruneLocked(false); pruneErr != nil {
+				s.recordWriteError(pruneErr)
+			}
 		}
 		return nil
 	}
@@ -614,7 +623,9 @@ func (s *Store) writerLoop() {
 				if now := s.now(); shouldAutoPrune(now) {
 					writtenBytesSincePrune = 0
 					lastPrune = now
-					_ = s.pruneLocked(false)
+					if pruneErr := s.pruneLocked(false); pruneErr != nil {
+						s.recordWriteError(pruneErr)
+					}
 				}
 			}
 		case req := <-s.ctrlCh:
@@ -757,9 +768,42 @@ func (s *Store) clearLocked() error {
 	s.metaTotalCount = 0
 	clear(s.metaComponents)
 	s.metaMu.Unlock()
+	s.deletedSinceFTSOptimize = 0
+	s.ftsDirty = false
+	s.startupFTSChecked = true
+	s.ftsOptimizeBackoffUntil = time.Time{}
 	_, _ = s.writeDB.Exec(`PRAGMA incremental_vacuum`)
-	_, _ = s.writeDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	_, _ = s.checkpointTruncateLocked()
 	return nil
+}
+
+// checkpointTruncateLocked attempts a non-blocking TRUNCATE WAL checkpoint and
+// reports whether it completed without an active reader pinning the WAL
+// (busy == 0). Disabling busy_timeout for this PRAGMA ensures a slow concurrent
+// Export/Query cannot stall writerLoop (and synchronous Flush callers) for 5s.
+func (s *Store) checkpointTruncateLocked() (bool, error) {
+	_, _ = s.writeDB.Exec(`PRAGMA busy_timeout = 0`)
+	defer func() { _, _ = s.writeDB.Exec(`PRAGMA busy_timeout = 5000`) }()
+	var busy, logFrames, checkpointed int
+	if err := s.writeDB.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return false, fmt.Errorf("checkpoint log wal: %w", err)
+	}
+	return busy == 0, nil
+}
+
+// compactFTSLocked merges pending FTS5 trigram delete tombstones inside
+// logs_fts_data so incremental_vacuum can reclaim dead index pages instead of
+// letting stale tombstones consume the database size budget.
+func (s *Store) compactFTSLocked() (bool, error) {
+	if _, err := s.writeDB.Exec(`INSERT INTO logs_fts(logs_fts) VALUES('optimize')`); err != nil {
+		return false, fmt.Errorf("optimize log fts: %w", err)
+	}
+	s.deletedSinceFTSOptimize = 0
+	s.ftsDirty = false
+	s.startupFTSChecked = true
+	s.ftsOptimizeBackoffUntil = time.Time{}
+	_, _ = s.writeDB.Exec(`PRAGMA incremental_vacuum`)
+	return s.checkpointTruncateLocked()
 }
 
 func (s *Store) invalidateMetaCache() {
@@ -780,23 +824,69 @@ func (s *Store) pruneLocked(explicit bool) error {
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
 			expiredDeleted = n
+			s.deletedSinceFTSOptimize += n
+			s.ftsDirty = true
 			s.invalidateMetaCache()
 		}
 	}
-	needReclaim := (explicit && expiredDeleted > 0) ||
-		expiredDeleted >= significantPruneRows ||
+
+	// Reclaim freelist pages and checkpoint WAL before inspecting storageBytes()
+	// or running FTS5 optimize. If an active reader (e.g. a slow Export) pins
+	// the WAL, defer both FTS compaction and size-budget deletion so temporary
+	// WAL frames cannot trigger deletion of live logs.
+	needPreCheckpoint := expiredDeleted > 0 ||
 		s.walBytes() >= walCheckpointThreshold ||
-		(expiredDeleted > 0 && maxBytes > 0 && s.storageBytes() > maxBytes)
-	if needReclaim {
+		(maxBytes > 0 && s.storageBytes() >= maxBytes*4/5) ||
+		s.deletedSinceFTSOptimize >= ftsOptimizeDeleteThreshold ||
+		(explicit && s.deletedSinceFTSOptimize > 0)
+	if needPreCheckpoint {
 		if expiredDeleted > 0 {
 			_, _ = s.writeDB.Exec(`PRAGMA incremental_vacuum`)
 		}
-		_, _ = s.writeDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		if s.walBytes() > 0 || expiredDeleted > 0 {
+			truncated, err := s.checkpointTruncateLocked()
+			if err != nil {
+				return err
+			}
+			if !truncated {
+				return nil
+			}
+		}
+	}
+
+	storageBytes := s.storageBytes()
+	needStartupCompact := !s.startupFTSChecked && maxBytes > 0 && storageBytes >= maxBytes*4/5
+	if !s.startupFTSChecked && !needStartupCompact {
+		s.startupFTSChecked = true
+	}
+
+	var optErr error
+	optFailed := false
+	overBudget := maxBytes > 0 && storageBytes > maxBytes
+	canOptimize := explicit || !s.now().Before(s.ftsOptimizeBackoffUntil)
+	needFTSCompact := canOptimize && (s.deletedSinceFTSOptimize >= ftsOptimizeDeleteThreshold ||
+		(explicit && s.deletedSinceFTSOptimize > 0) ||
+		(overBudget && s.ftsDirty) ||
+		needStartupCompact)
+	if needFTSCompact {
+		truncated, err := s.compactFTSLocked()
+		if err != nil {
+			optErr = err
+			optFailed = true
+			s.ftsOptimizeBackoffUntil = s.now().Add(ftsOptimizeRetryBackoff)
+			// Fall through to size-budget pruning if over budget so SQLITE_FULL
+			// during FTS segment merging cannot wedge budget enforcement.
+		} else if !truncated {
+			// A reader pinned the WAL written by optimize; defer budget checks
+			// until the WAL can be truncated cleanly.
+			return nil
+		}
 	}
 
 	if maxBytes <= 0 {
-		return nil
+		return optErr
 	}
+	prunedForBudget := false
 	for round := 0; round < 16; round++ {
 		if s.storageBytes() <= maxBytes {
 			break
@@ -817,10 +907,42 @@ func (s *Store) pruneLocked(explicit bool) error {
 			return fmt.Errorf("prune oldest logs: %w", err)
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
+			prunedForBudget = true
+			s.deletedSinceFTSOptimize += n
+			s.ftsDirty = true
 			s.invalidateMetaCache()
 		}
 		_, _ = s.writeDB.Exec(`PRAGMA incremental_vacuum`)
-		_, _ = s.writeDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		truncated, err := s.checkpointTruncateLocked()
+		if err != nil {
+			return err
+		}
+		if !truncated {
+			break
+		}
+		if s.storageBytes() > maxBytes && !optFailed && s.ftsDirty {
+			truncated, err := s.compactFTSLocked()
+			if err != nil {
+				optFailed = true
+				s.ftsOptimizeBackoffUntil = s.now().Add(ftsOptimizeRetryBackoff)
+				if optErr == nil {
+					optErr = err
+				}
+				continue
+			}
+			if !truncated {
+				break
+			}
+		}
+	}
+	if optErr != nil {
+		// If fallback row deletion still brought storage within budget, surface
+		// the compaction warning in WriteHealth without failing budget recovery.
+		if prunedForBudget && s.storageBytes() <= maxBytes {
+			s.recordWriteError(optErr)
+			return nil
+		}
+		return optErr
 	}
 	return nil
 }
