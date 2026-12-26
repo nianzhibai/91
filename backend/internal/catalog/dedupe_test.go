@@ -23,6 +23,7 @@ func assertDuplicateRecords(t *testing.T, cat *Catalog, want int) {
 }
 
 func TestApplyDuplicateVideoDeletionsIsAtomicAndRetargetsReferences(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	now := time.Date(2026, 8, 23, 0, 0, 0, 0, time.UTC)
 	videos := []*Video{
@@ -106,6 +107,7 @@ VALUES (?, 'old-a', 'shorts', 'complete', 5000, 5000, 1, 100), (?, 'old-b', 'sho
 }
 
 func TestApplyDuplicateVideoDeletionsRevisionGuards(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Date(2026, 8, 23, 0, 0, 0, 0, time.UTC)
 
@@ -178,6 +180,7 @@ func TestApplyDuplicateVideoDeletionsRevisionGuards(t *testing.T) {
 }
 
 func TestScanAndCrawlerDuplicateRecordsCoalesceAndAbortAtomically(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "catalog.db")
 	cat := openTestCatalogAt(t, path)
@@ -256,6 +259,7 @@ func TestScanAndCrawlerDuplicateRecordsCoalesceAndAbortAtomically(t *testing.T) 
 }
 
 func TestDuplicateRecordsCommitWithTransitiveMerges(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, failure := range []string{"", "audit", "retirement"} {
 		t.Run("failure="+failure, func(t *testing.T) {
@@ -319,6 +323,7 @@ func TestDuplicateRecordsCommitWithTransitiveMerges(t *testing.T) {
 }
 
 func TestDuplicateReviewsRefreshDismissAndMerge(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTestVideos(t, cat,
 		&Video{ID: "a", Size: 100, DurationSeconds: 300},

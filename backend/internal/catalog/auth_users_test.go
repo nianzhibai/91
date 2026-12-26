@@ -28,6 +28,7 @@ func loginFailureCount(t *testing.T, c *Catalog, ip string) int {
 }
 
 func TestUsersAndBanCRUD(t *testing.T) {
+	t.Parallel()
 	c, ctx := openTestCatalog(t)
 
 	id1, err := c.CreateUser(ctx, "user1", "pass1", "user")
@@ -81,6 +82,7 @@ func TestUsersAndBanCRUD(t *testing.T) {
 }
 
 func TestAdminSetupLifecycleAndBackfill(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "catalog.db")
 	c := openTestCatalogAt(t, path)
@@ -131,6 +133,7 @@ func TestAdminSetupLifecycleAndBackfill(t *testing.T) {
 }
 
 func TestInitializeAdminIsAtomicAndSerialized(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("rolls back on marker failure", func(t *testing.T) {
@@ -182,6 +185,7 @@ func TestInitializeAdminIsAtomicAndSerialized(t *testing.T) {
 }
 
 func TestPasswordResetRevokesSessionsAtomicallyAndBlocksStaleLogin(t *testing.T) {
+	t.Parallel()
 	c, ctx := openTestCatalog(t)
 	id, err := c.CreateUser(ctx, "owner", "old-hash", "admin")
 	if err != nil {
@@ -256,6 +260,7 @@ func TestPasswordResetRevokesSessionsAtomicallyAndBlocksStaleLogin(t *testing.T)
 }
 
 func TestLoginProtectionWindowBanUnbanAndReset(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "catalog.db")
 	first := openTestCatalogAt(t, path)
@@ -328,6 +333,7 @@ func TestLoginProtectionWindowBanUnbanAndReset(t *testing.T) {
 }
 
 func TestLoginFailureBanAndResetAreAtomic(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("failure and ban commit together", func(t *testing.T) {
@@ -373,6 +379,7 @@ func TestLoginFailureBanAndResetAreAtomic(t *testing.T) {
 }
 
 func TestConcurrentLoginFailuresAndCancellation(t *testing.T) {
+	t.Parallel()
 	c, ctx := openTestCatalog(t)
 	now := time.Now()
 

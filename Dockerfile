@@ -61,24 +61,68 @@ WORKDIR /app/backend
 
 COPY backend/go.mod backend/go.sum ./
 COPY backend/vendor/ vendor/
+
+# Pre-compile vendored dependencies into the builder layer's GOCACHE so remote
+# BuildKit caches preserve them across CI runs (cache mounts are local-only).
+ENV GOCACHE=/root/.cache/go-build
+RUN set -eux; \
+    pkgs="$(CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go list -e -f '{{if not .Error}}{{.ImportPath}}{{end}}' \
+      github.com/gotd/td/tg \
+      github.com/gotd/td/telegram \
+      github.com/gotd/td/telegram/auth \
+      github.com/gotd/td/telegram/downloader \
+      github.com/gotd/td/telegram/message/html \
+      github.com/gotd/td/telegram/updates \
+      modernc.org/sqlite \
+      github.com/OpenListTeam/wopan-sdk-go \
+      github.com/SheltonZhu/115driver/pkg/driver \
+      github.com/aliyun/aliyun-oss-go-sdk/oss \
+      github.com/andybalholm/brotli \
+      github.com/go-chi/chi/v5 \
+      github.com/go-chi/chi/v5/middleware \
+      github.com/go-resty/resty/v2 \
+      github.com/google/uuid \
+      github.com/skip2/go-qrcode \
+      golang.org/x/crypto/bcrypt \
+      golang.org/x/image/webp \
+      golang.org/x/mod/semver \
+      golang.org/x/net/html \
+      golang.org/x/net/proxy \
+      golang.org/x/text/encoding/simplifiedchinese \
+      gopkg.in/yaml.v3)"; \
+    if [ -n "$pkgs" ]; then \
+      CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath $pkgs; \
+    fi
+
 COPY backend/cmd/ cmd/
 COPY backend/internal/ internal/
 COPY backend/config_template.go backend/config.example.yaml ./
-RUN --mount=type=cache,id=go-build-${TARGETARCH},target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /out/server ./cmd/server \
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /out/server ./cmd/server \
     && chmod 755 /out/server
 
 # ---- Fetch and verify the pinned frontend releases (or offline artifacts) ----
-FROM backend AS frontend
+FROM --platform=$BUILDPLATFORM golang:1.27.3-bookworm AS frontend
+
+WORKDIR /app/backend
+
+COPY backend/go.mod backend/go.sum ./
+COPY backend/vendor/modules.txt vendor/modules.txt
+COPY backend/vendor/golang.org/ vendor/golang.org/
+COPY backend/internal/atomicfile/ internal/atomicfile/
+COPY backend/internal/filelock/ internal/filelock/
+COPY backend/internal/githubrepo/ internal/githubrepo/
+COPY backend/internal/frontend/ internal/frontend/
+COPY backend/internal/httpapi/ internal/httpapi/
+COPY backend/cmd/frontend-package/ cmd/frontend-package/
+RUN CGO_ENABLED=0 go build -o /out/frontend-package ./cmd/frontend-package
+
 COPY frontend.lock.json /app/frontend.lock.json
 COPY frontend-bundle/ /bundle/
-RUN --mount=type=cache,id=go-build-host,target=/root/.cache/go-build \
-    CGO_ENABLED=0 go build -o /out/frontend-package ./cmd/frontend-package \
-    && if ls /bundle/*.tar.gz >/dev/null 2>&1; then \
-         /out/frontend-package --lock /app/frontend.lock.json --archives /bundle --output /out/frontend; \
-       else \
-         /out/frontend-package --lock /app/frontend.lock.json --output /out/frontend; \
-       fi
+RUN if ls /bundle/*.tar.gz >/dev/null 2>&1; then \
+      /out/frontend-package --lock /app/frontend.lock.json --archives /bundle --output /out/frontend; \
+    else \
+      /out/frontend-package --lock /app/frontend.lock.json --output /out/frontend; \
+    fi
 
 # ---- Shared application runtime ----
 FROM debian:bookworm-slim AS application

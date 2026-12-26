@@ -165,6 +165,7 @@ func waitForTransferState(t *testing.T, mgr *backuptransfer.Manager, id, want st
 }
 
 func TestPeerBackupTransferSupportsPlainHTTP(t *testing.T) {
+	t.Parallel()
 	source := newTransferTestBackupEnv(t)
 	target := newTransferTestBackupEnv(t)
 	sourceRecord := createTransferTestBackup(t, source.backups)
@@ -200,6 +201,7 @@ func TestPeerBackupTransferSupportsPlainHTTP(t *testing.T) {
 }
 
 func TestCancelPeerBackupTransfer(t *testing.T) {
+	t.Parallel()
 	for _, side := range []string{"sender", "receiver"} {
 		t.Run(side, func(t *testing.T) {
 			source := newTransferTestBackupEnv(t)
@@ -280,6 +282,7 @@ func TestCancelPeerBackupTransfer(t *testing.T) {
 }
 
 func TestPeerBackupTransferImportsDirectlyAndRecoversIdempotentReceipt(t *testing.T) {
+	t.Parallel()
 	source := newTransferTestBackupEnv(t)
 	target := newTransferTestBackupEnv(t)
 	sourceRecord := createTransferTestBackup(t, source.backups)

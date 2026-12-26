@@ -9,6 +9,7 @@ import (
 )
 
 func TestBlacklistedContentStaysOutFromEveryIngress(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTestVideos(t, cat, &Video{ID: "A", DriveID: "one", FileID: "a", ContentHash: "h", SampledSHA256: "s2:s", FileName: "a.mp4", Size: 10})
 	blacklistVideo(t, cat, "A")
@@ -48,6 +49,7 @@ func TestBlacklistedContentStaysOutFromEveryIngress(t *testing.T) {
 }
 
 func TestRestoreLiftsContentBlockAndVisibleCopyPreventsBlacklisting(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTestVideos(t, cat,
 		&Video{ID: "A", DriveID: "one", FileID: "a", ContentHash: "h", FileName: "a.mp4", Size: 10},
@@ -91,6 +93,7 @@ func TestRestoreLiftsContentBlockAndVisibleCopyPreventsBlacklisting(t *testing.T
 }
 
 func TestFileNameMatchRequiresAgreeingSignals(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	base := time.UnixMilli(1_800_000_000_000)
 	seedTestVideos(t, cat,
@@ -126,6 +129,7 @@ func TestFileNameMatchRequiresAgreeingSignals(t *testing.T) {
 }
 
 func TestDeletionIncludesCopiesAwaitingUsableSize(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, physical := range []bool{false, true} {
 		cat, _ := openTestCatalog(t)
@@ -158,6 +162,7 @@ func TestDeletionIncludesCopiesAwaitingUsableSize(t *testing.T) {
 }
 
 func TestKeepingDuplicatesHandsMergedCopiesOn(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	keep := false
 	remove := func(context.Context, *Video, bool) error { return nil }

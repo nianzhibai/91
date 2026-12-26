@@ -18,6 +18,7 @@ import (
 )
 
 func TestOneTimeShareRouteClaimsOnceAndStreamsWithoutLogin(t *testing.T) {
+	t.Parallel()
 	cat := openTestCatalog(t)
 	uploadDir := t.TempDir()
 	const fileName, fileBody = "shared.mp4", "video-bytes"

@@ -17,6 +17,7 @@ import (
 )
 
 func TestDriveCredentialLease(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("preserves skip dirs and blocks stale remounted lease", func(t *testing.T) {
@@ -74,6 +75,7 @@ func TestDriveCredentialLease(t *testing.T) {
 }
 
 func TestListDriveDirChildrenStatusAndAttachErrors(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat, _ := openTestCatalog(t)
 	const attachErr = "pikpak error_code=4126 error=invalid_grant"
@@ -140,6 +142,7 @@ func (d *directoryRetryFastDrive) ListDirsOnly(ctx context.Context, parent strin
 }
 
 func TestDirectoryBrowserRetriesReads(t *testing.T) {
+	t.Parallel()
 	for _, fast := range []bool{false, true} {
 		for _, outcome := range []string{"recovery", "exhausted", "permanent", "canceled"} {
 			name := map[bool]string{false: "list/", true: "fast/"}[fast] + outcome
@@ -220,6 +223,7 @@ func TestDirectoryBrowserRetriesReads(t *testing.T) {
 }
 
 func TestDeferredDriveConfigGateAndTaskSnapshot(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("defers runtime and scan scopes coalesces callbacks and preserves task snapshot", func(t *testing.T) {
@@ -316,6 +320,7 @@ func TestDeferredDriveConfigGateAndTaskSnapshot(t *testing.T) {
 }
 
 func TestDriveDeleteGateTransitions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("drains tasks supersedes pending config and retires gate", func(t *testing.T) {
@@ -410,6 +415,7 @@ func TestDriveDeleteGateTransitions(t *testing.T) {
 }
 
 func TestDirectoryRevisionEvents(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, deferred := range []bool{false, true} {
 		for _, fail := range []bool{false, true} {

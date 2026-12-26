@@ -38,19 +38,26 @@ flowchart TD
   successful CI run on the branch, so changes from replaced or failed runs
   still reach the published images. Rerunning the already-succeeded commit
   (`base === head`) falls back to running everything.
-- Documentation-only changes (including `ReadMeImage/`) skip tests and image
-  builds. Test-only, SDK, custom-frontend example, and Node tooling changes run
-  `checks.yml` without rebuilding images. Backend changes also run Node tests
-  because some assertions inspect Go source. Deployment scripts, workflows, and
-  unknown inputs run everything. Missing diff information also runs everything.
+- Documentation-only changes (including `ReadMeImage/`, `.github/FUNDING.yml`,
+  and `.github/dependabot.yml`) skip tests and image builds. Test-only, SDK,
+  custom-frontend example, and Node tooling changes run `checks.yml` without
+  rebuilding images. Backend changes also run Node tests because some assertions
+  inspect Go source. Deployment scripts, workflows, and unknown inputs run
+  everything. Missing diff information also runs everything.
 - Tags and manual runs always run all checks. Failed or canceled jobs cannot
   pass `Check`; skips are accepted only when change detection permits them.
 - Superseded pull request runs are canceled. Runs on `main` are never canceled
   mid-publication; newer pushes wait.
-- Docker builds run on two native runners (`amd64` and `arm64`), with the
-  `arm64` runner building both standard and Rockchip variants sequentially to
-  reuse the warm local BuildKit cache. Only pushing runs (`main` and releases)
-  write to the GitHub Actions Docker cache.
+- Docker builds run on two native runners (`amd64` and `arm64`) using
+  `.github/docker-bake.hcl`, with the `arm64` runner building standard and
+  Rockchip variants concurrently in a single BuildKit bake graph. Only pushes to
+  `main` write to the GHCR `buildcache-*` registry cache tags (PRs and release
+  tags read only).
+- `checks.yml` overlaps Linux `apt-get` test-dependency installation with Go
+  setup and `go vet`, and maintains a rolling `main`-only `GOCACHE` for backend
+  tests. `prepare-frontend.yml` caches and SHA-256-verifies pinned frontend
+  archives without installing Go; manifest compatibility is verified during the
+  Docker `frontend` stage and `scripts/build-release.sh`.
 - Images are pushed by digest before checks finish, but tags are only applied
   after checks pass. Failed runs leave untagged image versions in GHCR until
   `cleanup-ghcr.yml` prunes unreferenced versions.

@@ -16,6 +16,7 @@ import (
 )
 
 func TestHandleVideoRecommendationsWiringAndFallback(t *testing.T) {
+	t.Parallel()
 	t.Run("multi-signal reach and compact cards", func(t *testing.T) {
 		cat := openTestCatalog(t)
 		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -84,6 +85,7 @@ func TestHandleVideoRecommendationsWiringAndFallback(t *testing.T) {
 }
 
 func TestRecommendationTagStatsCacheAndRecallFilter(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	clock := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -132,6 +134,7 @@ type videoReactionResponse struct {
 }
 
 func TestVideoReactionsLifecycleAndAccountScoping(t *testing.T) {
+	t.Parallel()
 	cat := openTestCatalog(t)
 	seedVideo(t, cat, &catalog.Video{ID: "v-1"})
 	alice := seedUser(t, cat, "alice", "user")
@@ -188,6 +191,7 @@ func TestVideoReactionsLifecycleAndAccountScoping(t *testing.T) {
 }
 
 func TestVideoReactionsRequireAuthAndValidateInput(t *testing.T) {
+	t.Parallel()
 	cat := openTestCatalog(t)
 	seedVideo(t, cat, &catalog.Video{ID: "video-1"})
 	uid := seedUser(t, cat, "viewer", "user")

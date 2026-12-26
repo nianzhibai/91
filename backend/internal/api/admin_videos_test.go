@@ -19,6 +19,7 @@ import (
 )
 
 func TestAdminUpdateVideoMetadataValidationAndCover(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	_, _ = cat.EnsureTag(ctx, "Alice", "user")
@@ -63,6 +64,7 @@ func TestAdminUpdateVideoMetadataValidationAndCover(t *testing.T) {
 }
 
 func TestAdminDeleteVideoOptionsAndConflict(t *testing.T) {
+	t.Parallel()
 	var gotOpts catalog.VideoDeletionOptions
 	srv := &AdminServer{
 		OnDeleteVideo: func(_ context.Context, id string, opts catalog.VideoDeletionOptions) (DeleteVideoResult, error) {
@@ -94,6 +96,7 @@ func TestAdminDeleteVideoOptionsAndConflict(t *testing.T) {
 }
 
 func TestAdminVideoDeletionPreviewAndExecution(t *testing.T) {
+	t.Parallel()
 	cat := openTestCatalog(t)
 	seed := func(id, drive string) {
 		seedVideo(t, cat, &catalog.Video{ID: id, DriveID: drive, FileID: "file", ContentHash: "hash", FileName: "clip.mp4"})
@@ -147,6 +150,7 @@ func TestAdminVideoDeletionPreviewAndExecution(t *testing.T) {
 }
 
 func TestRemoveBlacklistRestoreSemantics(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	now := time.Now()
@@ -213,6 +217,7 @@ func TestRemoveBlacklistRestoreSemantics(t *testing.T) {
 }
 
 func TestStartBlacklistSourceDeleteValidationAndDispatch(t *testing.T) {
+	t.Parallel()
 	var gotReq BlacklistSourceDeleteRequest
 	calls := 0
 	srv := &AdminServer{
@@ -247,6 +252,7 @@ func TestStartBlacklistSourceDeleteValidationAndDispatch(t *testing.T) {
 }
 
 func TestAdminListVideosFiltersPaginationAndMetadata(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	t1 := time.Date(2026, time.July, 10, 23, 30, 0, 0, time.Local)
@@ -291,6 +297,7 @@ func TestAdminListVideosFiltersPaginationAndMetadata(t *testing.T) {
 }
 
 func TestAdminListVideosRejectsInvalidFilters(t *testing.T) {
+	t.Parallel()
 	admin := &AdminServer{Catalog: openTestCatalog(t)}
 	tomorrow := time.Now().In(time.Local).AddDate(0, 0, 1).Format(adminVideoDateLayout)
 	for _, target := range []string{
@@ -307,6 +314,7 @@ func TestAdminListVideosRejectsInvalidFilters(t *testing.T) {
 }
 
 func TestAdminTagCRUDClassificationAndJobStatus(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	seedVideo(t, cat, &catalog.Video{ID: "v1", Title: "清纯短发"})
@@ -364,6 +372,7 @@ func TestAdminTagCRUDClassificationAndJobStatus(t *testing.T) {
 }
 
 func TestAdminMergedVideoRoutes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	seedVideo(t, cat, &catalog.Video{ID: "a", Size: 100})
@@ -410,6 +419,7 @@ func TestAdminMergedVideoRoutes(t *testing.T) {
 }
 
 func TestAdminDuplicateReviewRoutes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	for _, id := range []string{"a", "b", "c"} {

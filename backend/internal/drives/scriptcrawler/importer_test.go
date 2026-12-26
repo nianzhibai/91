@@ -255,6 +255,7 @@ else:
 }
 
 func TestCrawlerRunOnceSkipsThenRestoresRetainedLocalVideo(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	var requests atomic.Int32
 	var failRemote atomic.Bool
@@ -340,6 +341,7 @@ else:
 }
 
 func TestImporterRestoreRequestedVideosMatchesCurrentRulesForTaglessVideo(t *testing.T) {
+	t.Parallel()
 	for _, manual := range []bool{false, true} {
 		name := "automatic"
 		if manual {
@@ -389,6 +391,7 @@ func TestImporterRestoreRequestedVideosMatchesCurrentRulesForTaglessVideo(t *tes
 }
 
 func TestCrawlerRunOnceSkipsExactDuplicateAndBlacklisted(t *testing.T) {
+	t.Parallel()
 	for _, blacklisted := range []bool{false, true} {
 		name := "live_duplicate"
 		if blacklisted {
@@ -461,6 +464,7 @@ stop()
 }
 
 func TestNearDuplicateSamplesOnlyWhenSignaturesExist(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	cat, err := catalog.Open(filepath.Join(dir, "catalog.db"))
@@ -493,6 +497,7 @@ func TestNearDuplicateSamplesOnlyWhenSignaturesExist(t *testing.T) {
 }
 
 func TestCrawlerImportNearDuplicateKeepsExistingCanonical(t *testing.T) {
+	t.Parallel()
 	ffmpeg := requireFFmpeg(t)
 	sharedDir := t.TempDir()
 	libraryClip := filepath.Join(sharedDir, "library.mp4")
@@ -581,6 +586,7 @@ func TestCrawlerImportNearDuplicateKeepsExistingCanonical(t *testing.T) {
 }
 
 func TestProbeDurationEnablesNearDupeAndPersistsSignatureWhenScriptOmitsDuration(t *testing.T) {
+	t.Parallel()
 	ffmpeg := requireFFmpeg(t)
 	ffprobe, err := exec.LookPath("ffprobe")
 	if err != nil {
@@ -640,6 +646,7 @@ func TestProbeDurationEnablesNearDupeAndPersistsSignatureWhenScriptOmitsDuration
 }
 
 func TestProbeDownloadedVideoPrefersVideoStreamDurationOverLongerAudio(t *testing.T) {
+	t.Parallel()
 	ffmpeg := requireFFmpeg(t)
 	ffprobe, err := exec.LookPath("ffprobe")
 	if err != nil {
@@ -659,6 +666,7 @@ func TestProbeDownloadedVideoPrefersVideoStreamDurationOverLongerAudio(t *testin
 }
 
 func TestFailedPublishCompensatesAdmissionSoNextCrawlRetries(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	cat, err := catalog.Open(filepath.Join(tmp, "catalog.db"))
@@ -694,6 +702,7 @@ func TestFailedPublishCompensatesAdmissionSoNextCrawlRetries(t *testing.T) {
 }
 
 func TestConcurrentDownloadPipeline(t *testing.T) {
+	t.Parallel()
 	t.Run("strict_target_and_ordered_commits", func(t *testing.T) {
 		var inFlight, maxInFlight, importedEvents atomic.Int32
 		releaseFirst := make(chan struct{})
@@ -879,6 +888,7 @@ func hijackTruncated200(w http.ResponseWriter, totalLen int, etag, chunk string)
 }
 
 func TestHTTPDownloadStallWatchdogAndRangeResume(t *testing.T) {
+	t.Parallel()
 	full := strings.Repeat("0123456789abcdef", 64)
 
 	t.Run("stall_watchdog_aborts_promptly", func(t *testing.T) {

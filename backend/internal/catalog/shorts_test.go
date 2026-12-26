@@ -12,6 +12,7 @@ import (
 )
 
 func TestRandomVideosExcludingAndReadyThumbnails(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	now := time.Now()
 	for i := range 4 {
@@ -46,6 +47,7 @@ func TestRandomVideosExcludingAndReadyThumbnails(t *testing.T) {
 }
 
 func TestShortsFeedSessionRoundTripAndPruning(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	base := time.Now()
 
@@ -92,6 +94,7 @@ func TestShortsFeedSessionRoundTripAndPruning(t *testing.T) {
 }
 
 func TestUserVideoEventsRetentionPruningAndDislikeSignalCap(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	uid, _ := cat.CreateUser(ctx, "viewer", "hash", "user")
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -161,6 +164,7 @@ func TestUserVideoEventsRetentionPruningAndDislikeSignalCap(t *testing.T) {
 }
 
 func TestShortsSeenRecallFiltersAndLifecycle(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	aliceID, _ := cat.CreateUser(ctx, "alice", "hash", "user")
 	bobID, _ := cat.CreateUser(ctx, "bob", "hash", "user")
@@ -242,6 +246,7 @@ func TestShortsSeenRecallFiltersAndLifecycle(t *testing.T) {
 }
 
 func TestCreateShortsUnseenSnapshotReadLockAndSkipCrowding(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	uid, _ := cat.CreateUser(ctx, "reader", "hash", "user")
 	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
@@ -278,6 +283,7 @@ func TestCreateShortsUnseenSnapshotReadLockAndSkipCrowding(t *testing.T) {
 }
 
 func TestSingleUnseenVideoWithAfterCycleReset(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	uid, _ := cat.CreateUser(ctx, "solo", "hash", "user")
 	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)

@@ -79,6 +79,7 @@ func expectBudgetStarts(t *testing.T, started <-chan string, count int, distinct
 }
 
 func TestLiveGenerationBudgetAndDriveParallelism(t *testing.T) {
+	t.Parallel()
 	t.Run("shared cloud budget updates live without replacing limiter", func(t *testing.T) {
 		cat, _ := openTestCatalog(t)
 		a := &App{cat: cat}
@@ -311,6 +312,7 @@ func seedGenerationRequestVideo(t *testing.T, app *App, driveID, id, state strin
 }
 
 func TestGenerationWaitIncludesCoverAfterMediaJob(t *testing.T) {
+	t.Parallel()
 	for _, allDrives := range []bool{false, true} {
 		t.Run(map[bool]string{false: "single", true: "all"}[allDrives], func(t *testing.T) {
 			app, release := newGenerationRequestApp(t)
@@ -375,6 +377,7 @@ func failedGenerationScanApp(t *testing.T, enabled bool) (*App, *serverTreeScanD
 }
 
 func TestScanRetriesFailedGenerationAfterCleanup(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name                string
 		enabled, fail, canc bool
@@ -442,6 +445,7 @@ func (g *failingRetryTeaserGenerator) attempts() int {
 }
 
 func TestFailedGenerationRetryDisciplineAndNightlyWait(t *testing.T) {
+	t.Parallel()
 	t.Run("terminal failure waits for next scan before retrying", func(t *testing.T) {
 		app, drv := failedGenerationScanApp(t, true)
 		gen := &failingRetryTeaserGenerator{}
@@ -503,6 +507,7 @@ func TestFailedGenerationRetryDisciplineAndNightlyWait(t *testing.T) {
 }
 
 func TestRequestDriveGenerationStatesGuardsAndConcurrency(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("ready and duration-only background probe", func(t *testing.T) {
@@ -634,6 +639,7 @@ func TestRequestDriveGenerationStatesGuardsAndConcurrency(t *testing.T) {
 }
 
 func TestAppGenerationWiringEndToEnd(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cat, _ := openTestCatalog(t)

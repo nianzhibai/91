@@ -9,6 +9,7 @@ import (
 )
 
 func TestListVideosKeywordDirectoryMultiTermAndWildcards(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTestVideos(t, cat,
 		&Video{ID: "trip", FileName: "片段.mp4", Title: "海边剪辑", Author: "alice", DirName: "2025", AncestorDirNames: []string{"片库", "旅行", "2025"}},
@@ -68,6 +69,7 @@ func TestListVideosKeywordDirectoryMultiTermAndWildcards(t *testing.T) {
 }
 
 func TestRelevanceSearchOrderRanksNamesThenGroupsDirectories(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	now := time.Now()
 	seed := func(id, fileName, parentID string, likes int, dirs ...string) {
@@ -130,6 +132,7 @@ func TestRelevanceSearchOrderRanksNamesThenGroupsDirectories(t *testing.T) {
 }
 
 func TestListVideosFiltersAndSortOrders(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	localDate := func(m time.Month, d int) time.Time { return time.Date(2026, m, d, 12, 0, 0, 0, time.Local) }
 
@@ -214,6 +217,7 @@ func TestListVideosFiltersAndSortOrders(t *testing.T) {
 }
 
 func TestListVisibleVideosByDirectoryAndNaturalOrder(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		left, right string
 		want        int
@@ -260,6 +264,7 @@ func TestListVisibleVideosByDirectoryAndNaturalOrder(t *testing.T) {
 }
 
 func TestVisibleVideoSummariesByIDsReturnsOnlyVisibleCardsInSnapshotOrder(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	base := time.UnixMilli(1_800_000_000_000)
 	for i, id := range []string{"first", "second", "hidden"} {

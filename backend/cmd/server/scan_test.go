@@ -34,6 +34,7 @@ func scanResultTestApp(t *testing.T) (*App, *serverTreeScanDrive) {
 }
 
 func TestScanReplacementSurvivesFirstScanAndRetainsLiveDeduplication(t *testing.T) {
+	t.Parallel()
 	for _, hash := range []string{"same-hash", ""} {
 		t.Run("hash="+hash, func(t *testing.T) {
 			app, drv := scanResultTestApp(t)
@@ -90,6 +91,7 @@ func (d *generationResetScanDrive) List(ctx context.Context, dirID string) ([]dr
 }
 
 func TestRunScanStatesPersistenceAndStreamReset(t *testing.T) {
+	t.Parallel()
 	t.Run("partial discovery persists and clears active work", func(t *testing.T) {
 		app, drv := scanResultTestApp(t)
 		drv.entries["root"] = []drives.Entry{
@@ -166,6 +168,7 @@ func (d *cleanupCancelingDrive) List(ctx context.Context, dirID string) ([]drive
 }
 
 func TestRunScanRetainsPartialCleanupCounts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, stage := range []string{"missing", "skip policy", "legacy skip policy"} {
 		t.Run(stage, func(t *testing.T) {
@@ -254,6 +257,7 @@ func TestRunScanRetainsPartialCleanupCounts(t *testing.T) {
 }
 
 func TestScheduleScanConcurrencyAndGenerationExclusion(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cat, _ := openTestCatalog(t)
@@ -306,6 +310,7 @@ func TestScheduleScanConcurrencyAndGenerationExclusion(t *testing.T) {
 }
 
 func TestRunScanMissingFileCleanup(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("clean scan removes missing immediately without tombstoning", func(t *testing.T) {
@@ -386,6 +391,7 @@ func TestRunScanMissingFileCleanup(t *testing.T) {
 }
 
 func TestRunScanRecoversInvalidSizeWithoutBlacklisting(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat, dbPath := openTestCatalog(t)
 	const driveID, videoID = "size-drive", "original-public-id"
@@ -437,6 +443,7 @@ func TestRunScanRecoversInvalidSizeWithoutBlacklisting(t *testing.T) {
 }
 
 func TestMissingFileCleanupModeUsesPresenceIntegrity(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		snapshot scanner.Snapshot
@@ -455,6 +462,7 @@ func TestMissingFileCleanupModeUsesPresenceIntegrity(t *testing.T) {
 }
 
 func TestRunScanSkipPolicyAndLegacyBackfill(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("skip policy root scope move refresh update failure protection and cancel", func(t *testing.T) {

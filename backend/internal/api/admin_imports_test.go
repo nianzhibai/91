@@ -42,6 +42,7 @@ func (f *fakeRemoteUploadService) Cancel(_ context.Context, id string) (*catalog
 }
 
 func TestAdminTelegramVideoFilterSurvivesCloudMigrationAndIgnoresTags(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	_, _ = cat.TelegramPaused(ctx, 123)
@@ -85,6 +86,7 @@ func TestAdminTelegramVideoFilterSurvivesCloudMigrationAndIgnoresTags(t *testing
 }
 
 func TestImportJobsAPIPrivacyFilteringPaginationAndLimits(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	_, _ = cat.TelegramPaused(ctx, 123)
@@ -161,6 +163,7 @@ func TestImportJobsAPIPrivacyFilteringPaginationAndLimits(t *testing.T) {
 }
 
 func TestRemoteUploadCreateValidationAndRedaction(t *testing.T) {
+	t.Parallel()
 	cat := openTestCatalog(t)
 	_, _ = cat.CreateTagAndClassify(context.Background(), "奶子", "user")
 	now := time.Now()
@@ -202,6 +205,7 @@ func TestRemoteUploadCreateValidationAndRedaction(t *testing.T) {
 }
 
 func TestRemoteUploadListAndCancel(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	job := &catalog.RemoteUploadJob{ID: "remote-1", SourceLabel: "cdn.example/v.mp4", State: catalog.RemoteUploadDownloading, CreatedAt: now, UpdatedAt: now}
 	svc := &fakeRemoteUploadService{listJobs: []*catalog.RemoteUploadJob{job}, cancelJob: job}

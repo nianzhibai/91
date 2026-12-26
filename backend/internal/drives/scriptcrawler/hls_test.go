@@ -312,6 +312,7 @@ func startHLSTestSOCKSProxy(t *testing.T, origin, scheme string) string {
 }
 
 func TestHLSRelayPreservesHTTPSByteRangesAndInitMaps(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Accept-Encoding") != "identity" {
 			t.Error("HLS resources must request identity encoding")
@@ -363,6 +364,7 @@ func TestHLSRelayPreservesHTTPSByteRangesAndInitMaps(t *testing.T) {
 }
 
 func TestHLSDownloadProxyFailureDoesNotFallBackToDirect(t *testing.T) {
+	t.Parallel()
 	ffmpeg := requireFFmpeg(t)
 	var directRequests atomic.Int32
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -395,6 +397,7 @@ func TestHLSDownloadProxyFailureDoesNotFallBackToDirect(t *testing.T) {
 }
 
 func TestHLSRelayCancellationStopsUpstreamAndClosesListener(t *testing.T) {
+	t.Parallel()
 	started := make(chan struct{})
 	stopped := make(chan struct{})
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -439,6 +442,7 @@ func TestHLSRelayCancellationStopsUpstreamAndClosesListener(t *testing.T) {
 }
 
 func TestHLSRelayConcurrentPrefetchAndStalled503Retry(t *testing.T) {
+	t.Parallel()
 	var inFlight, maxInFlight, seg2Attempts atomic.Int32
 	unblockStalled := make(chan struct{})
 	defer close(unblockStalled)

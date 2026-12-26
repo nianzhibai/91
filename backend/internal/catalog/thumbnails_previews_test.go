@@ -8,6 +8,7 @@ import (
 )
 
 func TestResetMissingLocalThumbnailsAndPreviewsGuardVersions(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	now := time.Now()
 	seedTestVideos(t, cat,
@@ -61,6 +62,7 @@ func TestResetMissingLocalThumbnailsAndPreviewsGuardVersions(t *testing.T) {
 }
 
 func TestAssetRevisionsChangeOnlyWithOwnAsset(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	rev := time.UnixMilli(1_778_863_000_123)
 	seedTestVideos(t, cat, &Video{
@@ -97,6 +99,7 @@ func TestAssetRevisionsChangeOnlyWithOwnAsset(t *testing.T) {
 }
 
 func TestGeneratedThumbnailNeverReplacesAnotherOwnersCover(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTestVideos(t, cat,
 		&Video{ID: "bare", Size: 100, DurationSeconds: 90},
@@ -137,6 +140,7 @@ func TestGeneratedThumbnailNeverReplacesAnotherOwnersCover(t *testing.T) {
 }
 
 func TestReadyPreviewRecoversFailedAndPendingThumbnails(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTestVideos(t, cat,
 		&Video{ID: "failed-thumb", PreviewStatus: "pending"},
@@ -178,6 +182,7 @@ func TestReadyPreviewRecoversFailedAndPendingThumbnails(t *testing.T) {
 }
 
 func TestThumbnailStatusSyncsAcrossUpsertMetaAndOneDriveClear(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	readStatus := func(id string) string {
 		var s string

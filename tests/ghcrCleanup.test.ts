@@ -14,7 +14,8 @@ test("isShaOnlyVersion distinguishes sha-only tags from release and channel tags
   assert.equal(isShaOnlyVersion(version(2, "sha256:2", ["sha-abcdef1234-rockchip"], 1)), true);
   assert.equal(isShaOnlyVersion(version(3, "sha256:3", ["main", "sha-abcdef1234"], 1)), false);
   assert.equal(isShaOnlyVersion(version(4, "sha256:4", ["v1.0.0"], 1)), false);
-  assert.equal(isShaOnlyVersion(version(5, "sha256:5", [], 1)), false);
+  assert.equal(isShaOnlyVersion(version(5, "sha256:5", ["buildcache-amd64"], 1)), false);
+  assert.equal(isShaOnlyVersion(version(6, "sha256:6", [], 1)), false);
 });
 
 test("cleanup preserves referenced child manifests, release tags, and recent versions", () => {

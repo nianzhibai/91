@@ -26,6 +26,7 @@ func needsThumbnailStep(s GenerationSteps) bool   { return s.Thumbnail }
 func needsFingerprintStep(s GenerationSteps) bool { return s.Fingerprint }
 
 func TestGenerationWorkSelectionSplitsLanesAndRespectsPreviewsToggle(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	base := time.Now().Add(-time.Hour)
 	for i, id := range []string{
@@ -95,6 +96,7 @@ func TestGenerationWorkSelectionSplitsLanesAndRespectsPreviewsToggle(t *testing.
 }
 
 func TestGenerationWorkMediaStepMatchesMediaWants(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	created := time.Now()
 	cases := []struct {
@@ -131,6 +133,7 @@ func TestGenerationWorkMediaStepMatchesMediaWants(t *testing.T) {
 }
 
 func TestDeferGenerationAndLiftPreviewDeferrals(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	now := time.Now()
 	seedSettled(t, cat, "video", "drive", now)
@@ -186,6 +189,7 @@ func TestDeferGenerationAndLiftPreviewDeferrals(t *testing.T) {
 }
 
 func TestResetFailedGenerationSelectsEligibleWorkAndRollsBack(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	seedFailed := func(t *testing.T, cat *Catalog, id, driveID string) {
 		seedTestVideos(t, cat, &Video{ID: id, DriveID: driveID, FileID: id, Size: 123, PreviewStatus: "failed", FingerprintStatus: "failed", FingerprintError: "old err"})
@@ -252,6 +256,7 @@ func TestResetFailedGenerationSelectsEligibleWorkAndRollsBack(t *testing.T) {
 }
 
 func TestMediaJobLifecycleAndOutdatedSignatures(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "media.db")
 	cat := openTestCatalogAt(t, path)
@@ -298,6 +303,7 @@ func TestMediaJobLifecycleAndOutdatedSignatures(t *testing.T) {
 }
 
 func TestStaleMediaPromotionBatchAndPartialPriority(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTestVideos(t, cat,
 		&Video{ID: "first", Size: 100, DurationSeconds: 90},

@@ -88,8 +88,18 @@ main() {
   need_cmd tar
   mkdir -p "$OUT_DIR/.work"
   build_frontend
-  build_package linux amd64
-  build_package linux arm64
+
+  build_package linux amd64 &
+  local pid_amd64=$!
+  build_package linux arm64 &
+  local pid_arm64=$!
+  local failed=0
+  wait "$pid_amd64" || failed=1
+  wait "$pid_arm64" || failed=1
+  if (( failed != 0 )); then
+    exit 1
+  fi
+
   rm -rf "$OUT_DIR/.work"
   log "done"
 }

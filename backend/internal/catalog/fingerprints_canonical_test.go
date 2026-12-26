@@ -91,6 +91,7 @@ func reopenAfterSchemeReset(t *testing.T, cat *Catalog, path string) *Catalog {
 }
 
 func TestCanonicalMaterializationPreservesRepresentativesAndTagFilter(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	base := time.UnixMilli(1_800_000_000_000)
 
@@ -126,6 +127,7 @@ func TestCanonicalMaterializationPreservesRepresentativesAndTagFilter(t *testing
 }
 
 func TestCanonicalMaterializationTracksInsertUpdateDeleteAndEligibility(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	base := time.UnixMilli(1_800_000_000_000)
 
@@ -166,6 +168,7 @@ func TestCanonicalMaterializationTracksInsertUpdateDeleteAndEligibility(t *testi
 }
 
 func TestCanonicalUpgradeBackfillsAndNormalizesHashes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "catalog.db")
 	cat := openTestCatalogAt(t, path)
@@ -201,6 +204,7 @@ func TestCanonicalUpgradeBackfillsAndNormalizesHashes(t *testing.T) {
 }
 
 func TestSampledFingerprintDeduplicationAndAssetCleanup(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	base := time.Date(2026, 5, 29, 12, 0, 0, 0, time.UTC)
 
@@ -237,6 +241,7 @@ func TestSampledFingerprintDeduplicationAndAssetCleanup(t *testing.T) {
 }
 
 func TestFingerprintSchemeUpgradeKeepsLegacyAndSeparatesProvenDifferentFiles(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "scheme.db")
 	cat := openTestCatalogAt(t, path)
@@ -305,6 +310,7 @@ func TestFingerprintSchemeUpgradeKeepsLegacyAndSeparatesProvenDifferentFiles(t *
 }
 
 func TestFingerprintSchemeUpgradeTreatsUnverifiedContentAsReplaced(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "unverified.db")
 	cat := openTestCatalogAt(t, path)

@@ -53,6 +53,7 @@ func seedDeferredVideoAssets(t *testing.T) (*App, *catalog.Video, []string, stri
 }
 
 func TestDeletedVideoAssetGraceAndCleanup(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("undo during grace retains assets and skips cover regeneration", func(t *testing.T) {
@@ -158,6 +159,7 @@ func TestDeletedVideoAssetGraceAndCleanup(t *testing.T) {
 }
 
 func TestDeleteVideoSourceRemoval(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("Remove fallback and SourceRemover metadata", func(t *testing.T) {
@@ -234,6 +236,7 @@ func TestDeleteVideoSourceRemoval(t *testing.T) {
 }
 
 func TestCleanupDriveVideosForDeletePreservesLocalOriginals(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	localDir := filepath.Join(root, "previews")
@@ -271,6 +274,7 @@ func TestCleanupDriveVideosForDeletePreservesLocalOriginals(t *testing.T) {
 }
 
 func TestBlacklistSourceDeleteBatchAndGuards(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("batch and targeted runs track counts and keep failures pending", func(t *testing.T) {
@@ -372,6 +376,7 @@ func TestBlacklistSourceDeleteBatchAndGuards(t *testing.T) {
 }
 
 func TestBlacklistSourceDeleteAndRestoreAreSerializedPerVideo(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat, _ := openTestCatalog(t)
 	now := time.Now()
@@ -449,6 +454,7 @@ func TestBlacklistSourceDeleteAndRestoreAreSerializedPerVideo(t *testing.T) {
 }
 
 func TestRestoreDeletedLocalUploadVideo(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat, _ := openTestCatalog(t)
 	now := time.Now()
@@ -494,6 +500,7 @@ func TestRestoreDeletedLocalUploadVideo(t *testing.T) {
 }
 
 func TestMergedSourceDeletionVerificationAndProtection(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("protects shared migrated source and backup-restored video", func(t *testing.T) {

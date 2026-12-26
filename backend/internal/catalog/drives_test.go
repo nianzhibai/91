@@ -14,6 +14,7 @@ import (
 )
 
 func TestUpsertDriveRootDefaultsAndSettingsPreservation(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 
 	// RootID defaults by kind and ignores custom root for localstorage/scriptcrawler.
@@ -69,6 +70,7 @@ func TestUpsertDriveRootDefaultsAndSettingsPreservation(t *testing.T) {
 }
 
 func TestPatchDriveCredentialsMergesAndGuardsIfMatch(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 
 	// PatchDriveCredentials merges tokens without clobbering concurrent settings,
@@ -121,6 +123,7 @@ func TestPatchDriveCredentialsMergesAndGuardsIfMatch(t *testing.T) {
 }
 
 func TestSetDriveRuntimeStatusTracksFailureRecoveryAndRejectsInvalid(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	drive := &Drive{
 		ID: "drive", Kind: "p115", Name: "115", RootID: "root", Status: "ok",
@@ -153,6 +156,7 @@ func TestSetDriveRuntimeStatusTracksFailureRecoveryAndRejectsInvalid(t *testing.
 }
 
 func TestDeleteDriveRemovesOwnedStateAndKeepsMigratedVideos(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	for _, d := range []*Drive{
 		{ID: "crawler-source", Kind: "scriptcrawler", Name: "Crawler"},
@@ -200,6 +204,7 @@ func TestDeleteDriveRemovesOwnedStateAndKeepsMigratedVideos(t *testing.T) {
 }
 
 func TestDriveChangesFollowCommittedWritesAndExcludeFailedWrites(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	if err := cat.UpsertDrive(ctx, &Drive{ID: "a", Kind: "quark"}); err != nil {
 		t.Fatal(err)
@@ -244,6 +249,7 @@ func TestDriveChangesFollowCommittedWritesAndExcludeFailedWrites(t *testing.T) {
 }
 
 func TestDriveVisibilityStatsAndFileIDs(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	if err := cat.UpsertDrive(ctx, &Drive{ID: "active-drive", Kind: "pikpak", Name: "Active", RootID: "root"}); err != nil {
 		t.Fatal(err)

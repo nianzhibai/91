@@ -21,6 +21,7 @@ test("toolchains, dependency allowlist, and release/CI publish gates stay synchr
   assert.equal(pkg.engines?.npm, `^${pkg.packageManager!.slice(4)}`);
   assert.ok(goModVersion, "backend/go.mod must pin a Go version");
   assert.match(dockerfile, new RegExp(`^FROM\\s+--platform=\\$BUILDPLATFORM\\s+golang:${goModVersion.replaceAll(".", "\\.")}-bookworm\\s+AS\\s+backend\\s*$`, "m"));
+  assert.match(dockerfile, new RegExp(`^FROM\\s+--platform=\\$BUILDPLATFORM\\s+golang:${goModVersion.replaceAll(".", "\\.")}-bookworm\\s+AS\\s+frontend\\s*$`, "m"));
   assert.match(dockerfile, /^COPY frontend\.lock\.json /m);
 
   const ci = parse(read("../.github/workflows/ci.yml"));

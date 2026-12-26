@@ -266,6 +266,7 @@ send(c,"stopped")
 }
 
 func TestFailedCrawlerProcessesBacklogAndRestoreRequests(t *testing.T) {
+	t.Parallel()
 	const scriptBody = `CRAWLER_NAME = "Backlog test"
 CRAWLER_PROTOCOL = "crawler.v3"
 import json, sys
@@ -351,6 +352,7 @@ print(json.dumps(dict(type="error", request_id=c["request_id"], scope="source", 
 }
 
 func TestCleanupLegacyDeletedCrawlersRemovesOnlyUnconfiguredSources(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	cat, _ := openTestCatalog(t)
@@ -411,6 +413,7 @@ func TestCleanupLegacyDeletedCrawlersRemovesOnlyUnconfiguredSources(t *testing.T
 }
 
 func TestCleanupOrphanCrawlerArtifactsRemovesTempOnly(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	previewDir := filepath.Join(root, "previews")
@@ -464,6 +467,7 @@ func TestCleanupOrphanCrawlerArtifactsRemovesTempOnly(t *testing.T) {
 }
 
 func TestCrawlerUploadSchedulingAndRunState(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	root := t.TempDir()
@@ -544,6 +548,7 @@ func TestCrawlerUploadSchedulingAndRunState(t *testing.T) {
 }
 
 func TestScriptCrawlerDeleteCleanupAndPathGuard(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	localDir := filepath.Join(root, "previews")

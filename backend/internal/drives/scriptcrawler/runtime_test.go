@@ -80,6 +80,7 @@ func (b importResponseBody) Close() error {
 }
 
 func TestKnownSourcesAndDiscoveryAliases(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Pre-bound aliases and known source IDs skip resolve.
@@ -118,6 +119,7 @@ else:
 }
 
 func TestCrawlerFeedSnapshotAndSharedIdentity(t *testing.T) {
+	t.Parallel()
 	mediaURL := serveScriptCrawlerMedia(t, "video")
 	body := testFeedsDeclaration + fmt.Sprintf(`c=read()
 send(c,"page",items=[dict(discovery_key="one",source_id="one",locator={})],next_cursor=None)
@@ -168,6 +170,7 @@ else:
 }
 
 func TestScopeAndRetryPolicies(t *testing.T) {
+	t.Parallel()
 	for _, code := range []string{"not_found", "auth_required", "rate_limited"} {
 		t.Run(code, func(t *testing.T) {
 			body := `c=read(); send(c,"page",items=[dict(discovery_key="one",locator={})],next_cursor=None)
@@ -201,6 +204,7 @@ c=read(); send(c,"error",scope="item",code="` + code + `",message="test",retryab
 }
 
 func TestActualImportTargetStopsResolveAndFailedCandidatesRemainRetryable(t *testing.T) {
+	t.Parallel()
 	mediaURL := serveScriptCrawlerMedia(t, "video")
 	c := newRuntimeTestCrawler(t, fmt.Sprintf(`c=read(); send(c,"page",items=[dict(discovery_key="bad",locator={}),dict(discovery_key="good",locator={}),dict(discovery_key="extra",locator={})],next_cursor=None)
 c=read(); assert c["candidate"]["discovery_key"]=="bad"
@@ -226,6 +230,7 @@ stop()
 }
 
 func TestCompletionStagesAndOutcomePersistence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("generation_failure_persists_partial", func(t *testing.T) {
@@ -292,6 +297,7 @@ c=read();send(c,"item",discovery_key="one",source_id="source",title="New",media=
 }
 
 func TestTaskLifecycleCancellationAndRestartRecovery(t *testing.T) {
+	t.Parallel()
 	// Queued cancellation persists before progress callback and cleans up workspace; restart interrupts queued tasks.
 	c := newRuntimeTestCrawler(t, `raise Exception("must not execute")`, ProtocolV3, nil)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -352,6 +358,7 @@ func TestTaskLifecycleCancellationAndRestartRecovery(t *testing.T) {
 }
 
 func TestCrawlerCancellationFinishesDownloadedVideo(t *testing.T) {
+	t.Parallel()
 	thumb, err := base64.StdEncoding.DecodeString(scriptCrawlerWebPBase64)
 	if err != nil {
 		t.Fatal(err)
@@ -475,6 +482,7 @@ time.sleep(30)
 }
 
 func TestCrawlerCancellationRemovesPartialDownload(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Length", "10000")
 		_, _ = io.WriteString(w, "partial-video")
@@ -540,6 +548,7 @@ time.sleep(30)
 }
 
 func TestCrawlerPauseDuringCompletionPreservesFailuresAndHardCancellation(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"pause", "upload_failure", "hard_cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			mediaURL := serveScriptCrawlerMedia(t, "new video")

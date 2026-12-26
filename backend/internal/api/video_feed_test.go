@@ -76,6 +76,7 @@ func assertUniqueHomeBatch(t *testing.T, items []VideoDTO) {
 }
 
 func TestVideoFeedSnapshotCursorIdempotencyAndPrivacy(t *testing.T) {
+	t.Parallel()
 	cat := openTestCatalog(t)
 	base := time.Now().Add(-time.Hour)
 	for i := 0; i < 7; i++ {
@@ -145,6 +146,7 @@ func TestVideoFeedSnapshotCursorIdempotencyAndPrivacy(t *testing.T) {
 }
 
 func TestVideoFeedSharesDeterministicSnapshotConcurrently(t *testing.T) {
+	t.Parallel()
 	cat := openTestCatalog(t)
 	now := time.Now()
 	for i := 0; i < 10; i++ {
@@ -194,6 +196,7 @@ func TestVideoFeedSharesDeterministicSnapshotConcurrently(t *testing.T) {
 }
 
 func TestVideoFeedSkipsRemovedSnapshotRowsAndExpires(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	now := time.Now()
@@ -226,6 +229,7 @@ func TestVideoFeedSkipsRemovedSnapshotRowsAndExpires(t *testing.T) {
 }
 
 func TestHomeRouteRoundLifecycleReadyPriorityAndValidation(t *testing.T) {
+	t.Parallel()
 	// Rejects invalid recommendation count.
 	if rr := doHandler((&Server{}).handleHome, httptest.NewRequest(http.MethodGet, "/api/home?count=13", nil)); rr.Code != http.StatusBadRequest {
 		t.Fatalf("invalid count = %d, want 400", rr.Code)
@@ -292,6 +296,7 @@ func TestHomeRouteRoundLifecycleReadyPriorityAndValidation(t *testing.T) {
 }
 
 func TestHomeLatestSnapshotRotationAndTTLRefresh(t *testing.T) {
+	t.Parallel()
 	server, router, cookie := newHomeTestRouter(t, 20, 20)
 	clock := time.Date(2026, 8, 13, 0, 0, 0, 0, time.UTC)
 	server.homeRecommendationNow = func() time.Time { return clock }
@@ -327,6 +332,7 @@ func TestHomeLatestSnapshotRotationAndTTLRefresh(t *testing.T) {
 }
 
 func TestHomeRoutesSerializeConcurrentRefreshes(t *testing.T) {
+	t.Parallel()
 	for _, path := range []string{"/api/home?count=12", "/api/home/latest?count=12"} {
 		t.Run(path, func(t *testing.T) {
 			_, router, cookie := newHomeTestRouter(t, 24, 24)

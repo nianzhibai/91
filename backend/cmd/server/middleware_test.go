@@ -31,6 +31,7 @@ func headerContainsToken(header http.Header, name, want string) bool {
 }
 
 func TestCORSMiddleware(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name            string
 		allowed         []string
@@ -96,6 +97,7 @@ func TestCORSMiddleware(t *testing.T) {
 }
 
 func TestResponseCompressionMiddleware(t *testing.T) {
+	t.Parallel()
 	largeJSON := strings.Repeat(`{"title":"benchmark"}`, 256)
 
 	t.Run("compresses large json with brotli", func(t *testing.T) {
@@ -182,6 +184,7 @@ func TestResponseCompressionMiddleware(t *testing.T) {
 }
 
 func TestNegotiateResponseEncoding(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ header, want string }{
 		{"gzip, br", "br"},
 		{"br;q=0, gzip;q=0.4", "gzip"},
@@ -279,6 +282,7 @@ func TestRequestLogMiddleware(t *testing.T) {
 }
 
 func TestRequestLogLevelPolicy(t *testing.T) {
+	t.Parallel()
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, tc := range []struct {

@@ -33,8 +33,13 @@ jobs:
           cache: npm
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-yaml
+          if ! python3 -c 'import yaml' 2>/dev/null; then
+            sudo apt-get update \
+              -o Acquire::Languages=none \
+              -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+              -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
+            sudo apt-get install -y --no-install-recommends python3-yaml
+          fi
           expected="$(node -p "require('./package.json').packageManager.replace(/^npm@/, '')")"
           if [[ "$(npm -v)" != "$expected" ]]; then
             npm install --global "npm@$expected"
@@ -60,23 +65,79 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
+      # Overlap apt-get with Go toolchain setup, GOCACHE restore, and go vet.
+      - name: Start installing media and crawler test dependencies
+        run: |
+          missing=()
+          command -v ffmpeg >/dev/null 2>&1 || missing+=(ffmpeg)
+          for pkg in python3-yaml python3-requests python3-bs4 python3-lxml python3-socks; do
+            dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -qx 'install ok installed' || missing+=("$pkg")
+          done
+          if (( ${#missing[@]} == 0 )); then
+            echo 0 > "$RUNNER_TEMP/apt-status"
+            exit 0
+          fi
+          (
+            set +e
+            update() {
+              sudo apt-get update \
+                -o Acquire::Languages=none \
+                -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+                -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
+            }
+            { update || { sleep 5 && update; } || { sleep 10 && update; }; } &&
+              sudo apt-get install -y --no-install-recommends "${missing[@]}"
+            status=$?
+            echo "$status" > "$RUNNER_TEMP/apt-status.tmp"
+            mv "$RUNNER_TEMP/apt-status.tmp" "$RUNNER_TEMP/apt-status"
+          ) > "$RUNNER_TEMP/apt.log" 2>&1 < /dev/null &
       - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: backend/go.mod
-          cache-dependency-path: backend/go.sum
-      - name: Install media and crawler test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg python3-yaml python3-requests python3-bs4 python3-lxml python3-socks
-      - name: Vet and test Linux backend
+          cache: false
+      - name: Resolve Go build cache rotation key
+        id: go-cache-day
+        run: echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+      - name: Restore Go build cache
+        id: go-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-test-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/go.mod', 'backend/go.sum') }}-${{ steps.go-cache-day.outputs.day }}
+          restore-keys: |
+            go-test-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/go.mod', 'backend/go.sum') }}-
+      - name: Vet Linux backend
         working-directory: backend
-        run: (go vet ./... && go test -count=1 -timeout=15m ./...) 2>&1 | tee "$RUNNER_TEMP/backend-test.log"
+        run: go vet ./... 2>&1 | tee "$RUNNER_TEMP/backend-vet.log"
+      - name: Finish installing media and crawler test dependencies
+        timeout-minutes: 5
+        run: |
+          for _ in $(seq 280); do test -s "$RUNNER_TEMP/apt-status" && break; sleep 1; done
+          if test -f "$RUNNER_TEMP/apt.log"; then
+            echo "::group::apt install log"
+            cat "$RUNNER_TEMP/apt.log"
+            echo "::endgroup::"
+          fi
+          test -s "$RUNNER_TEMP/apt-status" || { echo "::error::apt did not finish in 280s"; exit 1; }
+          exit "$(cat "$RUNNER_TEMP/apt-status")"
+      - name: Test Linux backend
+        working-directory: backend
+        run: go test -vet=off -count=1 -timeout=15m ./... 2>&1 | tee "$RUNNER_TEMP/backend-test.log"
+      - name: Save Go build cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: ${{ steps.go-cache.outputs.cache-primary-key }}
       - name: Upload failure logs
         if: failure()
         uses: actions/upload-artifact@v7.0.2
         with:
           name: backend-failure-logs
-          path: ${{ runner.temp }}/backend-test.log
+          path: |
+            ${{ runner.temp }}/backend-vet.log
+            ${{ runner.temp }}/backend-test.log
+            ${{ runner.temp }}/apt.log
           if-no-files-found: ignore
           retention-days: 14
 

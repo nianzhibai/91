@@ -17,6 +17,7 @@ import (
 )
 
 func TestVideoURLMappingAndVersioning(t *testing.T) {
+	t.Parallel()
 	updated := time.UnixMilli(1778863000123)
 	v := &catalog.Video{
 		ID:                 "wopan-drive-fid/with space",
@@ -65,6 +66,7 @@ func TestVideoURLMappingAndVersioning(t *testing.T) {
 }
 
 func TestHandleVideoDetailRoutingErrorsAndHide(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	now := time.Now()
@@ -128,6 +130,7 @@ func TestHandleVideoDetailRoutingErrorsAndHide(t *testing.T) {
 }
 
 func TestPlaybackSourceLabelsFollowLocalAndMigratedStorage(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	srv := &Server{Catalog: cat}
@@ -183,6 +186,7 @@ func TestPlaybackSourceLabelsFollowLocalAndMigratedStorage(t *testing.T) {
 }
 
 func TestVideoCollectionSummaryAndNaturalOrder(t *testing.T) {
+	t.Parallel()
 	cat := openTestCatalog(t)
 	for _, item := range []struct{ id, fileName, title string }{
 		{"ep-10", "Lesson 10.mp4", "Lesson 10"},
@@ -252,6 +256,7 @@ func TestVideoCollectionSummaryAndNaturalOrder(t *testing.T) {
 }
 
 func TestTelegramImportsUseDirectoryCollectionRules(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	for i, dir := range []string{"海边旅行-a1b2", "海边旅行-a1b2", "另一组-c3d4", "", ""} {
@@ -290,6 +295,7 @@ func TestTelegramImportsUseDirectoryCollectionRules(t *testing.T) {
 }
 
 func TestHandleListReadyThumbnailsCountAndLegacyCategory(t *testing.T) {
+	t.Parallel()
 	cat := openTestCatalog(t)
 	now := time.Now()
 	for i := 0; i < 6; i++ {
@@ -332,6 +338,7 @@ func TestHandleListReadyThumbnailsCountAndLegacyCategory(t *testing.T) {
 }
 
 func TestSearchMatchDirectoryGlobalSwitchAppliesLive(t *testing.T) {
+	t.Parallel()
 	cat := openTestCatalog(t)
 	now := time.Now()
 	seedVideo(t, cat, &catalog.Video{ID: "dir-1", FileName: "ep1.mp4", Title: "第1集", ParentID: "trip", DirName: "2025", AncestorDirNames: []string{"片库", "旅行", "2025"}, PublishedAt: now})
@@ -364,6 +371,7 @@ func TestSearchMatchDirectoryGlobalSwitchAppliesLive(t *testing.T) {
 }
 
 func TestPublicTagsPoolAndCacheInvalidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	seedVideo(t, cat, &catalog.Video{ID: "v1", FileName: "clip.mp4", Title: "clip"})
@@ -438,6 +446,7 @@ func TestPublicTagsPoolAndCacheInvalidation(t *testing.T) {
 }
 
 func TestUpdateVideoTagsValidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	seedVideo(t, cat, &catalog.Video{ID: "v1"})

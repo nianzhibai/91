@@ -6,9 +6,14 @@ on:
       push:
         type: boolean
         required: true
-      version:
+      image:
+        description: Registry image name
         type: string
-        default: ""
+        required: true
+      version:
+        description: Image version label and build argument
+        type: string
+        required: true
       frontend-artifact:
         description: Verified frontend archive from the preparation job
         type: string
@@ -17,42 +22,13 @@ on:
         description: Digest artifact retention in days
         type: number
         default: 7
-    outputs:
-      image:
-        description: Registry image name
-        value: ${{ jobs.prepare.outputs.image }}
 
 permissions:
   contents: read
 
 jobs:
-  prepare:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      image: ${{ steps.metadata.outputs.image }}
-      version: ${{ steps.metadata.outputs.version }}
-    steps:
-      - if: inputs.version == ''
-        uses: actions/checkout@v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Determine image metadata
-        id: metadata
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
-        shell: bash
-        run: |
-          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-          version="$RELEASE_VERSION"
-          if [[ -z "$version" ]]; then
-            version="$(git describe --tags --always)"
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
   build:
     name: Build Docker (${{ matrix.id }})
-    needs: prepare
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     permissions:
@@ -66,10 +42,14 @@ jobs:
             arch: amd64
             runner: ubuntu-24.04
             rockchip: false
+            targets: runtime
           - id: arm64
             arch: arm64
             runner: ubuntu-24.04-arm
             rockchip: true
+            targets: |
+              runtime
+              rockchip
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -91,32 +71,34 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build standard Docker image
-        id: build
-        uses: docker/build-push-action@v7.4.0
+      # Build arm64 standard and Rockchip targets in a single bake graph so
+      # rockchip-media overlaps with backend/application builds and shares layers.
+      # Only pushes to main update the GHCR buildcache tags (PRs and release tags read only).
+      - name: Build Docker images
+        id: bake
+        uses: docker/bake-action@v7.5.0
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+          IMAGE: ${{ inputs.image }}
+          VERSION: ${{ inputs.version }}
+          REVISION: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          ARCH: ${{ matrix.arch }}
+          PUSH: ${{ inputs.push }}
+          CACHE_WRITE: ${{ inputs.push && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         with:
-          context: .
-          target: runtime
-          platforms: linux/${{ matrix.arch }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
-          build-args: |
-            VERSION=${{ needs.prepare.outputs.version }}
-          # Only the publish job updates shared tags after all builds succeed.
-          outputs: type=image,name=${{ needs.prepare.outputs.image }},push-by-digest=true,name-canonical=true,push=${{ inputs.push }}
-          cache-from: type=gha,scope=91-${{ matrix.id }}
-          cache-to: ${{ inputs.push && format('type=gha,mode=max,scope=91-{0}', matrix.id) || '' }}
+          source: .
+          files: .github/docker-bake.hcl
+          targets: ${{ matrix.targets }}
 
       - name: Export standard image digest
         if: inputs.push
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+          METADATA: ${{ steps.bake.outputs.metadata }}
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/digests"
-          printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digests/digest.txt"
+          jq -er '.runtime["containerimage.digest"]' <<<"$METADATA" > "$RUNNER_TEMP/digests/digest.txt"
 
       - name: Upload standard image digest
         if: inputs.push
@@ -129,35 +111,14 @@ jobs:
           retention-days: ${{ inputs.retention-days }}
           overwrite: true
 
-      # Reuse the warm local BuildKit cache for the shared arm64 backend, frontend and application stages.
-      - name: Build Rockchip ARM64 Docker image
-        if: matrix.rockchip
-        id: build_rockchip
-        uses: docker/build-push-action@v7.4.0
-        with:
-          context: .
-          target: rockchip
-          platforms: linux/arm64
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
-          build-args: |
-            VERSION=${{ needs.prepare.outputs.version }}
-          outputs: type=image,name=${{ needs.prepare.outputs.image }},push-by-digest=true,name-canonical=true,push=${{ inputs.push }}
-          cache-from: |
-            type=gha,scope=91-arm64
-            type=gha,scope=91-rockchip-arm64
-          cache-to: ${{ inputs.push && 'type=gha,mode=max,scope=91-rockchip-arm64' || '' }}
-
       - name: Export Rockchip image digest
         if: matrix.rockchip && inputs.push
         env:
-          DIGEST: ${{ steps.build_rockchip.outputs.digest }}
+          METADATA: ${{ steps.bake.outputs.metadata }}
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/digests-rockchip"
-          printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digests-rockchip/digest.txt"
+          jq -er '.rockchip["containerimage.digest"]' <<<"$METADATA" > "$RUNNER_TEMP/digests-rockchip/digest.txt"
 
       - name: Upload Rockchip image digest
         if: matrix.rockchip && inputs.push

@@ -17,6 +17,7 @@ import (
 )
 
 func TestSetupPersistsOnlyInDatabaseAndSurvivesRestart(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const source = "# unchanged configuration\nserver:\n  listen: ':8080'\n"
 	server, configPath := newConfigAPIForTest(t, source)
@@ -80,6 +81,7 @@ func TestSetupPersistsOnlyInDatabaseAndSurvivesRestart(t *testing.T) {
 }
 
 func TestConcurrentSetupRequestsReturnOneSuccess(t *testing.T) {
+	t.Parallel()
 	cat := openTestCatalog(t)
 	server := &AdminServer{Catalog: cat, Auth: &auth.Authenticator{Catalog: cat}}
 	responses := make([]*httptest.ResponseRecorder, 2)
@@ -106,6 +108,7 @@ func TestConcurrentSetupRequestsReturnOneSuccess(t *testing.T) {
 }
 
 func TestPasswordValidationOnSetupAndUserCreation(t *testing.T) {
+	t.Parallel()
 	cat := openTestCatalog(t)
 	server := &AdminServer{Catalog: cat, Auth: &auth.Authenticator{Catalog: cat}}
 	for _, password := range []string{"short", "seven77", strings.Repeat("x", 65), strings.Repeat("密", 25)} {
@@ -123,6 +126,7 @@ func TestPasswordValidationOnSetupAndUserCreation(t *testing.T) {
 }
 
 func TestAuthEndpointsFailClosedWhenCatalogUnavailable(t *testing.T) {
+	t.Parallel()
 	cat, err := catalog.Open(filepath.Join(t.TempDir(), "closed.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -150,6 +154,7 @@ func TestAuthEndpointsFailClosedWhenCatalogUnavailable(t *testing.T) {
 }
 
 func TestLoginSecurityPreconditionAndIPBanUnban(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	server := &AdminServer{Catalog: cat, Auth: &auth.Authenticator{Catalog: cat}}
@@ -191,6 +196,7 @@ func TestLoginSecurityPreconditionAndIPBanUnban(t *testing.T) {
 }
 
 func TestBanUserRevokesSessionsAndProtectsLastAdmin(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	adminID := seedUser(t, cat, "owner", "admin")

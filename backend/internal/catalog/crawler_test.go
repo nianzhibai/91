@@ -18,6 +18,7 @@ import (
 )
 
 func TestCrawlerPrefixCollisionDoesNotCrossContaminate(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	for _, id := range []string{"crawler-demo", "crawler-demo-2"} {
 		if err := cat.UpsertDrive(ctx, &Drive{ID: id, Kind: "scriptcrawler", Name: id, RootID: "/", Credentials: map[string]string{"script_path": "/tmp/" + id + ".py"}}); err != nil {
@@ -61,6 +62,7 @@ func TestCrawlerPrefixCollisionDoesNotCrossContaminate(t *testing.T) {
 }
 
 func TestRepairCollidingSeenSourcesPreservesLegitimateV3TildeAndCrossDuplicates(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "repair.db")
 	cat := openTestCatalogAt(t, dbPath)
@@ -105,6 +107,7 @@ func TestRepairCollidingSeenSourcesPreservesLegitimateV3TildeAndCrossDuplicates(
 }
 
 func TestAdmitCrawlerVideoPersistsSignatureAndBlocksExactDuplicate(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	now := time.Now()
 	fp := dedupe.SampledFingerprintPrefix + strings.Repeat("1", 64)
@@ -142,6 +145,7 @@ func TestAdmitCrawlerVideoPersistsSignatureAndBlocksExactDuplicate(t *testing.T)
 }
 
 func TestCrawlerIdentityBackfillBatchBindAndMigratedSourceIDs(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTestVideos(t, cat,
 		&Video{ID: "scriptcrawler-demo-local1", DriveID: "demo", FileID: "local1.mp4", Size: 1},
@@ -197,6 +201,7 @@ func TestCrawlerIdentityBackfillBatchBindAndMigratedSourceIDs(t *testing.T) {
 }
 
 func TestCrawlerImportIdentityAndAliasAreAtomic(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	execSQL(t, cat, `CREATE TRIGGER reject_alias BEFORE INSERT ON crawler_discoveries BEGIN SELECT RAISE(ABORT,'alias failure'); END`)
 	v := &Video{ID: "opaque", DriveID: "demo", FileID: "opaque.mp4", Size: 1}
@@ -212,6 +217,7 @@ func TestCrawlerImportIdentityAndAliasAreAtomic(t *testing.T) {
 }
 
 func TestCrawlerTasksAndUploadResultsRecoveryAndDriveDeletion(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "catalog.db")
 	cat := openTestCatalogAt(t, path)

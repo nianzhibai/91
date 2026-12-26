@@ -10,8 +10,8 @@ import { classifyChanges, detectChanges } from "../.github/scripts/ci-changes.mj
 
 test("change classification routes docs, frontend, backend, tests, and unknown/manual events safely", () => {
   const all = { frontend: true, backend: true, images: true };
-  assert.deepEqual(classifyChanges(["README.md", "docs/README.md", "AGENTS.md"]), { frontend: false, backend: false, images: false });
-  for (const path of ["install.sh", "Dockerfile", ".github/workflows/ci.yml", "new-build-input"]) {
+  assert.deepEqual(classifyChanges(["README.md", "docs/README.md", "AGENTS.md", ".github/FUNDING.yml", ".github/dependabot.yml"]), { frontend: false, backend: false, images: false });
+  for (const path of ["install.sh", "Dockerfile", ".github/workflows/ci.yml", ".github/docker-bake.hcl", "new-build-input"]) {
     assert.deepEqual(classifyChanges([path]), all, path);
   }
   for (const path of ["package.json", "sdk/src/index.ts", "tests/deploymentMigration.test.ts"]) {

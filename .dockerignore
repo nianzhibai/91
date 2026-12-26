@@ -2,6 +2,8 @@
 .github
 .gitattributes
 .gitignore
+.npmrc
+.nvmrc
 
 node_modules
 dist
@@ -20,8 +22,30 @@ config.yaml
 *.sqlite3
 *.log
 *.tmp
+tsconfig.tsbuildinfo
+**/__pycache__
 
+docs
+backend/docs
+ReadMeImage
+image.png
+README*.md
+backend/README.md
+AGENTS.md
+CHANGELOG.md
+LICENSE
+package.json
+package-lock.json
+sdk
+examples
 tests
+backend/integration
+backend/**/*_test.go
+backend/**/testdata
 91-implementation-plan.md
+91-docker.sh
+deploy.sh
+install.sh
+start.sh
 
 .env.telegram

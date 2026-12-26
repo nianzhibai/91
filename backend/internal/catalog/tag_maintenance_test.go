@@ -19,6 +19,7 @@ func assignmentLabels(assignments []TagAssignment) []string {
 }
 
 func TestReplaceAutoVideoTagsPriorityEvidenceAndManualLock(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTestVideos(t, cat,
 		&Video{ID: "replace", Title: "ordinary", FileName: "ordinary.mp4"},
@@ -74,6 +75,7 @@ func TestReplaceAutoVideoTagsPriorityEvidenceAndManualLock(t *testing.T) {
 }
 
 func TestRetagVideosBatchAndPostStartupMaintenance(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTagRules(t, cat)
 	seedTestVideos(t, cat,
@@ -123,6 +125,7 @@ VALUES ('raw-auto','drive','f1','巨乳后入合集','[]',0,?,?,?), ('raw-manual
 }
 
 func TestUpdateTagAndReconcileScopesToEditedTag(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTestVideos(t, cat, &Video{ID: "rule-target", Title: "special phrase", FileName: "target.mp4"})
 	target, _ := cat.EnsureTag(ctx, "display-label", "user")
@@ -158,6 +161,7 @@ func TestUpdateTagAndReconcileScopesToEditedTag(t *testing.T) {
 }
 
 func TestAVCodeMatchingAndPrefixReconcile(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTagRules(t, cat)
 
@@ -221,6 +225,7 @@ func TestAVCodeMatchingAndPrefixReconcile(t *testing.T) {
 }
 
 func TestDisablingOrDeletingAVTagStopsMatching(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTagRules(t, cat)
 	seedTestVideos(t, cat, &Video{ID: "av-clip", Title: "SSNI-001", FileName: "SSNI-001.mp4"})

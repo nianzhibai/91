@@ -10,6 +10,7 @@ import (
 )
 
 func TestMergedSourceDeletionKeepsAliasesAndCanRetry(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTestVideos(t, cat,
 		&Video{ID: "A", DriveID: "one", FileID: "a", Size: 10},
@@ -67,6 +68,7 @@ func TestMergedSourceDeletionKeepsAliasesAndCanRetry(t *testing.T) {
 }
 
 func TestMergedScanPreservesPublicIdentity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, scenario := range []string{"unchanged", "replacement", "absent canonical", "blacklisted"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -116,6 +118,7 @@ func TestMergedScanPreservesPublicIdentity(t *testing.T) {
 }
 
 func TestSharedMergedFileRefreshInvalidatesOldSnapshot(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTestVideos(t, cat,
 		&Video{ID: "A", DriveID: "drive", FileID: "shared", ContentHash: "old", Size: 10},
@@ -133,6 +136,7 @@ func TestSharedMergedFileRefreshInvalidatesOldSnapshot(t *testing.T) {
 }
 
 func TestSourceRemovalReservationPreventsRebindingAndReclaimsExpired(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "catalog.db")
 	cat := openTestCatalogAt(t, path)

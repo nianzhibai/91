@@ -32,6 +32,7 @@ import (
 const legacyMigrationConfig = "server:\n  admin:\n    username: owner\n    password: config-secret\n"
 
 func TestMigrateLegacyAdmin(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name           string
@@ -139,6 +140,7 @@ func TestMigrateLegacyAdmin(t *testing.T) {
 }
 
 func TestStartupConfigAndTelegramMigration(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, explicit := range []bool{false, true} {
 		t.Run(map[bool]string{false: "legacy", true: "explicit_yaml"}[explicit], func(t *testing.T) {
@@ -238,6 +240,7 @@ func TestStartupConfigAndTelegramMigration(t *testing.T) {
 }
 
 func TestStartupConfigMigrationClampsLegacyLogMaxTotalSize(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name             string
@@ -317,6 +320,7 @@ func seedLegacyDatabase(t *testing.T, directory string) string {
 }
 
 func TestDatabaseFilenameMigrationPreservesDataAndResumesPublication(t *testing.T) {
+	t.Parallel()
 	for _, interrupted := range []bool{false, true} {
 		t.Run(map[bool]string{false: "normal", true: "interrupted"}[interrupted], func(t *testing.T) {
 			dir := t.TempDir()
@@ -352,6 +356,7 @@ func TestDatabaseFilenameMigrationPreservesDataAndResumesPublication(t *testing.
 }
 
 func TestDatabaseFilenameMigrationRecoversWAL(t *testing.T) {
+	t.Parallel()
 	if path := os.Getenv("TEST_LEGACY_WAL_DATABASE"); path != "" {
 		db, err := sql.Open("sqlite", path)
 		if err != nil {
@@ -392,6 +397,7 @@ func TestDatabaseFilenameMigrationRecoversWAL(t *testing.T) {
 }
 
 func TestDatabaseFilenameMigrationRejectsConflictsAndActiveSources(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"both-databases", "target-wal", "corrupt-source", "source-symlink", "migration-locked", "open-legacy"} {
 		t.Run(scenario, func(t *testing.T) {
 			dir := t.TempDir()
@@ -456,6 +462,7 @@ func TestDatabaseFilenameMigrationRejectsConflictsAndActiveSources(t *testing.T)
 }
 
 func TestStartupFinishesLegacyRestoreAndManualDataRelocation(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("server subprocess uses an interrupt signal")
 	}

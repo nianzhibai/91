@@ -12,6 +12,7 @@ const testFeedsDeclaration = `CRAWLER_FEEDS = '[{"id":"latest","label":"最新",
 `
 
 func TestScriptPathAndConfiguration(t *testing.T) {
+	t.Parallel()
 	if IsConfigured(nil) || IsConfigured(map[string]string{"upload_drive_id": "pikpak"}) || IsConfigured(map[string]string{"script_path": " \t"}) {
 		t.Fatal("IsConfigured accepted missing or blank script path")
 	}
@@ -48,6 +49,7 @@ func TestScriptPathAndConfiguration(t *testing.T) {
 }
 
 func TestMetadataAndFeedsParsing(t *testing.T) {
+	t.Parallel()
 	const header = "CRAWLER_NAME = 'Feeds'\nCRAWLER_PROTOCOL = 'crawler.v3'\n"
 
 	for _, protocol := range []string{"", "crawler.v1", "crawler.v2", "crawler.v4"} {
@@ -118,6 +120,7 @@ func TestMetadataAndFeedsParsing(t *testing.T) {
 }
 
 func TestReadMetadataCacheInvalidatesOnModification(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "cached.py")
 	if err := os.WriteFile(path, []byte("CRAWLER_NAME = \"First Name\"\nCRAWLER_PROTOCOL = \"crawler.v3\"\n"), 0o644); err != nil {
 		t.Fatal(err)

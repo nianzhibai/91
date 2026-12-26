@@ -42,6 +42,7 @@ func findDeletedVideo(t *testing.T, cat *Catalog, id string) *DeletedVideo {
 }
 
 func TestRecordOnlyAndPhysicalVideoDeletionGroup(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Record-only deletion tombstones the full duplicate group while keeping E.
@@ -125,6 +126,7 @@ func TestRecordOnlyAndPhysicalVideoDeletionGroup(t *testing.T) {
 }
 
 func TestDeletionGroupStaleChoiceAndPartialRetry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := seedDeletionGroupCatalog(t)
 	preview, err := cat.PreviewVideoDeletion(ctx, "A")
@@ -181,6 +183,7 @@ func TestDeletionGroupStaleChoiceAndPartialRetry(t *testing.T) {
 }
 
 func TestDeletionIncludesMergedScanSkippedAndBlocksContent(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Merged and scan-skipped copies are included in deletion and marked source-deleted when physical.
@@ -253,6 +256,7 @@ func TestDeletionIncludesMergedScanSkippedAndBlocksContent(t *testing.T) {
 }
 
 func TestBlacklistListFilterRemoveAndSourceDeletionQueue(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	if err := cat.UpsertDrive(ctx, &Drive{ID: "crawler-a", Kind: "scriptcrawler", Name: "Crawler", RootID: "/"}); err != nil {
 		t.Fatal(err)
@@ -310,6 +314,7 @@ func TestBlacklistListFilterRemoveAndSourceDeletionQueue(t *testing.T) {
 }
 
 func TestBlacklistRestorePolicies(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	if err := cat.UpsertDrive(ctx, &Drive{ID: "crawler-a", Kind: "scriptcrawler", Name: "Crawler", RootID: "/"}); err != nil {
 		t.Fatal(err)
@@ -358,6 +363,7 @@ func TestBlacklistRestorePolicies(t *testing.T) {
 }
 
 func TestDirectRestoreLosslessFallbackMissingTagsAndSourceChange(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	now := time.Now()
 
@@ -448,6 +454,7 @@ func TestDirectRestoreLosslessFallbackMissingTagsAndSourceChange(t *testing.T) {
 }
 
 func TestDirectRestoreAtomicRollbackAndLegacyPartialFinish(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	now := time.Now()
 
@@ -499,6 +506,7 @@ WHEN OLD.id = 'atomic' BEGIN SELECT RAISE(ABORT, 'injected'); END`)
 }
 
 func TestCompleteCrawlerRestoreLifecycleMismatchAndRollback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// 1) Atomic rollback on tombstone cleanup failure leaves video, tags, and seen source untouched.
@@ -604,6 +612,7 @@ func TestCompleteCrawlerRestoreLifecycleMismatchAndRollback(t *testing.T) {
 }
 
 func TestDeletedVideoAssetUndoGracePeriodCleanupAndRollback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Grace-period undo preserves assets across source kinds and skips deleted tags.

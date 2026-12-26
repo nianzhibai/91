@@ -21,6 +21,7 @@ import (
 )
 
 func TestScanAndRescanTaskRoutes(t *testing.T) {
+	t.Parallel()
 	// Default scan-all status is idle.
 	idle := mustDecode[NightlyJobStatus](t, doHandler((&AdminServer{}).handleScanAllJobStatus, httptest.NewRequest(http.MethodGet, "/admin/api/jobs/scan-all/status", nil)))
 	if idle.State != "idle" || idle.Running || idle.Queued {
@@ -68,6 +69,7 @@ func TestScanAndRescanTaskRoutes(t *testing.T) {
 }
 
 func TestStopDriveAndAllTasksRoutes(t *testing.T) {
+	t.Parallel()
 	stoppedID := ""
 	srv := &AdminServer{
 		OnStopDriveTasks:    func(id string) bool { stoppedID = id; return true },
@@ -89,6 +91,7 @@ func TestStopDriveAndAllTasksRoutes(t *testing.T) {
 }
 
 func TestUpsertDriveCredentialsMergeAndRedaction(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	admin := &AdminServer{Catalog: cat}
@@ -177,6 +180,7 @@ func TestUpsertDriveCredentialsMergeAndRedaction(t *testing.T) {
 }
 
 func TestUpsertDriveRuntimeReloadAndDeferredLease(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	_ = cat.UpsertDrive(ctx, &catalog.Drive{ID: "q", Kind: "quark", Name: "Old", RootID: "0", ScanRootID: "0", SkipDirIDs: []string{"keep"}, Credentials: map[string]string{"cookie": "c1"}, Status: "ok"})
@@ -231,6 +235,7 @@ func TestUpsertDriveRuntimeReloadAndDeferredLease(t *testing.T) {
 }
 
 func TestDriveGenerationParallelismValidationAndApply(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	_ = cat.UpsertDrive(ctx, &catalog.Drive{ID: "d", Kind: "webdav", Name: "NAS", RootID: "/"})
@@ -259,6 +264,7 @@ func TestDriveGenerationParallelismValidationAndApply(t *testing.T) {
 }
 
 func TestDeleteDrivePreparationCleanupAndFailureGuards(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	_ = cat.UpsertDrive(ctx, &catalog.Drive{ID: "d1", Kind: "pikpak", Name: "One", RootID: "root"})
@@ -317,6 +323,7 @@ func TestDeleteDrivePreparationCleanupAndFailureGuards(t *testing.T) {
 }
 
 func TestHandleListDrivesCountsAndScanStatus(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	_ = cat.UpsertDrive(ctx, &catalog.Drive{ID: "OneDrive", Kind: "onedrive", Name: "OneDrive", RootID: "root", Status: "ok"})
@@ -377,6 +384,7 @@ func TestHandleListDrivesCountsAndScanStatus(t *testing.T) {
 }
 
 func TestHandleDriveStorageReportsLocalMediaUsage(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	localDir := filepath.Join(t.TempDir(), "previews")
@@ -412,6 +420,7 @@ func TestHandleDriveStorageReportsLocalMediaUsage(t *testing.T) {
 }
 
 func TestDriveGenerationRouteOutcomesAndErrors(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		state  string
 		status int

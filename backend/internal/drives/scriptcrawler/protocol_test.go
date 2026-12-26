@@ -163,6 +163,7 @@ func TestDocumentedTemplateContract(t *testing.T) {
 }
 
 func TestDocumentedSiteFunctionsContract(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	siteSource := documentedSiteTemplate(t)
 
@@ -271,6 +272,7 @@ stop()
 }
 
 func TestDryRunMediaProbeFeedsAndOrdering(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Probe sends Range+media headers before stopping the session and handles 200 vs 403.
@@ -338,6 +340,7 @@ stop()
 }
 
 func TestDryRunParityAndLimits(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// DryRun and production reject the same invalid item and removed file media.
@@ -378,6 +381,7 @@ c=read(); send(c,"item",discovery_key="one",source_id="one",title="Removed thumb
 }
 
 func TestSessionRejectsInvalidMessagesAndExits(t *testing.T) {
+	t.Parallel()
 	tests := []struct{ name, body, want string }{
 		{"no_response", `read()`, "without page"},
 		{"plain_stdout", `read(); print("diagnostic", flush=True)`, "JSON objects"},
@@ -410,6 +414,7 @@ func TestSessionRejectsInvalidMessagesAndExits(t *testing.T) {
 }
 
 func TestStrictItemValidationAndOutputLimits(t *testing.T) {
+	t.Parallel()
 	base := Item{DiscoveryKey: "detail", SourceID: "源站:123/视频", Title: "Title", Media: MediaRef{Type: "url", URL: "https://example.com/video.mp4"}}
 	if err := validateItem(base, Candidate{DiscoveryKey: "detail"}); err != nil {
 		t.Fatal(err)

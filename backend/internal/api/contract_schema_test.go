@@ -19,6 +19,7 @@ import (
 // This catches renamed fields, omitted fields, and changed optionality or types
 // without adding a runtime schema library or a second set of model definitions.
 func TestOpenAPIMatchesClientDTOs(t *testing.T) {
+	t.Parallel()
 	var document struct {
 		Components struct {
 			Schemas map[string]contractSchema `json:"schemas"`

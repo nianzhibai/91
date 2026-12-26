@@ -27,6 +27,7 @@ func fetchShorts(t *testing.T, srv *Server, path string, uid int64) shortsFeedRe
 }
 
 func TestShortsOrderedModesFreezeSortingAndResumeAfterRestart(t *testing.T) {
+	t.Parallel()
 	for mode, want := range map[string][]string{
 		"latest": {"latest", "older-liked", "recent-liked", "a-tie", "b-tie", "most-liked"},
 		"hot":    {"most-liked", "recent-liked", "older-liked", "a-tie", "b-tie"},
@@ -77,6 +78,7 @@ func TestShortsOrderedModesFreezeSortingAndResumeAfterRestart(t *testing.T) {
 }
 
 func TestShortsLatestRoundsCapAt100AndExpireLegacySnapshots(t *testing.T) {
+	t.Parallel()
 	cat := openTestCatalog(t)
 	srv := &Server{Catalog: cat}
 
@@ -136,6 +138,7 @@ func TestShortsLatestRoundsCapAt100AndExpireLegacySnapshots(t *testing.T) {
 }
 
 func TestShortsHotIncludesAllLikedVideosAndSkipsUnliked(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	now := time.Now()
@@ -195,6 +198,7 @@ func TestShortsHotIncludesAllLikedVideosAndSkipsUnliked(t *testing.T) {
 }
 
 func TestShortsRecommendLightweightSnapshotResumesAndExcludesInserts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	now := time.Now()
@@ -258,6 +262,7 @@ func TestShortsRecommendLightweightSnapshotResumesAndExcludesInserts(t *testing.
 }
 
 func TestShortsModeValidationExpiryIsolationAndEviction(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	now := time.Now()
@@ -349,6 +354,7 @@ func (d *apiPrewarmDrive) EnsureDir(context.Context, string) (string, error) {
 func (d *apiPrewarmDrive) RootID() string { return "root" }
 
 func TestShortsMetadataBitrateAndPrewarm(t *testing.T) {
+	t.Parallel()
 	cat := openTestCatalog(t)
 	seedVideo(t, cat, &catalog.Video{ID: "sized", Size: 300 << 20, DurationSeconds: 388})
 	seedVideo(t, cat, &catalog.Video{ID: "unsized", Size: 0, DurationSeconds: 0})

@@ -33,6 +33,7 @@ func finalizeTGTagged(t *testing.T, c *Catalog, id, kind string, manual []string
 }
 
 func TestTelegramAlbumDirectoryFreezingAndConcurrency(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "tgfiles.db")
 	cat := openTestCatalogAt(t, dbPath)
@@ -90,6 +91,7 @@ func TestTelegramAlbumDirectoryFreezingAndConcurrency(t *testing.T) {
 }
 
 func TestTelegramLibraryAndDirectoryMigrations(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "tgmig.db")
 	cat := openTestCatalogAt(t, dbPath)
@@ -118,6 +120,7 @@ func TestTelegramLibraryAndDirectoryMigrations(t *testing.T) {
 }
 
 func TestTelegramSourceTagCoexistenceReclassificationAndRestore(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Coexists with manual/auto content tags, never selectable, never leaks to HTTP imports, reclassifies user TG tag, and survives reopen/restore.
@@ -181,6 +184,7 @@ func TestTelegramSourceTagCoexistenceReclassificationAndRestore(t *testing.T) {
 }
 
 func TestTelegramImportStatsBoundariesAndPersonalTasks(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Cross-sender stats survive history compaction, exclude HTTP jobs, and isolate personal bot tasks.
@@ -255,6 +259,7 @@ func TestTelegramImportStatsBoundariesAndPersonalTasks(t *testing.T) {
 }
 
 func TestTelegramMigrationAndCleanupAtomicity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	for _, mode := range []string{"success", "stale-source", "cleanup-write-failure"} {

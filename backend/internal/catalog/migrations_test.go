@@ -29,6 +29,7 @@ VALUES (?, '{}', 'generated', 'av_series', 1, 1)`, label); err != nil {
 }
 
 func TestOpenMigratesLegacyVideoSchemaAndRetiredColumns(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "legacy.db")
 	raw, err := sql.Open("sqlite", path)
@@ -143,6 +144,7 @@ INSERT INTO videos (
 }
 
 func TestBuiltinTagsMigrateToUserTagsAndRollBackOnFailure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Fresh catalog starts with zero tags even after maintenance.
@@ -214,6 +216,7 @@ WHEN OLD.label='second' BEGIN SELECT RAISE(ABORT,'injected'); END;`)
 }
 
 func TestAVSeriesRetirementMigratesAndRollsBack(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "avseries.db")
 	cat := openTestCatalogAt(t, path)
@@ -315,6 +318,7 @@ WHEN OLD.origin = 'av_series' BEGIN SELECT RAISE(ABORT, 'injected'); END`)
 }
 
 func TestManagedPathMigrationAtomicAndRollback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	cat := openTestCatalogAt(t, filepath.Join(root, "catalog.db"))
@@ -385,6 +389,7 @@ func TestManagedPathMigrationAtomicAndRollback(t *testing.T) {
 }
 
 func TestPortablePreviewReferenceAndScriptMatching(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "previews")
 	for _, tc := range []struct{ value, want string }{
 		{filepath.Join(root, "nested", "custom.mp4"), "nested/custom.mp4"},
@@ -424,6 +429,7 @@ func TestPortablePreviewReferenceAndScriptMatching(t *testing.T) {
 }
 
 func TestMigrateHidesZeroSizeVideosAndClearsRemoteThumbnails(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	for _, d := range []*Drive{
 		{ID: "onedrive-main", Kind: "onedrive", Name: "OneDrive", RootID: "root"},
@@ -485,6 +491,7 @@ func TestMigrateHidesZeroSizeVideosAndClearsRemoteThumbnails(t *testing.T) {
 }
 
 func TestLegacyDeletedAndMergedVideoMigrations(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Legacy deleted_videos with sampledSha256 inside restore_payload + source_deleted + duplicate tombstone.
@@ -544,6 +551,7 @@ VALUES ('scriptcrawler', 'crawler-a', 'source-1', 'imported', 'scriptcrawler-cra
 }
 
 func TestOneShotBackfillMigrationsAreIdempotent(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "backfill.db")
 	cat := openTestCatalogAt(t, path)

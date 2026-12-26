@@ -64,6 +64,7 @@ func seedSignedVideos(t *testing.T, cat *catalog.Catalog, localDir string, seeds
 }
 
 func TestCleanupDuplicateVideoAssetsMergesExactAndSignatureChannels(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("cross-channel exact and signature merge while previews disabled", func(t *testing.T) {
@@ -163,6 +164,7 @@ func TestCleanupDuplicateVideoAssetsMergesExactAndSignatureChannels(t *testing.T
 }
 
 func TestCleanupDuplicateVideoAssetsPublishesAndRespectsDismissedReviews(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	localDir := t.TempDir()
 	cat, _ := openTestCatalog(t)
@@ -202,6 +204,7 @@ func TestCleanupDuplicateVideoAssetsPublishesAndRespectsDismissedReviews(t *test
 }
 
 func TestNormalizeLegacyThumbnailFiles(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("converts png marks migration skips second pass and does not reconcile assets", func(t *testing.T) {
@@ -268,6 +271,7 @@ func TestNormalizeLegacyThumbnailFiles(t *testing.T) {
 }
 
 func TestReconcileLocalGeneratedAssets(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	previewDir := filepath.Join(root, "previews")
@@ -332,6 +336,7 @@ func TestReconcileLocalGeneratedAssets(t *testing.T) {
 }
 
 func TestRunTagRetagRefreshesAndCleansStaleAutoTags(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat, _ := openTestCatalog(t)
 	now := time.Now()
@@ -368,6 +373,7 @@ func TestRunTagRetagRefreshesAndCleansStaleAutoTags(t *testing.T) {
 }
 
 func TestTelegramSourceCleanupRunsWithoutUploadTarget(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	cat, _ := openTestCatalog(t)

@@ -93,6 +93,7 @@ func createAndClaimShare(t *testing.T, router http.Handler, videoID string, logi
 }
 
 func TestPlaybackManifestAndLazyCloudResolution(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	now := time.Now()
@@ -194,6 +195,7 @@ func TestPlaybackManifestAndLazyCloudResolution(t *testing.T) {
 }
 
 func TestPlaybackMetadataPrioritizesDriveInitializationErrors(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, code string
 		err        error
@@ -237,6 +239,7 @@ func TestPlaybackMetadataPrioritizesDriveInitializationErrors(t *testing.T) {
 }
 
 func TestHLSPlaybackAuthenticatesEveryResourceAndShare(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	now := time.Now()
@@ -353,6 +356,7 @@ func TestHLSPlaybackAuthenticatesEveryResourceAndShare(t *testing.T) {
 }
 
 func TestNamedRenditionsCreateOnlyTheSelectedMediaSession(t *testing.T) {
+	t.Parallel()
 	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("metadata fetched media") }))
 	defer upstream.Close()
 	host, _ := url.Parse(upstream.URL)
@@ -392,6 +396,7 @@ func TestNamedRenditionsCreateOnlyTheSelectedMediaSession(t *testing.T) {
 }
 
 func TestOriginalSourceInfoReportsActualStreamsWithoutFetchingOrCrossingViewers(t *testing.T) {
+	t.Parallel()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "video") }))
 	defer upstream.Close()
 	d := &apiObservedOriginalDrive{link: &drives.StreamLink{
@@ -443,6 +448,7 @@ func TestOriginalSourceInfoReportsActualStreamsWithoutFetchingOrCrossingViewers(
 }
 
 func TestPlaybackFileRoutesAuthorizeVideosAndSharesOnEveryRange(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	now := time.Now()

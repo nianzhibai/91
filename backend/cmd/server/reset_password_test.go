@@ -190,6 +190,7 @@ func TestResetPasswordCommandRejectsInvalidInputWithoutChanges(t *testing.T) {
 }
 
 func TestResetPasswordCommandRefusesMissingOrLegacyDatabase(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	cfgPath := filepath.Join(root, "missing-config.yaml")
 	if err := runResetPasswordCommand([]string{"--config", cfgPath}, strings.NewReader(""), io.Discard, io.Discard); err == nil {
@@ -227,6 +228,7 @@ type resetOutputFailure struct{}
 func (resetOutputFailure) Write([]byte) (int, error) { return 0, errors.New("output closed") }
 
 func TestResetPasswordCommandAtomicityAndOutputFailure(t *testing.T) {
+	t.Parallel()
 	t.Run("hides password on tx abort", func(t *testing.T) {
 		f := newResetPasswordFixture(t)
 		db, err := sql.Open("sqlite", f.dbPath)
@@ -273,6 +275,7 @@ func (r *resetSelectionReader) Read(p []byte) (int, error) {
 }
 
 func TestResetPasswordCommandRestoreAndReplacementGuards(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("rechecks pending restore after selection with separate db_dir", func(t *testing.T) {

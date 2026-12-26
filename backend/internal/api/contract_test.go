@@ -20,6 +20,7 @@ import (
 )
 
 func TestOpenAPICoversClientRoutes(t *testing.T) {
+	t.Parallel()
 	var document struct {
 		OpenAPI string `json:"openapi"`
 		Info    struct {
@@ -66,6 +67,7 @@ func TestOpenAPICoversClientRoutes(t *testing.T) {
 }
 
 func TestIndependentClientLifecycle(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat, err := catalog.Open(filepath.Join(t.TempDir(), "library.db"))
 	if err != nil {
@@ -169,6 +171,7 @@ func TestIndependentClientLifecycle(t *testing.T) {
 }
 
 func TestEveryDocumentedManagementOperationRejectsRegularUsers(t *testing.T) {
+	t.Parallel()
 	cat, err := catalog.Open(filepath.Join(t.TempDir(), "library.db"))
 	if err != nil {
 		t.Fatal(err)

@@ -33,6 +33,7 @@ CRAWLER_FEEDS = '[{"id":"latest","label":"最新","default":true},{"id":"hot","l
 `
 
 func TestAdminCrawlersListUpsertPauseAndDelete(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	cat := openTestCatalog(t)
@@ -131,6 +132,7 @@ func TestAdminCrawlersListUpsertPauseAndDelete(t *testing.T) {
 }
 
 func TestCrawlerScriptImportValidationAndGitHubURL(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	tmp := t.TempDir()
@@ -185,6 +187,7 @@ func TestCrawlerScriptImportValidationAndGitHubURL(t *testing.T) {
 }
 
 func TestCrawlerScriptPortableReferences(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	cat := openTestCatalog(t)
@@ -241,6 +244,7 @@ func TestCrawlerScriptPortableReferences(t *testing.T) {
 }
 
 func TestCrawlerScriptReplacementRequiresConfirmationAndConcurrentSafety(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	dbPath := filepath.Join(root, "catalog.db")
@@ -337,6 +341,7 @@ func TestCrawlerScriptReplacementRequiresConfirmationAndConcurrentSafety(t *test
 }
 
 func TestCrawlerFeedSelectionAndDryRun(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	cat := openTestCatalog(t)
@@ -416,6 +421,7 @@ for line in sys.stdin:
 }
 
 func TestCrawlerTasksRunDetailAndCancel(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	_ = cat.UpsertDrive(ctx, &catalog.Drive{ID: "crawler", Kind: "scriptcrawler", Credentials: map[string]string{"script_path": "/unused.py"}})
@@ -466,6 +472,7 @@ func TestCrawlerTasksRunDetailAndCancel(t *testing.T) {
 }
 
 func TestCrawlerManualUploadAndPersistedOutcome(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	_ = cat.UpsertDrive(ctx, &catalog.Drive{ID: "crawler", Kind: "scriptcrawler", Credentials: map[string]string{"script_path": "/tmp/e.py", "upload_drive_id": "target"}})

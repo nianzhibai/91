@@ -76,6 +76,7 @@ func readDriveEventSnapshot(t *testing.T, reader *bufio.Reader, resource drivevi
 }
 
 func TestDriveSnapshotsScopedInvalidationAndIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	server, router, cookie := newDriveSnapshotServer(t)
 	for _, id := range []string{"a", "b"} {
@@ -144,6 +145,7 @@ func TestDriveSnapshotsScopedInvalidationAndIsolation(t *testing.T) {
 }
 
 func TestDriveEventStreamPublishesReconnectsAndToleratesResource404(t *testing.T) {
+	t.Parallel()
 	server, router, cookie := newDriveSnapshotServer(t)
 	var scanned atomic.Int32
 	server.GetDriveGenerationStatus = func(string) DriveGenerationStatuses {
@@ -240,6 +242,7 @@ func jsonResp(req *http.Request, body string) *http.Response {
 }
 
 func TestDriveLoginProviderAdapters(t *testing.T) {
+	t.Parallel()
 	yunToken := "one|two|three|" + fmt.Sprint(time.Now().Add(24*time.Hour).UnixMilli())
 	yunAuth := base64.StdEncoding.EncodeToString([]byte("pc:13800000000:" + yunToken))
 	yunCalls := 0
@@ -368,6 +371,7 @@ func TestDriveLoginProviderAdapters(t *testing.T) {
 }
 
 func TestDriveLoginStatesCancellationAndValidation(t *testing.T) {
+	t.Parallel()
 	// Validation rejects malformed/unsupported requests without calling provider.
 	called := false
 	valHandler := driveLoginRouter(&AdminServer{P115QRHTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {

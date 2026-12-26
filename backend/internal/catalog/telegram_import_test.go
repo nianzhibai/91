@@ -75,6 +75,7 @@ func completeTGJob(t *testing.T, c *Catalog, msgID int64, id string) {
 }
 
 func TestTelegramProgressSchedulingRetryAndDelayCancellation(t *testing.T) {
+	t.Parallel()
 	c := openTelegramCatalog(t)
 	ctx := context.Background()
 
@@ -141,6 +142,7 @@ func TestTelegramProgressSchedulingRetryAndDelayCancellation(t *testing.T) {
 }
 
 func TestTelegramAdmissionAtomicityConcurrencyAndCompaction(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Failed task insert rolls back receipt and file claim atomically.
@@ -204,6 +206,7 @@ func TestTelegramAdmissionAtomicityConcurrencyAndCompaction(t *testing.T) {
 }
 
 func TestTelegramReceiptsMigrateExistingMessages(t *testing.T) {
+	t.Parallel()
 	c := openTelegramCatalog(t)
 	ctx := context.Background()
 	enqueueTG(t, c, 1, "old-file", "old-job")
@@ -221,6 +224,7 @@ func TestTelegramReceiptsMigrateExistingMessages(t *testing.T) {
 }
 
 func TestTelegramDuplicateReceiptsAndGroupDeduplication(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "tgdup.db")
 	c := openTestCatalogAt(t, path)
@@ -306,6 +310,7 @@ func TestTelegramDuplicateReceiptsAndGroupDeduplication(t *testing.T) {
 }
 
 func TestTelegramMediaGroupOrderingPersistenceAndIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Arrival order wins over opaque negative update IDs when taking limited queue capacity.
@@ -359,6 +364,7 @@ func TestTelegramMediaGroupOrderingPersistenceAndIsolation(t *testing.T) {
 }
 
 func TestTelegramMediaGroupAdmissionAtomicityAndLateMembers(t *testing.T) {
+	t.Parallel()
 	c := openTelegramCatalog(t)
 	ctx := context.Background()
 
@@ -401,6 +407,7 @@ func TestTelegramMediaGroupAdmissionAtomicityAndLateMembers(t *testing.T) {
 }
 
 func TestTelegramLinkedAlbumAdmissionTrackingAndRetry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Atomic failure, queue-full rejection, and deduplicated link submission.

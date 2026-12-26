@@ -27,6 +27,7 @@ import (
 )
 
 func TestServerCLICommands(t *testing.T) {
+	t.Parallel()
 	t.Run("dispatch", func(t *testing.T) {
 		for _, args := range [][]string{{"reset-password", "--help"}, {"help"}, {"--help"}} {
 			var out bytes.Buffer
@@ -97,6 +98,7 @@ func TestServerCLICommands(t *testing.T) {
 }
 
 func TestAssetDirectoryLeaseRejectsSharedWritersAndReleasesOnClose(t *testing.T) {
+	t.Parallel()
 	assetDir := t.TempDir()
 	first, err := acquireAssetDirectoryLease(assetDir, "/data/production.db")
 	if err != nil {
@@ -186,6 +188,7 @@ func TestServerRestartClearsLoginProtection(t *testing.T) {
 }
 
 func TestConfigSavePersistsAndHotUpdatesRuntimeSettings(t *testing.T) {
+	t.Parallel()
 	cat, _ := openTestCatalog(t)
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	writeTestFile(t, path, "nightly:\n  start_time: \"01:00\"\n  timezone: Etc/UTC\n")
@@ -224,6 +227,7 @@ func TestConfigSavePersistsAndHotUpdatesRuntimeSettings(t *testing.T) {
 }
 
 func TestAppThemeMigrationAndPersistence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, tc := range []struct{ stored, want string }{
 		{"", "dark"}, {"dark", "dark"}, {"light", "light"},
@@ -268,6 +272,7 @@ func TestAppThemeMigrationAndPersistence(t *testing.T) {
 }
 
 func TestDriveAttachAndNightlyTargetSelection(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	cat, _ := openTestCatalog(t)
@@ -315,6 +320,7 @@ func TestDriveAttachAndNightlyTargetSelection(t *testing.T) {
 }
 
 func TestDriveGenerationStatusProjection(t *testing.T) {
+	t.Parallel()
 	until := time.Now().Add(time.Hour).Round(time.Second)
 	app := &App{
 		scanQueued:           map[string]bool{"scan": true, "cool": true},

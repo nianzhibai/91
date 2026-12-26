@@ -14,6 +14,7 @@ import (
 )
 
 func TestTagCRUDAutoMatchManualLockAndRecreation(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTagRules(t, cat)
 
@@ -80,6 +81,7 @@ func TestTagCRUDAutoMatchManualLockAndRecreation(t *testing.T) {
 }
 
 func TestEnsureCrawlerTagPrefixAndExplicitSourceValidation(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 
 	// Explicit EnsureTag rejects non-user generated/legacy sources.
@@ -130,6 +132,7 @@ func TestEnsureCrawlerTagPrefixAndExplicitSourceValidation(t *testing.T) {
 }
 
 func TestDeleteVideoPreservesUnreferencedTags(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, source, origin string
 	}{
@@ -184,6 +187,7 @@ VALUES ('retained-tag', '{"keywords":["kept-rule"]}', ?, ?, ?, ?)`, tc.source, t
 }
 
 func TestDeletedTagsAndKeywordsSurviveReopenAndMaintenance(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "tags.db")
 	cat := openTestCatalogAt(t, path)
@@ -237,6 +241,7 @@ func TestDeletedTagsAndKeywordsSurviveReopenAndMaintenance(t *testing.T) {
 }
 
 func TestDirectoryTagsBoundariesPriorityAndMigration(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "dirtags.db")
 	cat := openTestCatalogAt(t, path)

@@ -11,6 +11,7 @@ import (
 )
 
 func TestUserReactionTransitionsValidationAndDeleteCleanup(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTestVideos(t, cat, &Video{ID: "v1", Likes: 10, Dislikes: 2})
 	aliceID, _ := cat.CreateUser(ctx, "alice", "hash", "user")
@@ -59,6 +60,7 @@ func TestUserReactionTransitionsValidationAndDeleteCleanup(t *testing.T) {
 }
 
 func TestConcurrentIdenticalUserReactionOnlyCountsOnce(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTestVideos(t, cat, &Video{ID: "v1"})
 	uid, _ := cat.CreateUser(ctx, "alice", "hash", "user")
@@ -89,6 +91,7 @@ func TestConcurrentIdenticalUserReactionOnlyCountsOnce(t *testing.T) {
 }
 
 func TestSingleUserReactionMigrationAndDeleteUserRevertsCounters(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "rx.db")
 	cat := openTestCatalogAt(t, path)
@@ -138,6 +141,7 @@ UPDATE videos SET dislikes = 1 WHERE id = 'v2';`, ts, ts, ts, ts); err != nil {
 }
 
 func TestVideoShareCanOnlyBeClaimedByOneSession(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTestVideos(t, cat, &Video{ID: "video-1"})
 	now := time.Now().Truncate(time.Millisecond)
@@ -183,6 +187,7 @@ func TestVideoShareCanOnlyBeClaimedByOneSession(t *testing.T) {
 }
 
 func TestVideoShareLifecycleExpiryAndDeleteCascade(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTestVideos(t, cat, &Video{ID: "v2"}, &Video{ID: "v3"})
 	now := time.Now().Truncate(time.Millisecond)
@@ -221,6 +226,7 @@ func TestVideoShareLifecycleExpiryAndDeleteCascade(t *testing.T) {
 }
 
 func TestRemoteUploadJobLifecycleAndRecovery(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTagRules(t, cat)
 

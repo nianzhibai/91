@@ -35,6 +35,7 @@ func doUserReq(r http.Handler, method, path, body string, uid int64) *httptest.R
 }
 
 func TestShortsEventsAndPersonalizedHybridRecommendation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	uid := seedUser(t, cat, "viewer", "user")
@@ -124,6 +125,7 @@ func TestShortsEventsAndPersonalizedHybridRecommendation(t *testing.T) {
 }
 
 func TestShortsColdStartTransitionToPersonalizedDoesNotRepeatFirstBatch(t *testing.T) {
+	t.Parallel()
 	cat := openTestCatalog(t)
 	uid := seedUser(t, cat, "fresh-viewer", "user")
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -158,6 +160,7 @@ func TestShortsColdStartTransitionToPersonalizedDoesNotRepeatFirstBatch(t *testi
 }
 
 func TestRecommendProfileCacheCASAndBounds(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	uid := seedUser(t, cat, "viewer", "user")
@@ -237,6 +240,7 @@ func TestRecommendProfileCacheCASAndBounds(t *testing.T) {
 }
 
 func TestShortsRandomAndRecommendShareSeenCycleAndAutoReset(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	uid := seedUser(t, cat, "viewer", "user")
@@ -332,6 +336,7 @@ func TestShortsRandomAndRecommendShareSeenCycleAndAutoReset(t *testing.T) {
 }
 
 func TestShortsLikedModeOrdersRecentLikesSkipsUnlikesAndEnforcesOwnership(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	alice := seedUser(t, cat, "alice", "user")
@@ -373,6 +378,7 @@ func TestShortsLikedModeOrdersRecentLikesSkipsUnlikesAndEnforcesOwnership(t *tes
 }
 
 func TestShortsSeenStatsResetAndDetailEvents(t *testing.T) {
+	t.Parallel()
 	cat := openTestCatalog(t)
 	uid := seedUser(t, cat, "viewer", "user")
 	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
@@ -421,6 +427,7 @@ func TestShortsSeenStatsResetAndDetailEvents(t *testing.T) {
 }
 
 func TestShortsAutoCycleResetInvalidatesSiblingSessionsAndAvoidsAfterAnchorMiniRound(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	uid := seedUser(t, cat, "viewer", "user")

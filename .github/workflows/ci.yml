@@ -31,15 +31,25 @@ jobs:
       frontend: ${{ steps.detect.outputs.frontend }}
       backend: ${{ steps.detect.outputs.backend }}
       images: ${{ steps.detect.outputs.images }}
+      image: ${{ steps.metadata.outputs.image }}
+      version: ${{ steps.metadata.outputs.version }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: .github/scripts/ci-changes.mjs
+          sparse-checkout-cone-mode: false
       - name: Detect affected checks
         id: detect
         env:
           GH_TOKEN: ${{ github.token }}
         run: node .github/scripts/ci-changes.mjs
+      - name: Determine image metadata
+        id: metadata
+        run: |
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "version=$(git describe --tags --always)" >> "$GITHUB_OUTPUT"
 
   checks:
     needs: changes
@@ -65,6 +75,8 @@ jobs:
     uses: ./.github/workflows/docker-build.yml
     with:
       push: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+      image: ${{ needs.changes.outputs.image }}
+      version: ${{ needs.changes.outputs.version }}
       frontend-artifact: ${{ needs.frontend-bundle.outputs.artifact }}
       retention-days: 7
 
@@ -98,11 +110,13 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          sparse-checkout: .github/scripts/publish-images.sh
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v8.0.2
         with:
           path: ${{ runner.temp }}/digests
           pattern: docker-digests-*
-      - uses: docker/setup-buildx-action@v4.4.1
       - uses: docker/login-action@v4.8.0
         with:
           registry: ghcr.io
@@ -110,11 +124,11 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Merge and publish image manifests
         env:
-          IMAGE: ${{ needs.images.outputs.image }}
+          IMAGE: ${{ needs.changes.outputs.image }}
           DIGEST_DIR: ${{ runner.temp }}/digests
           TAGS: |
-            ${{ needs.images.outputs.image }}:main
-            ${{ needs.images.outputs.image }}:sha-${{ github.sha }}
+            ${{ needs.changes.outputs.image }}:main
+            ${{ needs.changes.outputs.image }}:sha-${{ github.sha }}
         run: bash .github/scripts/publish-images.sh 2>&1 | tee "$RUNNER_TEMP/image-publish.log"
       - name: Upload failure logs
         if: failure()

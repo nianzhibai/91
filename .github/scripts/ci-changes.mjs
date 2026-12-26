@@ -7,7 +7,11 @@ const all = () => ({ frontend: true, backend: true, images: true });
 export function classifyChanges(paths) {
   const checks = { frontend: false, backend: false, images: false };
   for (const path of paths) {
-    if (/^(docs\/|backend\/docs\/|ReadMeImage\/)/.test(path) || /(^|\/)(README[^/]*\.md|AGENTS\.md|CHANGELOG\.md|LICENSE)$/.test(path)) continue;
+    if (
+      /^(docs\/|backend\/docs\/|ReadMeImage\/)/.test(path) ||
+      /(^|\/)(README[^/]*\.md|AGENTS\.md|CHANGELOG\.md|LICENSE)$/.test(path) ||
+      /^\.github\/(FUNDING|dependabot)\.yml$/.test(path)
+    ) continue;
     if (
       /^(tests|sdk|examples)\//.test(path) ||
       /^(package(-lock)?\.json|\.nvmrc|\.npmrc)$/.test(path) ||

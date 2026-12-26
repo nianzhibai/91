@@ -227,6 +227,7 @@ func TestFrontendRevalidatesUnversionedAndSwitchedPages(t *testing.T) {
 }
 
 func TestFrontendHandlerSecurityRoutingAndPrecompressedAssets(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	writeTestFile(t, filepath.Join(dir, "index.html"), "<html>app</html>")
 	writeTestFile(t, filepath.Join(dir, ".git", "HEAD"), "ref: refs/heads/main\n")

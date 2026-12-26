@@ -16,6 +16,7 @@ import (
 )
 
 func TestSQLiteWriteTransactionsReserveWriterBeforeReading(t *testing.T) {
+	t.Parallel()
 	for _, commit := range []bool{true, false} {
 		name := "rollback"
 		if commit {
@@ -88,6 +89,7 @@ func TestSQLiteWriteTransactionsReserveWriterBeforeReading(t *testing.T) {
 }
 
 func TestReplaceAutoVideoTagsConcurrencyCancellationAndManualLock(t *testing.T) {
+	t.Parallel()
 	t.Run("waits for concurrent writer", func(t *testing.T) {
 		cat, _ := openTestCatalog(t)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -194,6 +196,7 @@ func TestReplaceAutoVideoTagsConcurrencyCancellationAndManualLock(t *testing.T) 
 }
 
 func TestCanceledSQLiteQueryAndPoolHealth(t *testing.T) {
+	t.Parallel()
 	cat, _ := openTestCatalog(t)
 	cat.db.SetMaxOpenConns(1)
 	cat.db.SetMaxIdleConns(1)
@@ -241,6 +244,7 @@ SELECT sum(n) FROM numbers`).Scan(&sum)
 }
 
 func TestOpenExistingAndSiblingDatabaseIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Opening a new catalog path must never touch or rename a sibling database.

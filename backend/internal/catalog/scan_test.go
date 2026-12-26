@@ -14,6 +14,7 @@ import (
 )
 
 func TestEvaluateMissingDriveFilesModesAndCleanup(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	seedTestVideos(t, cat, &Video{ID: "drive-file", DriveID: "drive", FileID: "file", ParentID: "dir", AncestorDirIDs: []string{"root", "dir"}})
 
@@ -63,6 +64,7 @@ func TestEvaluateMissingDriveFilesModesAndCleanup(t *testing.T) {
 }
 
 func TestMissingFileEligibilityUsesDirectoryClassification(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name  string
 		video scanPresenceVideo
@@ -88,6 +90,7 @@ func TestMissingFileEligibilityUsesDirectoryClassification(t *testing.T) {
 }
 
 func TestScanCleanupAncestorsStateAndSchemaMigration(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "cleanup.db")
 	cat := openTestCatalogAt(t, dbPath)
@@ -148,6 +151,7 @@ func TestScanCleanupAncestorsStateAndSchemaMigration(t *testing.T) {
 }
 
 func TestInsertScannedVideoCoordinatesConcurrentCatalogs(t *testing.T) {
+	t.Parallel()
 	for _, match := range []string{"hash", "file name and size", "distinct"} {
 		t.Run(match, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -203,6 +207,7 @@ func TestInsertScannedVideoCoordinatesConcurrentCatalogs(t *testing.T) {
 }
 
 func TestScannedVideoDuplicatePolicyPreservesLiveAndExistingSources(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name     string
@@ -266,6 +271,7 @@ func TestScannedVideoDuplicatePolicyPreservesLiveAndExistingSources(t *testing.T
 }
 
 func TestInsertScannedVideoRollsBackFailedAdmission(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	cat.db.SetMaxOpenConns(1)
 	execSQL(t, cat, `CREATE TRIGGER reject_scan_insert AFTER INSERT ON videos
@@ -281,6 +287,7 @@ WHEN NEW.id = 'rejected' BEGIN SELECT RAISE(ABORT, 'test insert failure'); END`)
 }
 
 func TestScanResultsSurviveReopenAndBelongToTheirDrive(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "catalog.db")
 	cat := openTestCatalogAt(t, path)

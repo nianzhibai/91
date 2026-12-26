@@ -23,27 +23,59 @@ jobs:
       artifact: frontend-bundle
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-go@v7.1.0
         with:
-          go-version-file: backend/go.mod
-          cache-dependency-path: backend/go.sum
-      - name: Download pinned frontend archives
+          sparse-checkout: frontend.lock.json
+          sparse-checkout-cone-mode: false
+      - name: Restore cached frontend archives
+        id: cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: frontend-bundle
+          key: frontend-archives-v1-${{ hashFiles('frontend.lock.json') }}
+      - name: Download and verify pinned frontend archives
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          jq -c '.frontends[]' frontend.lock.json | while read -r pinned; do
-            repository=$(jq -er '.repository' <<<"$pinned")
-            name=$(jq -er '.name' <<<"$pinned")
-            version=$(jq -er '.version' <<<"$pinned")
+          set -euo pipefail
+          mkdir -p frontend-bundle
+          entries="$(jq -er '.frontends[] | [.repository, .name, .version, .sha256] | @tsv' frontend.lock.json)"
+          if [[ -z "$entries" ]]; then
+            echo "frontend.lock.json pins no frontends" >&2
+            exit 1
+          fi
+          pids=() names=() expected=()
+          while IFS=$'\t' read -r repository name version sha256; do
+            archive="frontend-bundle/$name.tar.gz"
+            names+=("$name")
+            expected+=("$sha256")
+            if [[ -f "$archive" ]] && printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c --status -; then
+              continue
+            fi
+            rm -f "$archive"
             gh release download "$version" --repo "${repository#https://github.com/}" \
-              --pattern frontend.tar.gz --output "frontend-bundle/$name.tar.gz"
+              --pattern frontend.tar.gz --output "$archive" &
+            pids+=($!)
+          done <<< "$entries"
+
+          failed=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || failed=1
           done
-      - name: Verify frontend packages
-        env:
-          FRONTEND_ARCHIVES: ${{ github.workspace }}/frontend-bundle
-        shell: bash
-        run: bash scripts/prepare-frontend.sh "$RUNNER_TEMP/verified-frontend"
+          if (( failed != 0 )); then
+            exit 1
+          fi
+
+          for i in "${!names[@]}"; do
+            archive="frontend-bundle/${names[$i]}.tar.gz"
+            printf '%s  %s\n' "${expected[$i]}" "$archive" | sha256sum -c -
+          done
+      - name: Save frontend archives cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: frontend-bundle
+          key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Share verified frontend archives
         uses: actions/upload-artifact@v7.0.2
         with:

@@ -51,6 +51,7 @@ func newTestBackupManager(t *testing.T) (*backup.Manager, string) {
 }
 
 func TestWriteRestoreAcceptedCompactsLargeManifestBeforeRestart(t *testing.T) {
+	t.Parallel()
 	response := &flushRecorder{ResponseRecorder: httptest.NewRecorder()}
 	report := backup.ValidationReport{
 		Manifest: backup.Manifest{Files: []backup.ManifestFile{
@@ -72,6 +73,7 @@ func TestWriteRestoreAcceptedCompactsLargeManifestBeforeRestart(t *testing.T) {
 }
 
 func TestBackupDownloadSupportsRangeAndSecurityHeaders(t *testing.T) {
+	t.Parallel()
 	manager, root := newTestBackupManager(t)
 	name := "video-site-91-full-20260730-120000.zip"
 	if err := os.WriteFile(filepath.Join(root, "backups", name), []byte("0123456789abcdefghijklmnopqrstuvwxyz"), 0o600); err != nil {
@@ -93,6 +95,7 @@ func TestBackupDownloadSupportsRangeAndSecurityHeaders(t *testing.T) {
 }
 
 func TestBackupCreateAndRestoreValidation(t *testing.T) {
+	t.Parallel()
 	manager, _ := newTestBackupManager(t)
 	server := &AdminServer{Backups: manager}
 	r := chi.NewRouter()

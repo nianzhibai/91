@@ -32,6 +32,7 @@ import (
 )
 
 func TestHandleCheckUpdate(t *testing.T) {
+	t.Parallel()
 	releaseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("User-Agent") == "" {
 			http.Error(w, "missing user agent", http.StatusBadRequest)
@@ -189,6 +190,7 @@ func TestFrontendManagementAddsSwitchesUploadsAndUpdates(t *testing.T) {
 }
 
 func TestAdminYTDLPStatusCookiesRetryAndUpdate(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	cfgPath := filepath.Join(root, "config.yaml")
@@ -284,6 +286,7 @@ func newAdminLogsTestStore(t *testing.T) *applog.Store {
 }
 
 func TestHandleLogsQueryMetaExportAndClear(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := newAdminLogsTestStore(t)
 	appendRec := func(rec applog.Record) {
@@ -337,6 +340,7 @@ func TestHandleLogsQueryMetaExportAndClear(t *testing.T) {
 }
 
 func TestHandleLogStreamSSEAndResume(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := newAdminLogsTestStore(t)
 	_, _ = store.Append(ctx, applog.Record{Level: applog.LevelError, Component: "scan", Message: "first"})

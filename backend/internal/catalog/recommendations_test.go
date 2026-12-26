@@ -19,6 +19,7 @@ func recommendationItemIDs(items []*RecommendationItem) []string {
 }
 
 func TestRecallRecommendationsByTagsAndHydrateTags(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	now := time.Now()
 	seedTestVideos(t, cat,
@@ -64,6 +65,7 @@ func TestRecallRecommendationsByTagsAndHydrateTags(t *testing.T) {
 }
 
 func TestRecallRecommendationsHandlesLargeExcludeLists(t *testing.T) {
+	t.Parallel()
 	if got := recommendationScanLimit(10, 2500, maxRecommendationStreamScanCap); got != 2510 {
 		t.Fatalf("stream scan limit = %d, want 2510", got)
 	}
@@ -112,6 +114,7 @@ VALUES (?, 'd1', ?, ?, 'AuthorX', 30, '/p/thumb/x', '[]', '[]', ?, ?, ?, 0)`)
 }
 
 func TestRecallRecommendationsBySiblingDirectoryStartsFromAdjacentDirectories(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	now := time.Now()
 	for season := 1; season <= 9; season++ {
@@ -158,6 +161,7 @@ func TestRecallRecommendationsBySiblingDirectoryStartsFromAdjacentDirectories(t 
 }
 
 func TestRecallRecommendationsMultiChannelAndOldCatalogReach(t *testing.T) {
+	t.Parallel()
 	cat, ctx := openTestCatalog(t)
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 

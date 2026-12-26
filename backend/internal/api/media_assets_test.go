@@ -30,6 +30,7 @@ import (
 )
 
 func TestUploadVideoSavesHandlesCollisionsAndServesFile(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cat := openTestCatalog(t)
 	for _, label := range []string{"奶子", "自定义上传"} {
@@ -96,6 +97,7 @@ func TestUploadVideoSavesHandlesCollisionsAndServesFile(t *testing.T) {
 }
 
 func TestUploadVideoRejectsUnsafeTitleAndInvalidTags(t *testing.T) {
+	t.Parallel()
 	cat := openTestCatalog(t)
 	if _, err := cat.EnsureCrawlerTag(context.Background(), "爬虫来源"); err != nil {
 		t.Fatal(err)
@@ -116,6 +118,7 @@ func TestUploadVideoRejectsUnsafeTitleAndInvalidTags(t *testing.T) {
 }
 
 func TestHandleStreamDecodesEscapedWildcardFileID(t *testing.T) {
+	t.Parallel()
 	local := filepath.Join(t.TempDir(), "video.mp4")
 	if err := os.WriteFile(local, []byte("ok"), 0o644); err != nil {
 		t.Fatal(err)
@@ -133,6 +136,7 @@ func TestHandleStreamDecodesEscapedWildcardFileID(t *testing.T) {
 }
 
 func TestHandlePreviewServesLocalFileCacheHeadersAndSwitch(t *testing.T) {
+	t.Parallel()
 	cat := openTestCatalog(t)
 	localDir := filepath.Join(t.TempDir(), "previews")
 	if err := os.MkdirAll(localDir, 0o755); err != nil {
@@ -180,6 +184,7 @@ func TestHandlePreviewServesLocalFileCacheHeadersAndSwitch(t *testing.T) {
 }
 
 func TestHandleThumbHashedPathCachingAndShortsBackground(t *testing.T) {
+	t.Parallel()
 	localDir := t.TempDir()
 	longID := "localstorage-" + strings.Repeat("x", 240)
 	longPath := mediaasset.ThumbnailPath(localDir, longID)
@@ -232,6 +237,7 @@ func TestHandleThumbHashedPathCachingAndShortsBackground(t *testing.T) {
 }
 
 func TestHandleVideoSubtitlesFiltersAndCachesResults(t *testing.T) {
+	t.Parallel()
 	cat := openTestCatalog(t)
 	const contentHash = "0123456789abcdef0123456789abcdef01234567"
 	seedVideo(t, cat, &catalog.Video{
@@ -298,6 +304,7 @@ func TestHandleVideoSubtitlesFiltersAndCachesResults(t *testing.T) {
 }
 
 func TestFilterSupportedSubtitlesRankingAndAliases(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		video catalog.Video
 		want  string
@@ -343,6 +350,7 @@ func TestFilterSupportedSubtitlesRankingAndAliases(t *testing.T) {
 }
 
 func TestHandleSubtitleFileProxiesTranscodesAndRefreshesExpiredURL(t *testing.T) {
+	t.Parallel()
 	cat := openTestCatalog(t)
 	seedVideo(t, cat, &catalog.Video{ID: "v1", FileName: "movie.mp4"})
 
@@ -385,6 +393,7 @@ func TestHandleSubtitleFileProxiesTranscodesAndRefreshesExpiredURL(t *testing.T)
 }
 
 func TestNormalizeSubtitleUTF8(t *testing.T) {
+	t.Parallel()
 	const subtitle = "1\n00:00:00,000 --> 00:00:01,000\n中文字幕𠀀\n"
 	const assText = "[Script Info]\r\nTitle: 中文\r\n[Events]\r\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,你好\r\n"
 	gbkText := "1\n00:00:00,000 --> 00:00:01,000\n中文字幕\n"

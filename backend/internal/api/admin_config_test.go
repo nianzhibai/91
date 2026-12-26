@@ -18,6 +18,7 @@ import (
 )
 
 func TestConfigYAMLGetPutETagAndRestartDetection(t *testing.T) {
+	t.Parallel()
 	server, path := newConfigAPIForTest(t, "# keep\nnightly:\n  start_time: \"01:00\"\ntags:\n  builtin_pack_enabled: true\nfuture:\n  value: keep\n")
 	get := doHandler(server.handleGetConfigYAML, httptest.NewRequest(http.MethodGet, "/admin/api/config.yaml", nil))
 	if get.Code != http.StatusOK || !strings.Contains(get.Body.String(), "# keep") || get.Header().Get("ETag") == "" {
@@ -48,6 +49,7 @@ func TestConfigYAMLGetPutETagAndRestartDetection(t *testing.T) {
 }
 
 func TestConfigYAMLPutRejectsStaleInvalidAndRetiredAdminConfig(t *testing.T) {
+	t.Parallel()
 	server, path := newConfigAPIForTest(t, "server:\n  listen: ':8080'\nnightly:\n  start_time: \"01:00\"\n")
 	original, _ := os.ReadFile(path)
 
@@ -69,6 +71,7 @@ func TestConfigYAMLPutRejectsStaleInvalidAndRetiredAdminConfig(t *testing.T) {
 }
 
 func TestConfigCannotEnableUnavailableGPUOrModifyFile(t *testing.T) {
+	t.Parallel()
 	server, path := newConfigAPIForTest(t, "generation: { use_gpu: false }\n")
 	server.GPU = preview.NewHardware(preview.Config{FFmpegPath: filepath.Join(t.TempDir(), "missing-ffmpeg")})
 	original, _ := os.ReadFile(path)
@@ -89,6 +92,7 @@ func TestConfigCannotEnableUnavailableGPUOrModifyFile(t *testing.T) {
 }
 
 func TestGlobalPreviewSwitchPublicAndRegenerationEndpoints(t *testing.T) {
+	t.Parallel()
 	admin, _ := newConfigAPIForTest(t, "preview: {enabled: false}\n")
 	live := func() bool { return admin.ConfigManager.LiveSettings().PreviewEnabled }
 	admin.PreviewEnabled = live
@@ -134,6 +138,7 @@ func TestGlobalPreviewSwitchPublicAndRegenerationEndpoints(t *testing.T) {
 }
 
 func TestSettingsAndPublicThemeEndpoints(t *testing.T) {
+	t.Parallel()
 	theme := "light"
 	tagChanges := 0
 	admin := &AdminServer{
@@ -177,6 +182,7 @@ func TestSettingsAndPublicThemeEndpoints(t *testing.T) {
 }
 
 func TestAuthenticationInitializesTelegramAvailabilityForAdmins(t *testing.T) {
+	t.Parallel()
 	hash, err := auth.HashPassword("secret123")
 	if err != nil {
 		t.Fatal(err)
@@ -231,6 +237,7 @@ func TestAuthenticationInitializesTelegramAvailabilityForAdmins(t *testing.T) {
 }
 
 func TestTelegramConfigYAMLAndStatusRedaction(t *testing.T) {
+	t.Parallel()
 	server, _ := newConfigAPIForTest(t, "{}\n")
 	cat := openTestCatalog(t)
 	server.Catalog = cat
